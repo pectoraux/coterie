@@ -171,6 +171,10 @@ const providers: NextAuthOptions['providers'] = [
       password: { label: 'Password', type: 'password' },
       deviceId: { label: 'Device ID', type: 'text' },
       remember: { label: 'Remember me', type: 'text' },
+      // MFA one-time token — populated after the user solves a TOTP challenge
+      // via /api/auth/mfa/verify-challenge. When present + valid, the
+      // authorize function skips the MFA-required gate.
+      mfaToken: { label: 'MFA token', type: 'text' },
     },
     async authorize(credentials, req) {
       if (!credentials?.email || !credentials?.password) {
@@ -224,6 +228,49 @@ const providers: NextAuthOptions['providers'] = [
         throw new Error('Invalid email or password.')
       }
 
+      // ── MFA gate ───────────────────────────────────────────────────────
+      // If the user has MFA enabled, they MUST supply a valid `mfaToken`
+      // (issued by /api/auth/mfa/verify-challenge after they solve a TOTP
+      // prompt). If absent, throw a sentinel "MFA_REQUIRED:<userId>" error
+      // — the client intercepts this and shows the code input.
+      if (user.mfaEnabled) {
+        const mfaToken = credentials.mfaToken
+          ? String(credentials.mfaToken).trim()
+          : ''
+        if (!mfaToken) {
+          throw new Error(`MFA_REQUIRED:${user.id}`)
+        }
+        // Verify the challenge token.
+        const challenge = await db.mFAChallenge.findUnique({
+          where: { challenge: mfaToken },
+        })
+        const challengeExpired =
+          !challenge ||
+          challenge.expiresAt.getTime() < Date.now() ||
+          challenge.status !== 'verified' ||
+          challenge.userId !== user.id
+        if (challengeExpired) {
+          await auditLog({
+            action: 'user.signin',
+            entityType: 'User',
+            entityId: user.id,
+            actorId: user.id,
+            outcome: 'failure',
+            reason: 'Invalid or expired MFA challenge',
+          })
+          throw new Error('Multi-factor authentication failed. Please try again.')
+        }
+        // Burn the challenge so it can't be reused.
+        await db.mFAChallenge
+          .update({
+            where: { id: challenge.id },
+            data: { status: 'expired' },
+          })
+          .catch(() => {
+            /* best-effort */
+          })
+      }
+
       const remember = String(credentials.remember).toLowerCase() === 'true'
       const headers = (req as any)?.headers ?? {}
       const ua: string = headers['user-agent'] || 'unknown'
@@ -265,6 +312,7 @@ const providers: NextAuthOptions['providers'] = [
         ip: ipRaw ?? null,
         userAgent: ua,
         outcome: 'success',
+        reason: user.mfaEnabled ? 'MFA verified' : null,
       })
 
       return {

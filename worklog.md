@@ -2050,3 +2050,427 @@ Stage Summary:
   * `docs/ACCESSIBILITY.md` — new (22 KB, WCAG 2.1 AA checklist + per-component review + contrast + remediation plan).
 - Verification: lint=0 errors, tests=92/92 pass (was 81 — test count grew from prior stages), manifest+sw+offline+icons+push endpoint all serve correctly via curl.
 - Known follow-ups documented in `docs/ACCESSIBILITY.md` §4: add "Skip to main content" link, set `viewport.userScalable: true`, expose "Enable push" toggle in settings UI, add `eslint-plugin-jsx-a11y` to CI, add `@testing-library/jest-axe` to vitest.
+
+---
+Task ID: M1
+Agent: main (Z.ai Code)
+Task: PaySwap Production Integration Layer — restructure the PaySwap integration into a proper SDK wrapper under `src/infrastructure/payments/payswap/` and enhance it with production features (typed errors, request signing, retries, OTel spans, mobile money, health check, enhanced webhook freshness checks).
+
+## Context
+Read `/home/z/my-project/worklog.md` (skimmed last 3 sections — 10-c e2e, S7-S8 deployment, A10-A11 PWA/a11y). Read the existing payment abstraction: `src/lib/payment/provider.ts` (the `PaymentProvider` interface + 9 result shapes — unchanged), `src/lib/payment/providers/payswap/client.ts` (640-line `PaySwapClient` with inline auth/retry/logging), `webhook-handler.ts` (8 idempotent handlers + `parseWebhook`/`verifySignature`/`handleWebhookEvent`), `wallet-provider.ts` (3-phase atomic `initiateDeposit`/`initiateWithdrawal` with idempotency + compensation), `provider.ts` (`PaySwapPaymentProvider` adapter), `registry.ts` (4-provider registry with mock fallback), `wallet-service.ts` (1720-line WalletService that branches on `isPaySwapAsyncProvider`), `webhooks.ts` (`processWebhook` for the mock path + `reprocessWebhook` admin retry), `reconciliation.ts` (`reconcileWallet`), `errors.ts` (`PaymentError` hierarchy + `UnsupportedOperationError`). Read `src/lib/observability/otel.ts` (`withSpan`/`addSpanAttribute`/`recordException` — always-safe no-op tracer when SDK not started). Read the existing webhook route + the payment-webhook-worker (lazy-imports `createPaySwapClient`/`isPaySwapConfigured`).
+
+## Part 1 — New SDK under `src/infrastructure/payments/payswap/`
+
+Created 9 files implementing the canonical PaySwap SDK. The OLD `src/lib/payment/providers/payswap/{client,webhook-handler,errors}.ts` files are now THIN RE-EXPORTS from the new location so existing imports don't break.
+
+### `types.ts` (380 lines)
+Canonical PaySwap API types — `PaymentMethod` (`'CARD'|'BANK_TRANSFER'|'MOBILE_MONEY'|'PAYSWAP_WALLET'`), `MobileMoneyProvider` (`'MTN'|'VODAFONE'|'AIRTELTIGO'|'HUBTEL'`), `PaySwapConfig`, `PaySwapWallet`, `PaySwapWalletBalance`, `PaySwapPaymentIntent` (5-value status union incl. `'processing'`), `PaySwapRefund`, `PaySwapTransfer`, `PaySwapTransaction`, `PaySwapTransactionList`, `PaySwapTransferList`, `PaySwapPaymentSession`, `PaySwapPaymentStatus`, request payload types, `PaySwapWebhookData` (with `withdrawalId` + `failureReason`), `PaySwapWebhookEvent`, `ParseWebhookResult`, `PaySwapApiErrorBody`. Plus 11 `@deprecated` back-compat aliases (`PaySwapWalletResult`, `PaySwapWalletDetail`, `PaySwapBalanceResult`, `PaySwapDepositIntentResult`, `PaySwapDepositIntentDetail`, `PaySwapConfirmDepositResult`, `PaySwapWithdrawalResponse`, `PaySwapTransferResult`, `PaySwapTransactionHistoryResult`, `PaySwapPaymentSessionResult`, `CreateDepositIntentPayload`) so the old `providers/payswap/client.ts` re-export preserves the public type surface.
+
+### `errors.ts` (200 lines)
+Typed error hierarchy:
+- `PaySwapError` (base — `code`, `statusCode`, `details`, `requestId`).
+- `PaySwapAuthenticationError` (401), `PaySwapValidationError` (400), `PaySwapNotFoundError` (404), `PaySwapRateLimitError` (429, with `retryAfter`), `PaySwapServerError` (5xx), `PaySwapTimeoutError` (statusCode=0), `PaySwapWebhookVerificationError` (401).
+- Back-compat: `PaySwapNotConfiguredError` (extends `Error` — preserves the registry's `instanceof` check), `PaySwapApiError` (extends `PaySwapError` — preserves the provider adapter's `instanceof` branches).
+
+### `authentication.ts` (110 lines)
+- `signRequest(method, path, timestamp, body, secret): string` — HMAC-SHA256 of `method + path + timestamp + body` using `PAYSWAP_API_SECRET`. (REQUEST signing scheme — distinct from the WEBHOOK scheme.)
+- `buildHeaders(config, method, path, body, opts?): { headers, requestId }` — returns `{ Authorization: Bearer …, Content-Type, X-PaySwap-Environment, X-Request-Id, Idempotency-Key?, X-PaySwap-Timestamp?, X-PaySwap-Signature? }`. Signing headers only added when `apiSecret` is set. Generates a `requestId` (UUID) if not provided so the wire + logs correlate.
+- `generateIdempotencyKey(prefix?): string` — `payswap_<sanitized-prefix>_<uuid>`.
+
+### `client.ts` (840 lines)
+`PaySwapClient` — the core HTTP client:
+- Constructor takes `PaySwapConfig`. `getConfig()` returns a shallow copy. `environment` getter.
+- `request<T>(method, path, body?, opts?: RequestOptions): Promise<T>` — the low-level method:
+  - Auth headers via `buildHeaders`.
+  - 30s timeout via `AbortController` (per attempt, configurable via `opts.timeoutMs`).
+  - Retries on 5xx + 429 + 408 + network/timeout errors (max 3, exponential backoff `base * 2^attempt` + 0–250ms jitter). 429 honours `Retry-After`.
+  - Idempotency key auto-generated for POST/PATCH/PUT if absent (`generateIdempotencyKey()`).
+  - Structured log per request: `[PaySwap] METHOD path status durMs reqId=… idem=… attempt=…`.
+  - OpenTelemetry span per request via `withSpan('payswap.{method}', fn, attrs)` (dynamic import — falls back to direct call if OTel unavailable).
+  - Throws typed errors: 401/403→`PaySwapAuthenticationError`, 400/422→`PaySwapValidationError`, 404→`PaySwapNotFoundError`, 429→`PaySwapRateLimitError` (with `retryAfter`), 5xx→`PaySwapServerError`, AbortError→`PaySwapTimeoutError`, network error→`PaySwapApiError` (code=`PAYSWAP_NETWORK_ERROR`).
+- Convenience: `get<T>`, `post<T>`, `patch<T>`, `delete<T>`.
+- `healthCheck(): Promise<{ ok, latencyMs }>` — pings `/health` with a 5s timeout, no retries, no auth.
+- Back-compat method shims (deprecated): `createCustomerWallet`, `getWallet`, `getBalance`, `createDepositIntent`, `getDepositIntent`, `confirmDeposit`, `getPaymentStatus`, `createWithdrawalRequest`, `transfer`, `getTransaction`, `getTransactionHistory`, `createPaymentSession`. These delegate to the same `request()` so wallet-provider/provider/reconciliation/payment-webhook-worker keep working unchanged.
+- `readPaySwapConfig()` + `isPaySwapConfigured()` — env readers (back-compat).
+- `createPaySwapClient(config?)` — factory.
+
+### `wallets.ts` (110 lines)
+Standalone wallet operations taking a `PaySwapClient` first arg: `createWallet`, `getWallet`, `getBalance`, `freezeWallet`, `unfreezeWallet`, `getWalletTransactions` (cursor-paginated).
+
+### `payments.ts` (180 lines)
+Standalone payment operations: `createPaymentIntent` (accepts `mobileMoneyProvider` — routes to MNO), `getPaymentIntent`, `confirmPayment`, `cancelPayment`, `refundPayment` (partial refunds supported), `getPaymentStatus` (lightweight).
+
+### `transfers.ts` (100 lines)
+Standalone transfer operations: `createTransfer`, `getTransferStatus`, `listTransfers` (cursor-paginated).
+
+### `webhooks.ts` (640 lines)
+- `verifySignature(rawBody, signature, timestamp, secret): boolean` — **NEW signing scheme**: `HMAC-SHA256(timestamp + rawBody, secret)` compared with `timingSafeEqual`. (Old scheme was `HMAC-SHA256(rawBody, secret)` — no timestamp. The new scheme prevents replay.)
+- `parseWebhook(rawBody, headers, secret?): { verified, event?, error? }` — extracts `X-PaySwap-Signature` + `X-PaySwap-Timestamp` headers, **rejects events >5 min old or >5 min in the future** (replay/skew protection), verifies HMAC, parses JSON into `PaySwapWebhookEvent`.
+- `handleEvent(event): Promise<void>` — the dispatcher. **Idempotent at TWO levels**: (1) fast-path `WebhookEvent` table check by `externalId` (returns early if already processed), (2) handler-level re-check of target intent status. Dispatches:
+  - `payment.created` / `deposit.created` → `handlePaymentCreated` (log + no-op).
+  - `payment.processing` / `deposit.processing` → `handlePaymentProcessing` (update PaymentIntent status → `transferring`, idempotent).
+  - `payment.completed` / `deposit.completed` → `handleDepositCompleted` (credit wallet + ledger + WalletTransaction + outbox `DepositCompleted` + notification, inside one `db.$transaction`).
+  - `payment.failed` / `deposit.failed` → `handleDepositFailed` (mark intent failed + outbox `DepositFailed` + notification).
+  - `withdrawal.completed` → `handleWithdrawalCompleted` (debit locked balance + ledger + outbox `WithdrawalCompleted` + notification).
+  - `withdrawal.failed` → `handleWithdrawalFailed` (rollback: release locked→free + credit ledger `refType='refund'` + outbox `WithdrawalFailed` + notification).
+  - `transfer.completed` → `handleTransferCompleted` (mark TransferIntent confirmed + outbox `TransferCompleted`).
+  - `wallet.balance_updated` → `handleWalletBalanceUpdated` (lazy-import `reconcileWallet` + trigger reconciliation).
+  - `payout.completed` / `payout.failed` → `handlePayoutEvent` (audit log).
+  - Unknown types → log + no-op (forward-compatible).
+- `handleWebhookEvent` = alias of `handleEvent` (back-compat).
+- `PaySwapWebhookHandler` namespace object (back-compat) — now includes `handleEvent` + `handleWebhookEvent` + all individual handlers.
+
+### `index.ts` (180 lines)
+Barrel: re-exports everything + `export * as wallets/payments/transfers/webhooks from './{module}'` for the namespace call style (`wallets.createWallet(client, …)`). `createPaySwapClient(config?)` factory reads from env (`PAYSWAP_API_URL`, `PAYSWAP_API_KEY`, `PAYSWAP_API_SECRET`, `PAYSWAP_WEBHOOK_SECRET`, `PAYSWAP_ENVIRONMENT`), throws `PaySwapNotConfiguredError` if required vars missing.
+
+## Part 2 — Back-compat re-exports
+
+- `src/lib/payment/providers/payswap/client.ts` → 24-line thin re-export from `@/infrastructure/payments/payswap`. Preserves `PaySwapClient`, `createPaySwapClient`, `readPaySwapConfig`, `isPaySwapConfigured`, `PaySwapConfig`, + all 14 result/payload type aliases.
+- `src/lib/payment/providers/payswap/webhook-handler.ts` → 30-line thin re-export. Preserves `verifySignature`, `parseWebhook`, `handleEvent`, `handleWebhookEvent`, `PaySwapWebhookHandler`, all 8 individual handlers, + 3 types. Documents the signing-scheme change in a header comment.
+- `src/lib/payment/providers/payswap/errors.ts` → 15-line thin re-export. Preserves `PaySwapApiError`, `PaySwapNotConfiguredError`, `PaySwapApiErrorOptions`.
+- `src/lib/payment/providers/payswap/index.ts` — unchanged (still re-exports from `./client`, `./errors`, `./webhook-handler`, `./provider`, `./production-provider`, `./sandbox-provider`, `./mock-provider`, `./wallet-provider` — all of which now chain through to the new SDK).
+
+## Part 3 — Provider + wallet-provider refactor
+
+### `provider.ts`
+Refactored `PaySwapPaymentProvider` to delegate to the new SDK namespaces:
+- `createWallet` → `walletsApi.createWallet(client, userId, currency)`.
+- `getBalance` → `walletsApi.getBalance(client, providerWalletId)`.
+- `chargeFiat` → `paymentsApi.createPaymentIntent(client, { walletId, amount, currency, method: mapFiatMethodToPaySwap(method) })`.
+- `mintTokens` → throws `UnsupportedOperationError` (unchanged — PaySwap mints via webhook).
+- `burnTokens` → throws `UnsupportedOperationError` (unchanged).
+- `payoutFiat` → `client.createWithdrawalRequest(...)` (legacy `/v1/withdrawals` endpoint — kept until PaySwap unifies deposits+withdrawals under `/payments/intents`).
+- `transfer` → `transfersApi.createTransfer(client, { fromWalletId, toWalletId, amount, currency, memo })`.
+- `verifyWebhook` → `parseWebhook(rawBody, headers)` (from `./webhook-handler` re-export).
+- `getTransaction` → `client.getTransaction(txHash)` (wrapped in try/catch → `PaymentError`).
+- `mapFiatMethodToPaySwap(method)` helper: `card|stripe`→`CARD`, `bank|bank_transfer`→`BANK_TRANSFER`, `momo|mobile_money`→`MOBILE_MONEY`, `payswap|payswap_wallet`→`PAYSWAP_WALLET`, default→`CARD`.
+
+### `wallet-provider.ts`
+- `initiateDeposit` signature extended with optional 7th param `mobileMoneyProvider?: MobileMoneyProvider`.
+- Phase 2 (PaySwap call) now uses `paymentsApi.createPaymentIntent(this.client_(), { walletId, amount, currency, method, mobileMoneyProvider?, returnUrl, idempotencyKey, metadata })` instead of the old `client.createDepositIntent(...)`. This enables MTN MoMo / Vodafone Cash / AirtelTigo / Hubtel deposits through PaySwap.
+- `metadata` on PaymentIntent + outbox `FundsLocked` event now includes `mobileMoneyProvider` when set (for audit trail).
+- Added `mapFiatMethodToPaySwapMethod(fiatMethod)` helper (mirrors the provider's mapping).
+- All other methods (`ensurePaySwapWallet`, `getPaySwapBalance`, `initiateWithdrawal`, `getDepositStatus`, `getWithdrawalStatus`) unchanged.
+
+## Part 4 — Webhook route update
+
+`src/app/api/webhooks/payswap/route.ts`:
+- Imports `parseWebhook`, `handleEvent`, `PaySwapWebhookEvent` from `@/infrastructure/payments/payswap` (was `PaySwapWebhookHandler` from `@/lib/payment/providers/payswap`).
+- `parseWebhook(rawBody, headers)` — enforces the NEW signing scheme (timestamp + HMAC) + 5-min freshness. Empty body `{}` with no `X-PaySwap-Signature`/`X-PaySwap-Timestamp` headers → 401.
+- `handleEvent(event)` — dispatches to the typed handlers (was `PaySwapWebhookHandler.handleWebhookEvent`).
+- Route behavior unchanged: verify → store `WebhookEvent` (idempotent on `externalId`) → dispatch → mark processed / return 500 on handler error (so PaySwap retries).
+
+## Part 5 — Admin health-check endpoint
+
+Created `src/app/api/admin/payswap-health/route.ts`:
+- `GET` — admin-only (`requirePermission('admin.audit.view')` → 401 if unauthenticated, 403 if lacks permission).
+- If `!isPaySwapConfigured()` → 200 with `{ ok: false, configured: false, environment: null, apiUrl: null, latencyMs: 0, error: '...' }` (dashboard shows "not configured" badge).
+- Else calls `createPaySwapClient().healthCheck()` → 200 with `{ ok, configured: true, environment, apiUrl, latencyMs }`.
+- Catches `PaySwapNotConfiguredError` + unexpected errors → 200 with `ok: false` (dashboard shows red badge, not an error toast — admin needs to SEE the failure).
+
+## Part 6 — `.env.example`
+
+Verified `PAYSWAP_API_URL`, `PAYSWAP_API_KEY`, `PAYSWAP_API_SECRET`, `PAYSWAP_ENVIRONMENT`, `PAYSWAP_WEBHOOK_SECRET` are all documented (lines 78–107 of `.env.example`) with the `openssl rand -hex 32` recipe for secrets + sandbox/production guidance. No changes needed.
+
+## Verification
+
+```
+$ cd /home/z/my-project && bun run lint 2>&1 | tail -10
+$ eslint .
+EXIT=0   # 0 errors, 0 warnings
+
+$ cd /home/z/my-project && npx vitest run 2>&1 | tail -10
+ Test Files  8 passed (8)
+      Tests 92 passed (92)
+   Duration 55.72s
+
+$ curl -s -o /dev/null -w "health:%{http_code}\n" http://localhost:3000/api/health
+health:200
+
+$ curl -s -o /dev/null -w "payswap-webhook:%{http_code}\n" -X POST -H "Content-Type: application/json" -d '{}' http://localhost:3000/api/webhooks/payswap
+payswap-webhook:401
+# Dev log confirms: "[PaySwap webhook] verification failed: Missing X-PaySwap-Signature or X-PaySwap-Timestamp header."
+
+$ curl -s -o /dev/null -w "payswap-health:%{http_code}\n" http://localhost:3000/api/admin/payswap-health
+payswap-health:401   # admin-only — unauthenticated → 401 (correct)
+```
+
+## Files touched
+
+**Created (new SDK — 9 files):**
+- `src/infrastructure/payments/payswap/types.ts` — 380 lines
+- `src/infrastructure/payments/payswap/errors.ts` — 200 lines
+- `src/infrastructure/payments/payswap/authentication.ts` — 110 lines
+- `src/infrastructure/payments/payswap/client.ts` — 840 lines
+- `src/infrastructure/payments/payswap/wallets.ts` — 110 lines
+- `src/infrastructure/payments/payswap/payments.ts` — 180 lines
+- `src/infrastructure/payments/payswap/transfers.ts` — 100 lines
+- `src/infrastructure/payments/payswap/webhooks.ts` — 640 lines
+- `src/infrastructure/payments/payswap/index.ts` — 180 lines
+
+**Created (admin route):**
+- `src/app/api/admin/payswap-health/route.ts` — 100 lines
+
+**Rewritten as thin re-exports:**
+- `src/lib/payment/providers/payswap/client.ts` — 640→24 lines (re-export from new SDK)
+- `src/lib/payment/providers/payswap/webhook-handler.ts` — 758→30 lines (re-export from new SDK)
+- `src/lib/payment/providers/payswap/errors.ts` — 65→15 lines (re-export from new SDK)
+
+**Edited:**
+- `src/lib/payment/providers/payswap/provider.ts` — refactored to delegate to `walletsApi`/`paymentsApi`/`transfersApi` namespaces; added `mapFiatMethodToPaySwap` helper.
+- `src/lib/payment/providers/payswap/wallet-provider.ts` — `initiateDeposit` now accepts `mobileMoneyProvider?` + uses `paymentsApi.createPaymentIntent`; added `mapFiatMethodToPaySwapMethod` helper.
+- `src/app/api/webhooks/payswap/route.ts` — imports `parseWebhook`/`handleEvent` from new SDK (was `PaySwapWebhookHandler`).
+
+## Key design decisions
+
+1. **Two-level idempotency on webhooks** — the route dedupes on `WebhookEvent.externalId` (fast path), AND `handleEvent` re-checks the `WebhookEvent` table before dispatching (catches races where the row exists but isn't processed yet). Each individual handler ALSO re-checks the target intent's status before mutating (catches the case where the WebhookEvent row was somehow lost). Three layers of idempotency — belt, suspenders, and a backup belt.
+
+2. **New webhook signing scheme** — the new `parseWebhook` requires BOTH `X-PaySwap-Signature` AND `X-PaySwap-Timestamp` headers, and rejects events >5 min old or >5 min in the future. The HMAC covers `timestamp + rawBody` (was just `rawBody`). This is a BREAKING change to the PaySwap integration contract — existing PaySwap integrations must be re-configured at PaySwap to send the timestamp header. The benefit: replay protection (an attacker who captures a valid webhook can't replay it after 5 min). Documented in the `webhook-handler.ts` re-export header comment.
+
+3. **Back-compat method shims on `PaySwapClient`** — the new client keeps all 12 old method names (`createCustomerWallet`, `getBalance`, `createDepositIntent`, `createWithdrawalRequest`, `transfer`, `getTransaction`, etc.) as deprecated wrappers around the same `request()` method. This means `wallet-provider.ts`, `reconciliation.ts`, and `payment-webhook-worker.ts` keep working UNCHANGED — they call `client.createDepositIntent(...)` etc., which now goes through the new auth/retry/OTel/logging pipeline. Zero-diff migration.
+
+4. **Mobile money plumbing** — `initiateDeposit` accepts an optional `mobileMoneyProvider` (7th param) and passes it to `paymentsApi.createPaymentIntent`. The wallet-service doesn't pass it yet (the 6-arg call still works — `mobileMoneyProvider` defaults to `undefined`), so this is a purely additive capability. A future PR can wire `mobileMoneyProvider` through the wallet-service → API → UI to let users pick MTN/Vodafone/AirtelTigo/Hubtel at deposit time.
+
+5. **OTel spans via dynamic import** — `maybeWithSpan` does `await import('@/lib/observability/otel')` inside a try/catch. If the OTel module is unavailable (e.g. in a test harness that mocks observability), the span is skipped and the function runs directly. This keeps the SDK importable from any context without a hard OTel dependency. In production, `withSpan` uses a no-op tracer when the SDK hasn't started, so it's always safe.
+
+6. **Typed errors instead of `PaySwapApiError` for everything** — the new `request()` throws `PaySwapAuthenticationError` (401), `PaySwapValidationError` (400), `PaySwapNotFoundError` (404), `PaySwapRateLimitError` (429 + `retryAfter`), `PaySwapServerError` (5xx), `PaySwapTimeoutError` (abort), or `PaySwapApiError` (fallback). Callers can `instanceof` branch on the specific subclass. `PaySwapApiError` is kept as the catch-all + for back-compat with the provider adapter's existing `instanceof` checks.
+
+7. **Health-check endpoint returns 200 even on failure** — `GET /api/admin/payswap-health` returns 200 with `{ ok: false, ... }` when PaySwap is unreachable or unconfigured, so the admin dashboard renders a red badge rather than an error toast. The admin needs to SEE the failure state, not be blocked by a 5xx.
+
+## Notes for downstream agents
+- The new SDK at `@/infrastructure/payments/payswap` is the canonical entry point. New code SHOULD import from there (`import { wallets, payments, transfers, webhooks, PaySwapClient, createPaySwapClient } from '@/infrastructure/payments/payswap'`). The old `@/lib/payment/providers/payswap/*` paths still work (thin re-exports) but are deprecated.
+- The `PaymentProvider` interface (`src/lib/payment/provider.ts`) is UNCHANGED — no business-code changes required.
+- The `walletService` API (`src/lib/payment/wallet-service.ts`) is UNCHANGED — `deposit`/`withdraw`/`transfer`/`lockFunds`/`releaseFunds`/`creditUpkeep` all work the same.
+- The `paySwapWalletProvider.initiateDeposit` now accepts an optional `mobileMoneyProvider` (7th param) — wire it through the wallet-service → API → UI in a future PR to enable mobile money deposits.
+- The webhook signing scheme change (timestamp + HMAC) requires PaySwap to send the `X-PaySwap-Timestamp` header. Coordinate with PaySwap before deploying to production.
+- The admin dashboard can now poll `GET /api/admin/payswap-health` every 30s to surface PaySwap reachability.
+
+---
+Task ID: M2-M4
+Agent: main (Z.ai Code)
+Task: Real user onboarding (M2), password recovery (M3), MFA + phone verification (M4)
+
+Work Log:
+
+**Part 0 — Setup & schema**
+- Read existing auth code: `src/lib/auth/nextauth.ts` (CredentialsProvider creates Session rows + device fingerprints), `src/components/auth/signin-form.tsx` (native form POST to `/api/auth/callback/credentials`), `src/components/views/security-view.tsx` ("Coming soon" MFA placeholder), `prisma/schema.prisma` (User, Account, Session, VerificationToken, Notification, NotificationPreference, Wallet, AuditLog all present), `tests/helpers/seed.ts` (cleanDb table-order list).
+- Installed `twilio`, `otplib@13`, `qrcode`, `@types/qrcode`.
+- Appended 8 new models to `prisma/schema.prisma`:
+  - `EmailVerificationToken` (token + 6-digit OTP, 24h expiry, attempts counter, usedAt)
+  - `EmailVerificationAttempt` (per-email success/failure audit)
+  - `PasswordResetToken` (32-byte hex token, 15min expiry, attempts, usedAt)
+  - `PasswordResetAttempt` (per-email audit)
+  - `PhoneVerification` (userId + phone + 6-digit OTP + provider + status)
+  - `MFADevice` (TOTP secret, algorithm, digits, period, confirmed, lastUsedAt)
+  - `MFABackupCode` (hashed sha256, usedAt)
+  - `MFAChallenge` (challenge token, status, attempts, 5min expiry)
+- Ran `bun run db:push` — schema synced, Prisma Client regenerated.
+- Updated `tests/helpers/seed.ts` cleanDb list with the 8 new tables (placed AFTER `User` so FK constraints are respected; tables are deleted in dependency order).
+
+**Part 1 — Registration flow (M2)**
+
+`src/lib/sms/` (new SMS provider abstraction):
+- `provider.ts` — `SMSProvider` interface (`sendSms`, `verifyPhone`), `SmsSendResult`, `isValidE164` helper.
+- `providers/noop.ts` — `NoopSMSProvider` (default; logs the message in dev).
+- `providers/twilio.ts` — `TwilioSMSProvider` (uses `twilio` npm package; reads `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_PHONE_NUMBER`; falls back to no-op logging when credentials missing).
+- `providers/hubtel.ts` — `HubtelSMSProvider` (REST API via fetch; reads `HUBTEL_CLIENT_ID`, `HUBTEL_CLIENT_SECRET`, `HUBTEL_SENDER_ID`; Basic auth; for Ghana launch).
+- `providers/mtn.ts` — `MTNSMSProvider` (MTN MoMo API via fetch; OAuth2 bearer token cached per request; reads `MTN_API_USER`, `MTN_API_KEY`, `MTN_SUBSCRIPTION_KEY`).
+- `registry.ts` — `getSMSProvider()` factory + `resetSMSProvider()` for tests; reads `SMS_PROVIDER` env (default `noop`); caches singleton per env-value.
+- `index.ts` — barrel re-exports.
+
+`src/lib/email/index.ts` (new email service):
+- Wraps `nodemailer.createTransport` (nodemailer already in deps).
+- `isEmailConfigured()` — true when `SMTP_HOST` set.
+- `sendEmail({ to, subject, text, html })` — uses SMTP if configured, else logs to stdout in dev (returns `{ accepted: true }` so flows proceed) or `{ accepted: false }` in prod-without-SMTP.
+- `appBaseUrl()` — canonical `NEXTAUTH_URL` (defaults to `http://localhost:3000`).
+
+`/api/auth/register` (new):
+- POST `{ email, password, name, phone? }` — validates email + password (≥8 chars) + name (≥2 chars) + phone (E.164 if provided).
+- Rate-limited: 5 registrations per IP per hour via `rateLimit('register:<ip>', 5, 3600_000)`.
+- Creates User (role=USER, status=active, isOnboarded=false, emailVerified=null) + credentials Account + NotificationPreference defaults + EmailVerificationToken (long token + 6-digit OTP, 24h expiry) inside a transaction.
+- Provisions tUSD wallet via `walletService.ensureWallet` (falls back to a direct wallet row if the payment provider is unavailable).
+- Sends verification email (SMTP-aware) with the OTP + a verify link.
+- If phone provided: creates a `PhoneVerification` row + sends an SMS OTP via `getSMSProvider()` (10min expiry).
+- Audit log: `user.register`. In-app notification: `welcome`.
+- Returns `{ userId, message: "Check your email to verify your account", devOtp?, devPhoneOtp?, phoneVerificationId }`.
+
+`/api/auth/verify-email` (rewritten):
+- POST `{ token }` OR `{ email, code }` OR legacy `{ token: '123456', email }` (the onboarding wizard posts the OTP as `token`).
+- Tries the new `EmailVerificationToken` table first (by token string OR by email+code), with brute-force protection (`attempts < 5`) and expiry/used checks.
+- Falls back to the legacy `VerificationToken` table (where the OTP is stored as `otp:<code>`) so the existing onboarding wizard + `/api/auth/signup` flow keeps working unchanged.
+- On failure: increments `attempts`, writes `EmailVerificationAttempt` row.
+- On success: sets `User.emailVerified = now()`, marks token used, audit `user.email_verified`.
+- Returns `{ ok: true, email }`.
+
+`/api/auth/resend-verification` (rewritten):
+- POST `{ email }` — burns prior tokens for the email, generates new token + OTP (24h expiry), sends email.
+- Rate-limited: 3 per hour per email.
+- Returns generic `{ ok: true }` when the user isn't found (no email enumeration).
+
+`/api/auth/verify-phone` (new):
+- POST `{ userId, phone }` — sends a fresh SMS OTP (rate-limited: 3 per 10 min per user).
+- POST `{ userId, code }` — verifies a pending phone OTP (≤5 attempts, 10min expiry, marks `verified` on success).
+
+Signin form (`src/components/auth/signin-form.tsx`):
+- Added "Register" as a third mode toggle at the top (Password / Magic link / Register).
+- Register form: name + email + password + optional phone (E.164). Calls `/api/auth/register`. After registration, switches to a "Check your email" state with a 6-digit `InputOTP` that calls `/api/auth/verify-email` with `{ email, code }`. After verification, native form POSTs to `/api/auth/callback/credentials` (auto-login → redirect to `/onboarding`).
+- Shows the dev OTP inline (amber chip) so developers can copy-paste.
+- "Resend code" + "Use a different email" affordances.
+- Existing Password + Magic link modes preserved unchanged (still uses native form POST → browser reliably processes Set-Cookie on the 302).
+
+**Part 2 — Password recovery (M3)**
+
+`/api/auth/forgot-password` (new):
+- POST `{ email }` — generates a 32-byte hex token (15min expiry), stores in `PasswordResetToken`, emails `${NEXTAUTH_URL}/auth/reset-password?token=...`.
+- Returns `{ ok: true, message: "If the email exists, a reset link has been sent." }` whether or not the email exists (no enumeration).
+- Rate-limited: 3 per hour per email.
+- Audit: `user.password_reset_requested`.
+
+`/api/auth/reset-password` (new):
+- POST `{ token, newPassword }` — verifies token (not expired, not used, attempts < 5), validates new password (≥8 chars), hashes via `hashPassword`, updates `User.passwordHash`, marks token used.
+- Invalidates ALL sessions for the user (revokes every active `Session` row).
+- Audit: `user.password_reset`. Returns `{ ok: true, message: "Password reset. Please sign in." }`.
+
+UI:
+- `/auth/forgot-password` (new client page) — emerald gradient background matching the signin page, email input → POST `/api/auth/forgot-password` → "Check your email" success state with "Back to sign in" link.
+- `/auth/reset-password` (new server component + client form) — reads `?token=` from search params, renders new-password + confirm-password inputs with show/hide toggle. On success, redirects to `/auth/signin?reset=success` after a 1.8s delay so the user sees the success state. If no token in URL, shows a "Missing reset token" error state with a "Request a new link" affordance.
+- Replaced the signin form's `onClick={() => alert('Password reset coming soon')}` with `<Link href="/auth/forgot-password">Forgot password?</Link>`.
+
+**Part 3 — MFA (M4)**
+
+`src/lib/auth/mfa.ts` (new):
+- `generateSecret()` — `otplib.generateSecret()` (base32, 20 bytes / 32 chars). NOTE: otplib v13 dropped the legacy `authenticator` export — used the new functional API: `generateSecret`, `generateSync`, `verifySync`, `generateURI`.
+- `generateQRCode(secret, email)` — `otplib.generateURI({ issuer: 'Coterie', label: email, secret })` → `otpauth://totp/Coterie:<email>?secret=...&issuer=Coterie`.
+- `verifyToken(secret, token)` — `otplib.verifySync({ secret, token })` → `{ valid, delta }`; returns `result.valid`. ±1 step (±30s) clock-drift tolerance (otplib default).
+- `generateToken(secret)` — `otplib.generateSync({ secret })` (testing only — never exposed to the client in prod).
+- `generateBackupCodes(count = 10)` — 8-char alphanumerics (no I/O/0/1 — ambiguous chars stripped), formatted as `XXXX-XXXX`.
+- `hashBackupCode(code)` — sha256 of the normalized (no dashes, uppercase) code.
+- `generateChallenge()` — 32-byte hex token for login challenges.
+
+MFA API routes (all auth-required except challenge + verify-challenge):
+- `/api/auth/mfa/setup` POST — generates a new TOTP secret + otpauth:// URL (NOT yet persisted). Returns `{ secret, qrUrl, email, issuer }`. Refuses if a confirmed device already exists (must disable first).
+- `/api/auth/mfa/verify` POST `{ secret, token, name? }` — verifies the token against the secret. On success: creates `MFADevice` (confirmed=true), generates 10 backup codes (stored as sha256 hashes), sets `User.mfaEnabled = true`, returns `{ ok, backupCodes, message }` (one-time display).
+- `/api/auth/mfa/disable` POST `{ password, token }` OR `{ password, backupCode }` — verifies password + a current TOTP token (or burns a backup code), deletes `MFADevice` + `MFABackupCode` rows, sets `mfaEnabled = false`, revokes all sessions. Audit: `user.mfa.disabled`.
+- `/api/auth/mfa/challenge` POST `{ email, password }` — pre-flight login check: verifies password WITHOUT creating a session. If `mfaEnabled`: creates an `MFAChallenge` (5min expiry), returns `{ mfaRequired: true, challengeId, userId, expiresIn: 300 }`. If not: returns `{ mfaRequired: false }` (client proceeds with normal NextAuth form POST). Rate-limited: 10 per minute per IP+email.
+- `/api/auth/mfa/verify-challenge` POST `{ challengeId, token }` OR `{ challengeId, backupCode }` — verifies the TOTP token (or backup code) against the user's confirmed device. On success: marks challenge `verified`, burns the backup code if used, returns `{ ok, mfaToken, message }`. After 5 failed attempts the challenge is marked `failed`.
+- `/api/auth/mfa/status` GET — returns `{ enabled, deviceName, backupCodesRemaining, lastUsedAt }` for the security-view UI.
+
+`src/lib/auth/nextauth.ts` CredentialsProvider (updated):
+- Added `mfaToken` to the `credentials` config (hidden form field).
+- After password verification, if `user.mfaEnabled`:
+  - If `mfaToken` is absent → throws `Error('MFA_REQUIRED:<userId>')` (the client intercepts this BEFORE the form POST via the pre-flight `/api/auth/mfa/challenge` call, so the user never sees this error in practice — it's a defense-in-depth fallback).
+  - If `mfaToken` is present → looks up the `MFAChallenge` by `challenge` field, verifies it's `verified`, belongs to this user, and not expired. Burns the challenge (sets `expired`) so it can't be reused. Proceeds to create the session.
+- Existing non-MFA login path unchanged. Demo accounts (mfaEnabled=false) work exactly as before.
+- Audit `user.signin` success now records `reason: 'MFA verified'` when MFA was used.
+
+`src/components/auth/signin-form.tsx` (updated for MFA):
+- `submit()` now does a pre-flight fetch to `/api/auth/mfa/challenge` BEFORE the native form POST. Three outcomes:
+  1. `mfaRequired: false` → native form POST to `/api/auth/callback/credentials` (same as before — preserves the Set-Cookie reliability).
+  2. `mfaRequired: true` → switches to MFA prompt UI (stores `challengeId`).
+  3. Network error → falls back to native form POST (defense-in-depth).
+- MFA prompt UI: 6-digit `InputOTP` for the TOTP code OR a text input for a backup code (toggle: "Use backup code"). Calls `/api/auth/mfa/verify-challenge` with `{ challengeId, token }` or `{ challengeId, backupCode }`. On success: sets hidden `mfaToken` field, then native form POSTs (the authorize function sees `mfaToken`, verifies the challenge, and creates the session).
+- Demo `loginAs()` bypasses the pre-flight entirely (demo accounts never have MFA) and POSTs directly — preserves one-click demo login.
+- Existing form POST behavior + hidden `csrfToken` / `callbackUrl` / `remember` fields unchanged. The `callbackUrl` is now `/onboarding` (was `/`) so verified users land on the onboarding wizard.
+
+`src/components/views/security-view.tsx` (rewrote `PasswordMfaCard`):
+- Replaced the "Coming soon" MFA placeholder with a real MFA setup/disable flow.
+- On mount: fetches `/api/auth/mfa/status` to determine if MFA is enabled.
+- If NOT enabled: shows an "Enable" button. Clicking opens a `Dialog` with:
+  1. QR code (rendered via the new `QrCode` client component using the `qrcode` npm package) + secret key (revealed via "Can't scan? Show secret key" toggle for manual entry).
+  2. 6-digit `InputOTP` for the verification code from the user's authenticator app.
+  3. "Enable MFA" button → calls `/api/auth/mfa/verify` → on success, displays 10 backup codes in a grid (one-time display) with "Copy all" + "I've saved them" buttons.
+- If enabled: shows "MFA on" badge, device name, backup codes remaining, last used time. "Disable" button opens an `AlertDialog` requiring password + current TOTP code → calls `/api/auth/mfa/disable`.
+- "Change password" row kept as "Coming soon" (out of scope for M2-M4).
+- Removed the unused `Switch` import; added `InputOTP`, `InputOTPGroup`, `InputOTPSlot`, `Input`, `Label`, `Dialog`, `DialogContent`, `DialogHeader`, `DialogTitle`, `DialogDescription`, `QrCode`, `Copy`, `AlertCircle` imports.
+
+`src/components/mfa/qr-code.tsx` (new):
+- Client component that uses `qrcode.toDataURL()` to render a PNG data URL in an `<img>` tag.
+- Emerald-950-on-white color scheme to match the brand.
+- Loading state (skeleton) + error state ("QR unavailable") for resilience.
+
+`.env.example` (updated):
+- Added SMS provider section: `SMS_PROVIDER` (default `noop`) + `TWILIO_ACCOUNT_SID` / `TWILIO_AUTH_TOKEN` / `TWILIO_PHONE_NUMBER` + `HUBTEL_CLIENT_ID` / `HUBTEL_CLIENT_SECRET` / `HUBTEL_SENDER_ID` + `MTN_API_USER` / `MTN_API_KEY` / `MTN_SUBSCRIPTION_KEY`.
+
+**Verification:**
+
+```
+$ cd /home/z/my-project && bun run db:push 2>&1 | tail -5
+🚀  Your database is now in sync with your Prisma schema. Done in 37ms
+Running generate... ✔ Generated Prisma Client (v6.19.2)
+
+$ cd /home/z/my-project && bun run lint 2>&1 | tail -10
+$ eslint .
+# 0 errors, 0 warnings
+
+$ cd /home/z/my-project && npx vitest run 2>&1 | tail -10
+ Test Files  8 passed (8)
+      Tests 92 passed (92)
+   Duration 58.79s
+
+# Smoke tests (dev server):
+$ curl -s -X POST http://localhost:3000/api/auth/register \
+    -H "Content-Type: application/json" \
+    -d '{"email":"testm2@example.com","password":"password123","name":"Test M2 User"}'
+{"userId":"cmrs9ts410000rhcc1u7yiklo","message":"Check your email to verify your account","devOtp":"984490","devPhoneOtp":null,"phoneVerificationId":null}
+
+$ curl -s -X POST http://localhost:3000/api/auth/verify-email \
+    -H "Content-Type: application/json" \
+    -d '{"email":"testm2@example.com","code":"984490"}'
+{"ok":true,"email":"testm2@example.com"}
+
+$ curl -s -X POST http://localhost:3000/api/auth/forgot-password \
+    -H "Content-Type: application/json" \
+    -d '{"email":"testm2@example.com"}'
+{"ok":true,"message":"If the email exists, a reset link has been sent."}
+
+# MFA helpers smoke test (bun run /tmp/mfa-smoke.ts):
+Secret: NFJUPU7IICNIYCZBXQ3TOUPSKEJGSHNA len: 32
+QR URL: otpauth://totp/Coterie:alice%40coterie.app?secret=...&issuer=Coterie
+Token: 615276 len: 6
+Verify correct: true
+Verify wrong: false
+Backup codes: [ "MT7K-M5ME", "6DZE-9F4B", ... ]  # 10 codes
+Hash matches uppercase: true  # normalization works
+Hash matches no dash: true
+
+# SMS provider smoke test:
+Provider: noop Noop (dev log) configured: true
+Valid phone +233244000000: true
+Invalid phone 123: false
+Send result: sent noop_<timestamp>_<rand>
+```
+
+Stage Summary:
+- Artifacts created/modified:
+  * `prisma/schema.prisma` — added 8 new models (EmailVerificationToken, EmailVerificationAttempt, PasswordResetToken, PasswordResetAttempt, PhoneVerification, MFADevice, MFABackupCode, MFAChallenge).
+  * `tests/helpers/seed.ts` — appended new tables to cleanDb (in dependency order).
+  * `src/lib/sms/{provider,providers/{noop,twilio,hubtel,mtn},registry,index}.ts` — new SMS provider abstraction (4 providers + factory + barrel).
+  * `src/lib/email/index.ts` — new SMTP-aware email service.
+  * `src/lib/auth/mfa.ts` — new TOTP helpers (otplib v13 functional API).
+  * `src/lib/auth/nextauth.ts` — added MFA gate to CredentialsProvider (mfaToken field, MFA_REQUIRED sentinel, challenge verification + burn).
+  * `src/app/api/auth/register/route.ts` — new (full registration with email + phone OTP, wallet provisioning, audit, notification).
+  * `src/app/api/auth/verify-email/route.ts` — rewritten (new EmailVerificationToken table + legacy VerificationToken fallback for backwards compat with onboarding wizard).
+  * `src/app/api/auth/resend-verification/route.ts` — rewritten (new EmailVerificationToken, rate-limited, no-enumeration).
+  * `src/app/api/auth/verify-phone/route.ts` — new (send + verify SMS OTP).
+  * `src/app/api/auth/forgot-password/route.ts` — new (15min reset token, no-enumeration, rate-limited).
+  * `src/app/api/auth/reset-password/route.ts` — new (password update + session invalidation).
+  * `src/app/api/auth/mfa/{setup,verify,disable,challenge,verify-challenge,status}/route.ts` — 6 new MFA endpoints.
+  * `src/components/auth/signin-form.tsx` — added Register mode + MFA prompt (TOTP or backup code) + forgot-password link + pre-flight MFA challenge.
+  * `src/components/views/security-view.tsx` — replaced "Coming soon" MFA placeholder with real setup/disable flow (QR code, OTP verify, backup codes one-time display).
+  * `src/components/mfa/qr-code.tsx` — new client QR code renderer.
+  * `src/app/auth/forgot-password/page.tsx` — new (client page, email input → success state).
+  * `src/app/auth/reset-password/page.tsx` + `reset-password-form.tsx` — new (server component reads `?token=`, client form with new + confirm password).
+  * `.env.example` — added SMS_PROVIDER + Twilio/Hubtel/MTN env vars.
+  * `package.json` — added `twilio`, `otplib`, `qrcode`, `@types/qrcode`.
+- Verification: lint=0 errors, tests=92/92 pass (unchanged from baseline), end-to-end register→verify-email→forgot-password smoke tested via curl, MFA helpers smoke tested via bun script, SMS provider smoke tested.
+- Backwards-compat notes:
+  * Existing `/api/auth/signup` route UNCHANGED — onboarding wizard still uses it.
+  * Existing `/api/auth/verify-email` route updated to support BOTH the new `EmailVerificationToken` table AND the legacy `VerificationToken` table (fallback) — onboarding wizard's `{ token: '123456', email }` POST still works.
+  * Existing `/api/auth/resend-verification` updated similarly.
+  * Demo login flow preserved — `loginAs()` bypasses the MFA pre-flight and POSTs directly.
+  * Magic-link flow unchanged.
+  * OAuth flow unchanged.
+- Known follow-ups:
+  * "Change password" UI in security-view is still "Coming soon" (out of scope for M2-M4 — would need a `/api/auth/change-password` endpoint).
+  * The `mfaToken` challenge is burned on use (single-use) — if the user's network drops between `verify-challenge` and the form POST, they'll need to re-enter the TOTP code. Acceptable trade-off for security.
+  * Phone verification UI (entering the SMS OTP) is not yet wired into the onboarding wizard — the API exists (`/api/auth/verify-phone`) but the wizard would need a step 2b to prompt for it. Out of scope for this task.

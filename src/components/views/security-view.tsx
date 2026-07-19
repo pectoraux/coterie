@@ -6,9 +6,13 @@ import { DesktopHeader } from '@/components/app-shell'
 import { Card } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
-import { Switch } from '@/components/ui/switch'
 import { Separator } from '@/components/ui/separator'
 import { Skeleton } from '@/components/ui/skeleton'
+import {
+  InputOTP, InputOTPGroup, InputOTPSlot,
+} from '@/components/ui/input-otp'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -20,12 +24,15 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger,
 } from '@/components/ui/alert-dialog'
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from '@/components/ui/dialog'
+import { QrCode } from '@/components/mfa/qr-code'
 import { toast } from 'sonner'
 import { timeAgo } from '@/lib/domain'
 import { useSignout } from '@/components/auth/use-signout'
 import {
   ShieldAlert, Monitor, Smartphone, Globe, Clock, KeyRound, Lock,
   LogOut, Trash2, Loader2, CheckCircle2, XCircle, History, ShieldCheck,
+  Copy, AlertCircle,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 
@@ -522,12 +529,165 @@ function SecurityEventsCard({ events }: { events: SecurityEventRow[] | null }) {
 
 // ─── Password & MFA ─────────────────────────────────────────────────────────
 
+interface MfaStatus {
+  enabled: boolean
+  deviceName: string | null
+  backupCodesRemaining: number
+  lastUsedAt: string | null
+}
+
+interface MfaSetupResponse {
+  secret: string
+  qrUrl: string
+  email: string
+  issuer: string
+}
+
+interface MfaVerifyResponse {
+  ok: boolean
+  backupCodes: string[]
+  message: string
+}
+
 function PasswordMfaCard() {
+  const [status, setStatus] = useState<MfaStatus | null>(null)
+  const [loading, setLoading] = useState(true)
+  // Setup flow state
+  const [setupOpen, setSetupOpen] = useState(false)
+  const [setupData, setSetupData] = useState<MfaSetupResponse | null>(null)
+  const [setupBusy, setSetupBusy] = useState(false)
+  const [verifyCode, setVerifyCode] = useState('')
+  const [verifyBusy, setVerifyBusy] = useState(false)
+  const [backupCodes, setBackupCodes] = useState<string[] | null>(null)
+  const [showSecret, setShowSecret] = useState(false)
+  // Disable flow state
+  const [disableOpen, setDisableOpen] = useState(false)
+  const [disablePassword, setDisablePassword] = useState('')
+  const [disableToken, setDisableToken] = useState('')
+  const [disableBusy, setDisableBusy] = useState(false)
+
+  const loadStatus = useCallback(async () => {
+    setLoading(true)
+    try {
+      const res = await api<MfaStatus>('/api/auth/mfa/status')
+      setStatus(res)
+    } catch (err) {
+      // 401 etc. — leave status null.
+      console.warn('[security] mfa status failed:', err)
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    loadStatus()
+  }, [loadStatus])
+
+  const startSetup = useCallback(async () => {
+    setSetupBusy(true)
+    setSetupData(null)
+    setVerifyCode('')
+    setBackupCodes(null)
+    setShowSecret(false)
+    try {
+      const res = await fetch('/api/auth/mfa/setup', { method: 'POST' })
+      const data = (await res.json().catch(() => ({}))) as MfaSetupResponse & { detail?: string }
+      if (!res.ok) {
+        toast.error(data.detail || 'Could not start MFA setup.')
+        return
+      }
+      setSetupData(data)
+      setSetupOpen(true)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'MFA setup failed.')
+    } finally {
+      setSetupBusy(false)
+    }
+  }, [])
+
+  const confirmSetup = useCallback(async () => {
+    if (!setupData) return
+    if (verifyCode.length !== 6) {
+      toast.error('Enter the 6-digit code from your authenticator app.')
+      return
+    }
+    setVerifyBusy(true)
+    try {
+      const res = await fetch('/api/auth/mfa/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ secret: setupData.secret, token: verifyCode }),
+      })
+      const data = (await res.json().catch(() => ({}))) as MfaVerifyResponse & { detail?: string }
+      if (!res.ok) {
+        toast.error(data.detail || 'Invalid code. Try again.')
+        return
+      }
+      setBackupCodes(data.backupCodes)
+      await loadStatus()
+      toast.success('MFA enabled. Save your backup codes!')
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'MFA verification failed.')
+    } finally {
+      setVerifyBusy(false)
+    }
+  }, [setupData, verifyCode, loadStatus])
+
+  const closeSetup = useCallback(() => {
+    setSetupOpen(false)
+    setSetupData(null)
+    setVerifyCode('')
+    setBackupCodes(null)
+    setShowSecret(false)
+  }, [])
+
+  const copyBackupCodes = useCallback(() => {
+    if (!backupCodes) return
+    navigator.clipboard
+      .writeText(backupCodes.join('\n'))
+      .then(() => toast.success('Backup codes copied.'))
+      .catch(() => toast.error('Could not copy.'))
+  }, [backupCodes])
+
+  const disableMfa = useCallback(async () => {
+    if (!disablePassword || !disableToken || disableToken.length !== 6) {
+      toast.error('Enter your password and a current TOTP code.')
+      return
+    }
+    setDisableBusy(true)
+    try {
+      const res = await fetch('/api/auth/mfa/disable', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: disablePassword, token: disableToken }),
+      })
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; detail?: string; message?: string }
+      if (!res.ok) {
+        toast.error(data.detail || 'Could not disable MFA.')
+        return
+      }
+      toast.success(data.message || 'MFA disabled.')
+      setDisableOpen(false)
+      setDisablePassword('')
+      setDisableToken('')
+      await loadStatus()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Disable failed.')
+    } finally {
+      setDisableBusy(false)
+    }
+  }, [disablePassword, disableToken, loadStatus])
+
   return (
     <Card className="p-5">
       <div className="flex items-center gap-2 mb-4">
         <KeyRound className="h-4 w-4 text-primary" />
         <h3 className="font-semibold text-sm">Password &amp; Multi-Factor Authentication</h3>
+        {status?.enabled && (
+          <Badge className="ml-auto text-[9px] bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30">
+            <ShieldCheck className="h-3 w-3 mr-1" /> MFA on
+          </Badge>
+        )}
       </div>
 
       <div className="space-y-4">
@@ -553,19 +713,194 @@ function PasswordMfaCard() {
               <ShieldCheck className="h-3.5 w-3.5" /> Two-factor authentication
             </div>
             <div className="text-[11px] text-muted-foreground">
-              Require a one-time code from your authenticator app at sign-in.
+              {loading
+                ? 'Loading…'
+                : status?.enabled
+                  ? `Enabled — ${status.deviceName ?? 'Authenticator app'}. ${status.backupCodesRemaining} backup codes remaining. Last used ${status.lastUsedAt ? timeAgo(status.lastUsedAt) : 'never'}.`
+                  : 'Require a one-time code from your authenticator app at sign-in.'}
             </div>
           </div>
           <div className="flex justify-end">
-            <Switch disabled aria-readonly />
+            {loading ? (
+              <Button size="sm" variant="outline" disabled>
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              </Button>
+            ) : status?.enabled ? (
+              <AlertDialog open={disableOpen} onOpenChange={setDisableOpen}>
+                <AlertDialogTrigger asChild>
+                  <Button size="sm" variant="outline" className="text-rose-600 hover:text-rose-700 hover:bg-rose-500/10">
+                    Disable
+                  </Button>
+                </AlertDialogTrigger>
+                <AlertDialogContent>
+                  <AlertDialogHeader>
+                    <AlertDialogTitle>Disable two-factor authentication?</AlertDialogTitle>
+                    <AlertDialogDescription>
+                      You&apos;ll need to enter your password and a current TOTP code to
+                      confirm. All your active sessions will be signed out.
+                    </AlertDialogDescription>
+                  </AlertDialogHeader>
+                  <div className="space-y-3 py-2">
+                    <div className="space-y-1.5">
+                      <Label htmlFor="disable-pw" className="text-xs">Password</Label>
+                      <Input
+                        id="disable-pw"
+                        type="password"
+                        autoComplete="current-password"
+                        value={disablePassword}
+                        onChange={(e) => setDisablePassword(e.target.value)}
+                        placeholder="Your password"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label htmlFor="disable-totp" className="text-xs">Authenticator code</Label>
+                      <InputOTP
+                        id="disable-totp"
+                        maxLength={6}
+                        value={disableToken}
+                        onChange={setDisableToken}
+                        containerClassName="justify-start"
+                      >
+                        <InputOTPGroup>
+                          <InputOTPSlot index={0} />
+                          <InputOTPSlot index={1} />
+                          <InputOTPSlot index={2} />
+                          <InputOTPSlot index={3} />
+                          <InputOTPSlot index={4} />
+                          <InputOTPSlot index={5} />
+                        </InputOTPGroup>
+                      </InputOTP>
+                    </div>
+                  </div>
+                  <AlertDialogFooter>
+                    <AlertDialogCancel>Cancel</AlertDialogCancel>
+                    <AlertDialogAction
+                      onClick={(e) => {
+                        e.preventDefault()
+                        disableMfa()
+                      }}
+                      disabled={disableBusy}
+                      className="bg-rose-600 hover:bg-rose-700 text-white"
+                    >
+                      {disableBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
+                      Disable MFA
+                    </AlertDialogAction>
+                  </AlertDialogFooter>
+                </AlertDialogContent>
+              </AlertDialog>
+            ) : (
+              <Button size="sm" onClick={startSetup} disabled={setupBusy}>
+                {setupBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ShieldCheck className="h-3.5 w-3.5" />}
+                Enable
+              </Button>
+            )}
           </div>
         </div>
-        <div className="rounded-lg bg-muted/40 border border-border px-3 py-2.5 text-[11px] text-muted-foreground">
-          Password changes and TOTP-based 2FA are on the roadmap. For now, your
-          account is protected by your password + session revocation + device
-          fingerprinting + audit logging.
-        </div>
+        {!loading && !status?.enabled && (
+          <div className="rounded-lg bg-muted/40 border border-border px-3 py-2.5 text-[11px] text-muted-foreground">
+            Add an extra layer of security: after entering your password, you&apos;ll
+            also enter a 6-digit code from your authenticator app (Google
+            Authenticator, Authy, 1Password, etc.).
+          </div>
+        )}
       </div>
+
+      {/* ── MFA setup dialog ─────────────────────────────────────────────── */}
+      <Dialog open={setupOpen} onOpenChange={(o) => { if (!o) closeSetup() }}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>Set up two-factor authentication</DialogTitle>
+            <DialogDescription>
+              {backupCodes
+                ? 'Save these backup codes now — they will not be shown again.'
+                : 'Scan the QR code with your authenticator app, then enter the 6-digit code it generates.'}
+            </DialogDescription>
+          </DialogHeader>
+
+          {backupCodes ? (
+            <div className="space-y-3">
+              <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300 flex items-start gap-2" role="status">
+                <AlertCircle className="h-4 w-4 mt-0.5 shrink-0" aria-hidden="true" />
+                <span className="flex-1">
+                  Each code can be used once to sign in if you lose your authenticator
+                  device. Store them somewhere safe (password manager, printed copy).
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5 rounded-lg border border-border bg-card/40 p-3 font-mono text-xs">
+                {backupCodes.map((c, i) => (
+                  <div key={i} className="px-2 py-1 rounded bg-background/60 text-center tracking-wider">
+                    {c}
+                  </div>
+                ))}
+              </div>
+              <div className="flex items-center justify-between">
+                <Button variant="ghost" size="sm" onClick={copyBackupCodes}>
+                  <Copy className="h-3.5 w-3.5" /> Copy all
+                </Button>
+                <Button size="sm" onClick={closeSetup}>
+                  <CheckCircle2 className="h-3.5 w-3.5" /> I&apos;ve saved them
+                </Button>
+              </div>
+            </div>
+          ) : setupData ? (
+            <div className="space-y-4">
+              <div className="flex flex-col items-center gap-3">
+                <QrCode value={setupData.qrUrl} size={192} />
+                <button
+                  type="button"
+                  onClick={() => setShowSecret((v) => !v)}
+                  className="text-[11px] text-muted-foreground hover:text-foreground underline-offset-2 hover:underline"
+                >
+                  {showSecret ? 'Hide secret key' : 'Can\'t scan? Show secret key'}
+                </button>
+                {showSecret && (
+                  <div className="w-full rounded-lg border border-border bg-card/40 p-3">
+                    <div className="text-[10px] uppercase tracking-widest text-muted-foreground mb-1">
+                      Manual entry key
+                    </div>
+                    <code className="font-mono text-xs break-all">{setupData.secret}</code>
+                    <div className="text-[10px] text-muted-foreground mt-2">
+                      Account: <span className="font-mono">{setupData.email}</span> · Issuer: <span className="font-mono">{setupData.issuer}</span>
+                    </div>
+                  </div>
+                )}
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="mfa-verify" className="text-xs">Enter the 6-digit code</Label>
+                <InputOTP
+                  id="mfa-verify"
+                  maxLength={6}
+                  value={verifyCode}
+                  onChange={setVerifyCode}
+                  containerClassName="justify-center"
+                  disabled={verifyBusy}
+                >
+                  <InputOTPGroup>
+                    <InputOTPSlot index={0} />
+                    <InputOTPSlot index={1} />
+                    <InputOTPSlot index={2} />
+                    <InputOTPSlot index={3} />
+                    <InputOTPSlot index={4} />
+                    <InputOTPSlot index={5} />
+                  </InputOTPGroup>
+                </InputOTP>
+              </div>
+              <Button
+                className="w-full"
+                onClick={confirmSetup}
+                disabled={verifyBusy || verifyCode.length !== 6}
+              >
+                {verifyBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShieldCheck className="h-4 w-4" />}
+                {verifyBusy ? 'Verifying…' : 'Enable MFA'}
+              </Button>
+            </div>
+          ) : (
+            <div className="flex items-center justify-center py-8">
+              <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
     </Card>
   )
 }

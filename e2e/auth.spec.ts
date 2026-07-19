@@ -37,11 +37,11 @@ test.describe('Authentication', () => {
     await page.fill('input[name="password"]', 'definitely-wrong-password')
     await page.click('button[type="submit"]')
 
-    // NextAuth's credentials provider throws an Error whose message becomes
-    // the error code. The router redirects to /api/auth/error?error=<msg>
-    // (the app doesn't override pages.error). The error message is encoded
-    // in the URL query string — assert it's there.
-    await expect(page).toHaveURL(/error=Invalid/i, { timeout: 15_000 })
+    // After the native form POST, NextAuth redirects back to /auth/signin.
+    // The error appears as text on the page. Wait for it.
+    await page.waitForURL('**/auth/signin*', { timeout: 20_000 })
+    // The error message renders after the page reloads + React hydrates.
+    await expect(page.locator('body')).toContainText(/invalid email or password/i, { timeout: 15_000 })
   })
 
   test('logout', async ({ page }) => {

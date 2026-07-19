@@ -1228,3 +1228,175 @@ model ConsentRecord {
 
   @@index([userId, purpose])
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ONBOARDING — email verification, password reset, phone verification
+// (M2–M4). These models are separate from the legacy `VerificationToken`
+// table (which still backs the magic-link + legacy signup flows) so the
+// new audit-able, rate-limited flows don't interfere with existing tests.
+// ─────────────────────────────────────────────────────────────────────────────
+
+model EmailVerificationToken {
+  id        String   @id @default(cuid())
+  email     String
+  token     String   @unique
+  code      String   // 6-digit OTP for manual entry
+  expiresAt DateTime
+  usedAt    DateTime?
+  attempts  Int      @default(0)
+  createdAt DateTime @default(now())
+
+  @@index([email])
+  @@index([token])
+}
+
+model EmailVerificationAttempt {
+  id        String   @id @default(cuid())
+  email     String
+  ip        String?
+  userAgent String?
+  success   Boolean
+  reason    String?
+  createdAt DateTime @default(now())
+
+  @@index([email])
+}
+
+model PasswordResetToken {
+  id        String   @id @default(cuid())
+  email     String
+  token     String   @unique
+  expiresAt DateTime // 15 minutes
+  usedAt    DateTime?
+  attempts  Int      @default(0)
+  createdAt DateTime @default(now())
+
+  @@index([email])
+  @@index([token])
+}
+
+model PasswordResetAttempt {
+  id        String   @id @default(cuid())
+  email     String
+  ip        String?
+  userAgent String?
+  success   Boolean
+  reason    String?
+  createdAt DateTime @default(now())
+
+  @@index([email])
+}
+
+model PhoneVerification {
+  id         String   @id @default(cuid())
+  userId     String
+  phone      String
+  code       String   // 6-digit OTP
+  provider   String   // twilio | hubtel | mtn | noop
+  status     String   @default("pending") // pending | verified | expired | failed
+  attempts   Int      @default(0)
+  expiresAt  DateTime
+  verifiedAt DateTime?
+  createdAt  DateTime @default(now())
+
+  @@index([userId])
+  @@index([phone])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// MFA — TOTP devices, backup codes, login challenges
+// ─────────────────────────────────────────────────────────────────────────────
+
+model MFADevice {
+  id         String   @id @default(cuid())
+  userId     String
+  name       String   // e.g. "Google Authenticator"
+  secret     String   // TOTP secret (encrypted at rest — plaintext in dev)
+  algorithm  String   @default("SHA1")
+  digits     Int      @default(6)
+  period     Int      @default(30)
+  confirmed  Boolean  @default(false)
+  lastUsedAt DateTime?
+  createdAt  DateTime @default(now())
+
+  @@index([userId])
+}
+
+model MFABackupCode {
+  id        String   @id @default(cuid())
+  userId    String
+  code      String   @unique // hashed (sha256)
+  usedAt    DateTime?
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+}
+
+model MFAChallenge {
+  id         String   @id @default(cuid())
+  userId     String
+  challenge  String   @unique // random token
+  status     String   @default("pending") // pending | verified | expired | failed
+  attempts   Int      @default(0)
+  expiresAt  DateTime // 5 minutes
+  createdAt  DateTime @default(now())
+
+  @@index([userId])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// TENANT ISOLATION — multi-tenant support for SaaS / white-label
+// ─────────────────────────────────────────────────────────────────────────────
+model Tenant {
+  id        String   @id @default(cuid())
+  name      String
+  slug      String   @unique
+  type      String   @default("organization") // organization | workspace | merchant | partner
+  status    String   @default("active") // active | suspended | deleted
+  settings  String?  // JSON
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  members   TenantMember[]
+  billing   TenantBilling?
+
+  @@index([type, status])
+}
+
+model TenantMember {
+  id        String   @id @default(cuid())
+  tenantId  String
+  tenant    Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  userId    String
+  role      String   @default("member") // owner | admin | member | viewer
+  invitedAt DateTime?
+  joinedAt  DateTime @default(now())
+  createdAt DateTime @default(now())
+
+  @@unique([tenantId, userId])
+  @@index([userId])
+}
+
+model TenantRole {
+  id          String  @id @default(cuid())
+  tenantId    String
+  name        String
+  permissions String  @default("[]") // JSON array of permission keys
+  isDefault   Boolean @default(false)
+  createdAt   DateTime @default(now())
+
+  @@unique([tenantId, name])
+  @@index([tenantId])
+}
+
+model TenantBilling {
+  id          String   @id @default(cuid())
+  tenantId    String   @unique
+  tenant      Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  plan        String   @default("free") // free | starter | pro | enterprise
+  stripeCustomerId String?
+  status      String   @default("active")
+  currentPeriodStart DateTime?
+  currentPeriodEnd   DateTime?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}

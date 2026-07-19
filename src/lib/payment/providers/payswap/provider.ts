@@ -1,5 +1,5 @@
 /**
- * PaySwapPaymentProvider — adapts the PaySwap REST client to Coterie's
+ * PaySwapPaymentProvider — adapts the PaySwap REST SDK to Coterie's
  * {@link PaymentProvider} interface.
  *
  * CRITICAL DESIGN INVARIANT: PaySwap is a real blockchain payment processor.
@@ -9,18 +9,23 @@
  *
  * Concretely:
  *   - `mintTokens` is **NOT SUPPORTED**. PaySwap mints twin tokens as a side
- *     effect of a successful `deposit.completed` webhook. The app only
- *     creates the deposit intent (`chargeFiat` → `client.createDepositIntent`);
- *     the webhook handler in `webhook-handler.ts` credits the wallet when
- *     PaySwap reports the deposit completed.
+ *     effect of a successful `payment.completed` webhook. The app only
+ *     creates the payment intent (`chargeFiat` → `payments.createPaymentIntent`);
+ *     the webhook handler in `webhooks.ts` credits the wallet when PaySwap
+ *     reports the payment completed.
  *   - `burnTokens` is **NOT SUPPORTED**. PaySwap burns as a side effect of a
  *     successful `withdrawal.completed` webhook. The app only creates the
- *     withdrawal request (`payoutFiat` → `client.createWithdrawalRequest`).
+ *     withdrawal request (`payoutFiat` → `createWithdrawalRequest`).
  *
  * This keeps a hard separation: the app's ledger is authoritative for
  * *intent* (who asked for what); PaySwap is authoritative for *execution*
  * (what actually happened on-chain). The two are reconciled by the webhook
  * handler + the reconciliation service.
+ *
+ * The SDK lives at `@/infrastructure/payments/payswap` — this class is the
+ * thin adapter that maps the generic {@link PaymentProvider} interface onto
+ * the SDK's typed operation modules (`wallets`, `payments`, `transfers`,
+ * `webhooks`).
  *
  * For local dev without PaySwap credentials, the registry falls back to the
  * mock provider (which DOES implement mint/burn synchronously) so the UI
@@ -45,11 +50,13 @@ import {
   PaySwapClient,
   createPaySwapClient,
   isPaySwapConfigured,
-} from './client'
-import {
-  parseWebhook,
+  wallets as walletsApi,
+  payments as paymentsApi,
+  transfers as transfersApi,
   type PaySwapWebhookEvent,
-} from './webhook-handler'
+  type PaymentMethod,
+} from '@/infrastructure/payments/payswap'
+import { parseWebhook } from './webhook-handler'
 
 /**
  * PaySwap-backed implementation of the {@link PaymentProvider} interface.
@@ -89,16 +96,16 @@ export class PaySwapPaymentProvider implements PaymentProvider {
   }
 
   /**
-   * Provision a PaySwap wallet for `userId` + `currency`. Returns the
-   * provider wallet id + the public deposit address (stored on the
-   * `Wallet` row by `WalletService.ensureWallet`).
+   * Provision a PaySwap wallet for `userId` + `currency`. Delegates to
+   * `wallets.createWallet`. Returns the provider wallet id + the public
+   * deposit address (stored on the `Wallet` row by `WalletService.ensureWallet`).
    */
   async createWallet(
     userId: string,
     currency: string,
   ): Promise<CreateWalletResult> {
     const client = this.getClient()
-    const res = await client.createCustomerWallet(userId, currency)
+    const res = await walletsApi.createWallet(client, userId, currency)
     return {
       providerWalletId: res.walletId,
       address: res.address,
@@ -106,24 +113,24 @@ export class PaySwapPaymentProvider implements PaymentProvider {
   }
 
   /**
-   * Live balance read from PaySwap. NOTE: this is the *provider's* view of
-   * the balance — the app's local ledger (`Wallet.balance` +
-   * `LedgerEntry`s) remains authoritative for business logic. Used by the
-   * reconciliation service to detect drift.
+   * Live balance read from PaySwap. Delegates to `wallets.getBalance`.
+   * NOTE: this is the *provider's* view of the balance — the app's local
+   * ledger (`Wallet.balance` + `LedgerEntry`s) remains authoritative for
+   * business logic. Used by the reconciliation service to detect drift.
    */
   async getBalance(providerWalletId: string): Promise<GetBalanceResult> {
     const client = this.getClient()
-    const res = await client.getBalance(providerWalletId)
+    const res = await walletsApi.getBalance(client, providerWalletId)
     return { balance: res.balance, currency: res.currency }
   }
 
   /**
-   * Create a deposit intent at PaySwap. PaySwap handles the actual fiat
-   * charge via its own Stripe / PayPal / Flutterwave / momo / bank
-   * integrations — the app never sees the card or bank credentials. The
-   * returned `chargeId` is the PaySwap deposit intent id; the actual twin
-   * token mint happens server-side at PaySwap and is reported via the
-   * `deposit.completed` webhook.
+   * Create a payment intent at PaySwap. Delegates to
+   * `payments.createPaymentIntent`. PaySwap handles the actual fiat charge
+   * via its own Stripe / PayPal / Flutterwave / momo / bank integrations —
+   * the app never sees the card or bank credentials. The returned `chargeId`
+   * is the PaySwap intent id; the actual twin token mint happens server-side
+   * at PaySwap and is reported via the `payment.completed` webhook.
    *
    * `status` mapping:
    *   - `succeeded` → funds captured, mint in flight (rare for hosted flows)
@@ -137,11 +144,11 @@ export class PaySwapPaymentProvider implements PaymentProvider {
     method: FiatMethod,
   ): Promise<ChargeFiatResult> {
     const client = this.getClient()
-    const res = await client.createDepositIntent({
+    const res = await paymentsApi.createPaymentIntent(client, {
       walletId: providerWalletId,
-      fiatAmount,
-      fiatCurrency,
-      fiatMethod: method,
+      amount: fiatAmount,
+      currency: fiatCurrency,
+      method: mapFiatMethodToPaySwap(method),
     })
     const status: ChargeFiatResult['status'] =
       res.status === 'succeeded'
@@ -154,7 +161,7 @@ export class PaySwapPaymentProvider implements PaymentProvider {
 
   /**
    * NOT SUPPORTED. PaySwap mints twin tokens as a side effect of
-   * `deposit.completed`; the app must never mint directly. Throws
+   * `payment.completed`; the app must never mint directly. Throws
    * {@link UnsupportedOperationError}. The mock provider implements this
    * for local dev (synchronous mint) — that's the only reason it exists on
    * the interface.
@@ -166,7 +173,7 @@ export class PaySwapPaymentProvider implements PaymentProvider {
     _chargeId: string,
   ): Promise<MintTokensResult> {
     throw new UnsupportedOperationError(
-      'PaySwap does not support direct minting. Twin tokens are minted by PaySwap as a side effect of a completed deposit intent; credit the wallet when the `deposit.completed` webhook arrives.',
+      'PaySwap does not support direct minting. Twin tokens are minted by PaySwap as a side effect of a completed payment intent; credit the wallet when the `payment.completed` webhook arrives.',
       { provider: 'payswap', operation: 'mintTokens' },
     )
   }
@@ -188,10 +195,16 @@ export class PaySwapPaymentProvider implements PaymentProvider {
   }
 
   /**
-   * Initiate a fiat payout (money-out). PaySwap burns the twin tokens and
+   * Initiate a fiat payout (money-out). Delegates to the legacy
+   * `createWithdrawalRequest` method on the client (PaySwap's
+   * `POST /v1/withdrawals` endpoint). PaySwap burns the twin tokens and
    * pays out fiat via the configured method; the `payoutId` is the PaySwap
    * withdrawal id. Final settlement arrives via `withdrawal.completed` /
    * `withdrawal.failed` webhook.
+   *
+   * Once PaySwap unifies deposits + withdrawals under `/payments/intents`,
+   * this will switch to `payments.createPaymentIntent` with a withdrawal
+   * flag. For now the dedicated `/withdrawals` endpoint is the canonical path.
    */
   async payoutFiat(
     providerWalletId: string,
@@ -217,9 +230,10 @@ export class PaySwapPaymentProvider implements PaymentProvider {
   }
 
   /**
-   * Transfer twin tokens between two PaySwap wallets. Used for subscription
-   * payments, upkeep splits, escrow releases, fees. Returns the PaySwap
-   * transfer id + on-chain tx hash.
+   * Transfer twin tokens between two PaySwap wallets. Delegates to
+   * `transfers.createTransfer`. Used for subscription payments, upkeep
+   * splits, escrow releases, fees. Returns the PaySwap transfer id +
+   * on-chain tx hash.
    */
   async transfer(
     fromProviderWalletId: string,
@@ -229,7 +243,7 @@ export class PaySwapPaymentProvider implements PaymentProvider {
     memo?: string,
   ): Promise<TransferResult> {
     const client = this.getClient()
-    const res = await client.transfer({
+    const res = await transfersApi.createTransfer(client, {
       fromWalletId: fromProviderWalletId,
       toWalletId: toProviderWalletId,
       amount,
@@ -247,8 +261,9 @@ export class PaySwapPaymentProvider implements PaymentProvider {
 
   /**
    * Verify a PaySwap webhook signature + parse the canonical envelope.
-   * Returns `{ verified: false }` on signature failure so the route handler
-   * can respond 401 without leaking why.
+   * Delegates to `webhooks.parseWebhook`. Returns `{ verified: false }` on
+   * signature failure so the route handler can respond 401 without leaking
+   * why.
    */
   async verifyWebhook(
     headers: Record<string, string>,
@@ -271,6 +286,8 @@ export class PaySwapPaymentProvider implements PaymentProvider {
 
   /**
    * Fetch a PaySwap transaction by hash (explorer / reconciliation use).
+   * Delegates to `client.getTransaction` (the canonical
+   * `GET /v1/transactions/{txHash}` endpoint).
    */
   async getTransaction(txHash: string): Promise<GetTransactionResult> {
     const client = this.getClient()
@@ -299,6 +316,22 @@ export class PaySwapPaymentProvider implements PaymentProvider {
       )
     }
   }
+}
+
+/**
+ * Map the app's loose `FiatMethod` string to a canonical PaySwap
+ * {@link PaymentMethod}. Unrecognised values default to `CARD` (PaySwap's
+ * most common rail).
+ */
+function mapFiatMethodToPaySwap(method: FiatMethod): PaymentMethod {
+  const m = (method ?? '').trim().toLowerCase()
+  if (m === 'card' || m === 'stripe') return 'CARD'
+  if (m === 'bank' || m === 'bank_transfer') return 'BANK_TRANSFER'
+  if (m === 'momo' || m === 'mobile_money' || m === 'mobile-money') {
+    return 'MOBILE_MONEY'
+  }
+  if (m === 'payswap' || m === 'payswap_wallet') return 'PAYSWAP_WALLET'
+  return 'CARD'
 }
 
 /**

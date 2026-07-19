@@ -35,6 +35,11 @@ import {
   IdempotencyConflictError,
 } from '../../errors'
 import { createPaySwapClient, PaySwapClient } from './client'
+import {
+  payments as paymentsApi,
+  type MobileMoneyProvider,
+  type PaymentMethod,
+} from '@/infrastructure/payments/payswap'
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Result shapes (structurally compatible with WalletService.DepositResult /
@@ -239,12 +244,18 @@ export class PaySwapWalletProviderClass {
    * Initiate a PaySwap-backed deposit:
    *   1. tx — claim idempotency, create PaymentIntent (reserved→validated) +
    *      DepositIntent.
-   *   2. external — `client.createDepositIntent` (PaySwap charges fiat).
+   *   2. external — `payments.createPaymentIntent` (PaySwap charges fiat).
    *   3. tx — store PaySwap intentId on DepositIntent.providerChargeId, mark
    *      PaymentIntent `transferring` (awaiting webhook), complete idempotency.
    *
    * The wallet is NOT credited here — `webhook-handler.handleDepositCompleted`
-   * credits it when PaySwap reports `deposit.completed`.
+   * credits it when PaySwap reports `payment.completed`.
+   *
+   * Mobile money support: pass a `mobileMoneyProvider` (`'MTN' | 'VODAFONE' |
+   * 'AIRTELTIGO' | 'HUBTEL'`) to route the charge through that MNO. When
+   * `fiatMethod` is `'momo'` and `mobileMoneyProvider` is omitted, the call
+   * still succeeds but PaySwap will prompt the user to pick a provider on the
+   * hosted checkout page.
    *
    * Returns `{ intentId, status: 'pending', hostedUrl?, balanceAfter }`. If
    * `hostedUrl` is present, the UI should redirect the user there to
@@ -257,6 +268,7 @@ export class PaySwapWalletProviderClass {
     fiatMethod: string,
     idempotencyKey: string,
     actorId?: string,
+    mobileMoneyProvider?: MobileMoneyProvider,
   ): Promise<PaySwapDepositResult> {
     if (!Number.isFinite(amount) || amount <= 0) {
       throw new PaymentError('Deposit amount must be a positive number.', {
@@ -289,7 +301,11 @@ export class PaySwapWalletProviderClass {
           currency,
           fiatMethod,
           idempotencyKey,
-          metadata: JSON.stringify({ fiatMethod, provider: 'payswap' }),
+          metadata: JSON.stringify({
+            fiatMethod,
+            provider: 'payswap',
+            ...(mobileMoneyProvider ? { mobileMoneyProvider } : {}),
+          }),
         },
       })
       const deposit = await tx.depositIntent.create({
@@ -313,20 +329,30 @@ export class PaySwapWalletProviderClass {
     const intent = phase1.intent!
 
     // Phase 2 — PaySwap call (outside tx).
+    //
+    // Uses the new `payments.createPaymentIntent` SDK function which
+    // supports the `mobileMoneyProvider` parameter for MOBILE_MONEY rails.
+    // The canonical `PaymentMethod` is derived from the app's `fiatMethod`
+    // string — unrecognised values map to `CARD` (PaySwap's default).
     let payswapIntentId: string
     let hostedUrl: string | undefined
     try {
       const returnUrl = `${process.env.NEXTAUTH_URL ?? ''}/wallet?deposit=${intent.id}`
-      const res = await this.client_().createDepositIntent(
-        {
-          walletId: wallet.providerWalletId!,
-          fiatAmount: amount,
-          fiatCurrency: currency,
-          fiatMethod,
-          returnUrl,
-        },
+      const method = mapFiatMethodToPaySwapMethod(fiatMethod)
+      const res = await paymentsApi.createPaymentIntent(this.client_(), {
+        walletId: wallet.providerWalletId!,
+        amount,
+        currency,
+        method,
+        ...(mobileMoneyProvider ? { mobileMoneyProvider } : {}),
+        returnUrl,
         idempotencyKey,
-      )
+        metadata: {
+          coterieIntentId: intent.id,
+          fiatMethod,
+          ...(mobileMoneyProvider ? { mobileMoneyProvider } : {}),
+        },
+      })
       payswapIntentId = res.intentId
       hostedUrl = res.hostedUrl
       if (res.status === 'failed') {
@@ -353,7 +379,7 @@ export class PaySwapWalletProviderClass {
       })
       throw err instanceof PaymentError
         ? err
-        : new PaymentError('PaySwap createDepositIntent failed.', {
+        : new PaymentError('PaySwap createPaymentIntent failed.', {
             code: 'PAYSWAP_DEPOSIT_ERROR',
             statusCode: 502,
             details: {
@@ -397,8 +423,14 @@ export class PaySwapWalletProviderClass {
           hostedUrl: hostedUrl ?? null,
           provider: 'payswap',
           operation: 'deposit_awaiting_webhook',
+          ...(mobileMoneyProvider ? { mobileMoneyProvider } : {}),
         },
-        metadata: { idempotencyKey, operation: 'deposit', provider: 'payswap' },
+        metadata: {
+          idempotencyKey,
+          operation: 'deposit',
+          provider: 'payswap',
+          ...(mobileMoneyProvider ? { mobileMoneyProvider } : {}),
+        },
       })
       await completeIdempotency(tx, idempotencyKey, result)
       return result
@@ -652,6 +684,22 @@ export class PaySwapWalletProviderClass {
     // best-effort polling hook, not the source of truth.
     return { status: 'pending' }
   }
+}
+
+/**
+ * Map the app's loose `fiatMethod` string (from the wallet-service /
+ * PaymentProvider interface) to a canonical PaySwap {@link PaymentMethod}.
+ * Unrecognised values default to `CARD` (PaySwap's most common rail).
+ */
+function mapFiatMethodToPaySwapMethod(fiatMethod: string): PaymentMethod {
+  const m = (fiatMethod ?? '').trim().toLowerCase()
+  if (m === 'card' || m === 'stripe') return 'CARD'
+  if (m === 'bank' || m === 'bank_transfer') return 'BANK_TRANSFER'
+  if (m === 'momo' || m === 'mobile_money' || m === 'mobile-money') {
+    return 'MOBILE_MONEY'
+  }
+  if (m === 'payswap' || m === 'payswap_wallet') return 'PAYSWAP_WALLET'
+  return 'CARD'
 }
 
 /**

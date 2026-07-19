@@ -1,0 +1,50 @@
+# Coterie — Firebase App Hosting configuration
+# Deploy: firebase deploy --only apphosting
+
+runConfig:
+  minInstanceCount: 1
+  maxInstanceCount: 10
+  concurrency: 100
+  cpu: 2
+  memoryMiB: 1024
+  timeoutSeconds: 60
+
+environmentVariables:
+  - variable: NODE_ENV
+    value: production
+  - variable: NEXTAUTH_SECRET
+    secret: nextauth-secret
+  - variable: NEXTAUTH_URL
+    value: https://your-project.web.app
+  - variable: DEMO_ENVIRONMENT
+    value: "false"
+  - variable: DATABASE_URL
+    secret: database-url
+  - variable: REDIS_URL
+    secret: redis-url
+  - variable: PAYMENT_PROVIDER
+    value: payswap
+  - variable: PAYSWAP_API_URL
+    value: https://api.payswap.io
+  - variable: PAYSWAP_API_KEY
+    secret: payswap-api-key
+  - variable: PAYSWAP_WEBHOOK_SECRET
+    secret: payswap-webhook-secret
+  - variable: PAYSWAP_ENVIRONMENT
+    value: production
+  - variable: STORAGE_PROVIDER
+    value: firebase
+  - variable: FIREBASE_STORAGE_BUCKET
+    value: your-project.appspot.com
+  - variable: QUEUE_PROVIDER
+    value: redis
+  - variable: WORKER_MODE
+    value: "false"
+  - variable: LOG_LEVEL
+    value: info
+  - variable: SENTRY_DSN
+    secret: sentry-dsn
+
+# Cloud SQL connection (set up via Firebase console)
+# DATABASE_URL should point to your Cloud SQL PostgreSQL instance:
+# postgresql://user:pass@/coterie?host=/cloudsql/project:region:instance

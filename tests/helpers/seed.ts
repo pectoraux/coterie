@@ -248,6 +248,15 @@ export async function cleanDb(): Promise<void> {
     'Account',
     'VerificationToken',
     'User',
+    // onboarding / MFA (M2–M4)
+    'EmailVerificationAttempt',
+    'EmailVerificationToken',
+    'PasswordResetAttempt',
+    'PasswordResetToken',
+    'PhoneVerification',
+    'MFABackupCode',
+    'MFADevice',
+    'MFAChallenge',
   ]
 
   for (const table of tableOrder) {

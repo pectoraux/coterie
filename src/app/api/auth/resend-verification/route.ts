@@ -2,10 +2,17 @@ import { NextResponse } from 'next/server'
 import { db } from '@/lib/db'
 import { randomBytes, newRequestId } from '@/lib/crypto'
 import { auditLog } from '@/lib/audit'
+import { rateLimit } from '@/lib/redis/rate-limiter'
+import { sendEmail, appBaseUrl } from '@/lib/email'
 
 export const dynamic = 'force-dynamic'
 
-function problem(status: number, title: string, detail: string, requestId: string) {
+function problem(
+  status: number,
+  title: string,
+  detail: string,
+  requestId: string,
+) {
   return NextResponse.json(
     { type: 'about:blank', title, status, detail, requestId },
     { status, headers: { 'Content-Type': 'application/problem+json' } },
@@ -14,23 +21,47 @@ function problem(status: number, title: string, detail: string, requestId: strin
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
+function genOtp(): string {
+  const n = randomBytes(4).readUInt32BE(0) % 1_000_000
+  return String(n).padStart(6, '0')
+}
+
 /**
- * Generate a fresh email-verification token (long token + 6-digit OTP) for the
- * supplied email. Idempotent: burns any prior `email_verify` tokens for the
- * same identifier before issuing new ones. In dev the OTP + link are logged.
+ * POST /api/auth/resend-verification
+ *
+ * Body: { email }
+ *
+ * Generates a fresh EmailVerificationToken (long token + 6-digit OTP) for the
+ * supplied email. Idempotent: burns any prior unused tokens for the same
+ * email before issuing new ones.
+ *
+ * Rate limited: 3 per hour per email. Returns a generic `{ ok: true }` when
+ * the user isn't found (no email enumeration).
  */
 export async function POST(req: Request) {
   const requestId = newRequestId()
   try {
     const body = await req.json().catch(() => ({}))
-    const { email } = body as { email?: string }
-    const trimmedEmail = (email || '').trim().toLowerCase()
+    const { email: rawEmail } = body as { email?: string }
+    const email = (rawEmail || '').trim().toLowerCase()
 
-    if (!EMAIL_RE.test(trimmedEmail)) {
+    if (!EMAIL_RE.test(email)) {
       return problem(400, 'Invalid email', 'A valid email is required.', requestId)
     }
 
-    const user = await db.user.findUnique({ where: { email: trimmedEmail } })
+    // Rate limit: 3 / hour / email.
+    const rl = await rateLimit(`resend-verify:${email}`, 3, 60 * 60 * 1000)
+    if (!rl.allowed) {
+      return problem(
+        429,
+        'Too Many Requests',
+        `Too many resend requests. Retry after ${rl.retryAfter}s.`,
+        requestId,
+        { retryAfter: rl.retryAfter },
+      )
+    }
+
+    const user = await db.user.findUnique({ where: { email } })
     if (!user) {
       // Don't leak whether the email exists — return a generic ok.
       return NextResponse.json({ ok: true })
@@ -39,49 +70,45 @@ export async function POST(req: Request) {
       return problem(409, 'Already verified', 'This email is already verified.', requestId)
     }
 
-    const otp = String(Math.floor(100000 + Math.random() * 900000))
+    const otp = genOtp()
     const longToken = randomBytes(32).toString('hex')
 
     await db.$transaction(async (tx) => {
-      // Burn prior tokens for this identifier.
-      await tx.verificationToken.deleteMany({
-        where: { identifier: trimmedEmail, purpose: 'email_verify' },
-      })
-      await tx.verificationToken.create({
+      // Burn prior tokens for this email.
+      await tx.emailVerificationToken.deleteMany({ where: { email } })
+      await tx.emailVerificationToken.create({
         data: {
-          identifier: trimmedEmail,
+          email,
           token: longToken,
-          expires: new Date(Date.now() + 24 * 60 * 60 * 1000),
-          purpose: 'email_verify',
-        },
-      })
-      await tx.verificationToken.create({
-        data: {
-          identifier: trimmedEmail,
-          token: `otp:${otp}`,
-          expires: new Date(Date.now() + 60 * 60 * 1000),
-          purpose: 'email_verify',
+          code: otp,
+          expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
         },
       })
     })
 
     await auditLog({
-      action: 'user.email.verification_resent',
+      action: 'user.email_verification_resent',
       entityType: 'User',
       entityId: user.id,
       actorId: user.id,
       outcome: 'success',
     })
 
-    if (process.env.NODE_ENV !== 'production' || !process.env.SMTP_HOST) {
-      console.log('────── resend email-verify ──────')
-      console.log(`To:   ${trimmedEmail}`)
-      console.log(`OTP:  ${otp}`)
-      console.log(
-        `Link: ${process.env.NEXTAUTH_URL || 'http://localhost:3000'}/auth/signin?verify=${longToken}`,
-      )
-      console.log('─────────────────────────────────')
-    }
+    const verifyLink = `${appBaseUrl()}/auth/signin?verify=${longToken}`
+    await sendEmail({
+      to: email,
+      subject: 'Your Coterie verification code',
+      text: `Your new Coterie verification code is ${otp}.
+
+Or click the link below:
+${verifyLink}
+
+This code expires in 24 hours.`,
+      html: `<p>Your new Coterie verification code is:</p>
+<p style="font-size:24px;font-weight:700;letter-spacing:6px">${otp}</p>
+<p>Or click <a href="${verifyLink}">this link</a>.</p>
+<p style="color:#888">This code expires in 24 hours.</p>`,
+    })
 
     return NextResponse.json({
       ok: true,

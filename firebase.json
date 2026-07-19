@@ -1,0 +1,39 @@
+{
+  "hosting": {
+    "source": ".",
+    "ignore": [
+      "node_modules/**",
+      ".next/**",
+      "db/**",
+      "storage/**",
+      "backups/**"
+    ],
+    "rewrites": [
+      {
+        "source": "/api/**",
+        "run": {
+          "serviceId": "coterie",
+          "region": "us-central1"
+        }
+      },
+      {
+        "source": "/auth/**",
+        "run": {
+          "serviceId": "coterie",
+          "region": "us-central1"
+        }
+      },
+      {
+        "source": "/onboarding",
+        "run": {
+          "serviceId": "coterie",
+          "region": "us-central1"
+        }
+      },
+      {
+        "source": "/**",
+        "destination": "/index.html"
+      }
+    ]
+  }
+}

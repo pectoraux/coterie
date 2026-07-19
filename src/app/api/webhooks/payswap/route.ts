@@ -31,9 +31,10 @@ import { NextResponse } from 'next/server'
 import { db } from '@/lib/db'
 import { newRequestId } from '@/lib/crypto'
 import {
-  PaySwapWebhookHandler,
+  parseWebhook,
+  handleEvent,
   type PaySwapWebhookEvent,
-} from '@/lib/payment/providers/payswap'
+} from '@/infrastructure/payments/payswap'
 
 export const dynamic = 'force-dynamic'
 
@@ -69,12 +70,18 @@ export async function POST(req: Request) {
   }
 
   // 2-3. Verify + parse.
+  //
+  // The new `parseWebhook` enforces BOTH signature validity AND timestamp
+  // freshness (rejects events whose `X-PaySwap-Timestamp` is >5 min old or
+  // in the future). The signing scheme is
+  // `HMAC-SHA256(timestamp + rawBody, PAYSWAP_WEBHOOK_SECRET)` compared with
+  // `timingSafeEqual`.
   const headers: Record<string, string> = {}
   req.headers.forEach((value, key) => {
     headers[key.toLowerCase()] = value
   })
 
-  const parsed = PaySwapWebhookHandler.parseWebhook(rawBody, headers)
+  const parsed = parseWebhook(rawBody, headers)
   if (!parsed.verified || !parsed.event) {
     console.warn(
       `[PaySwap webhook] verification failed: ${parsed.error ?? 'unknown'}; reqId=${requestId}`,
@@ -138,7 +145,7 @@ export async function POST(req: Request) {
 
   // 6. Dispatch.
   try {
-    await PaySwapWebhookHandler.handleWebhookEvent(event)
+    await handleEvent(event)
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)
     console.error(

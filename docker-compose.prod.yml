@@ -1,0 +1,162 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Coterie — Production Docker Compose
+#
+# This is the full production stack. Usage:
+#   docker compose -f docker-compose.prod.yml up -d
+#
+# Services: app, postgres, redis, worker, nginx
+# ─────────────────────────────────────────────────────────────────────────────
+
+services:
+  # ── PostgreSQL (primary database) ──
+  postgres:
+    image: postgres:16-alpine
+    restart: always
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-coterie}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-coterie}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-coterie} -d ${POSTGRES_DB:-coterie}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    # Don't expose DB port externally in production
+
+  # ── Redis (cache + queue + presence) ──
+  redis:
+    image: redis:7-alpine
+    restart: always
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "512mb", "--maxmemory-policy", "allkeys-lru", "--requirepass", "${REDIS_PASSWORD:?Set REDIS_PASSWORD}"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── App (Next.js standalone) ──
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: always
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      HOSTNAME: "0.0.0.0"
+      # Database
+      DATABASE_URL: "postgresql://${POSTGRES_USER:-coterie}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-coterie}?schema=public&connection_limit=10&pool_timeout=10"
+      # Auth
+      NEXTAUTH_SECRET: ${NEXTAUTH_SECRET:?Set NEXTAUTH_SECRET}
+      NEXTAUTH_URL: ${NEXTAUTH_URL:?Set NEXTAUTH_URL}
+      DEMO_ENVIRONMENT: "false"
+      # OAuth (optional)
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+      GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+      # SMTP
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      EMAIL_FROM: ${EMAIL_FROM:-Coterie <no-reply@coterie.app>}
+      # PaySwap
+      PAYMENT_PROVIDER: "payswap"
+      PAYSWAP_API_URL: ${PAYSWAP_API_URL:-https://api.payswap.io}
+      PAYSWAP_API_KEY: ${PAYSWAP_API_KEY:?Set PAYSWAP_API_KEY}
+      PAYSWAP_API_SECRET: ${PAYSWAP_API_SECRET:-}
+      PAYSWAP_WEBHOOK_SECRET: ${PAYSWAP_WEBHOOK_SECRET:?Set PAYSWAP_WEBHOOK_SECRET}
+      PAYSWAP_ENVIRONMENT: ${PAYSWAP_ENVIRONMENT:-production}
+      # Storage
+      STORAGE_PROVIDER: ${STORAGE_PROVIDER:-s3}
+      S3_BUCKET: ${S3_BUCKET:-}
+      S3_REGION: ${S3_REGION:-}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
+      # Redis
+      REDIS_URL: "redis://:${REDIS_PASSWORD}@redis:6379"
+      QUEUE_PROVIDER: "redis"
+      # Workers (app runs workers in-process; dedicated worker container below)
+      WORKER_MODE: "false"
+      # Observability
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      SENTRY_DSN: ${SENTRY_DSN:-}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      # SMS
+      SMS_PROVIDER: ${SMS_PROVIDER:-noop}
+      # MFA
+      # Push
+      VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:-}
+      VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
+    expose:
+      - "3000"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+
+  # ── Worker (dedicated background jobs) ──
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: always
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      # Same as app, but WORKER_MODE=true
+      NODE_ENV: production
+      DATABASE_URL: "postgresql://${POSTGRES_USER:-coterie}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-coterie}?schema=public&connection_limit=5"
+      NEXTAUTH_SECRET: ${NEXTAUTH_SECRET}
+      REDIS_URL: "redis://:${REDIS_PASSWORD}@redis:6379"
+      QUEUE_PROVIDER: "redis"
+      WORKER_MODE: "true"
+      PAYMENT_PROVIDER: "payswap"
+      PAYSWAP_API_URL: ${PAYSWAP_API_URL:-}
+      PAYSWAP_API_KEY: ${PAYSWAP_API_KEY}
+      PAYSWAP_WEBHOOK_SECRET: ${PAYSWAP_WEBHOOK_SECRET}
+      STORAGE_PROVIDER: ${STORAGE_PROVIDER:-s3}
+      S3_BUCKET: ${S3_BUCKET:-}
+      S3_REGION: ${S3_REGION:-}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      SENTRY_DSN: ${SENTRY_DSN:-}
+    command: ["node", "server.js"]
+
+  # ── Nginx (reverse proxy + TLS) ──
+  nginx:
+    image: nginx:alpine
+    restart: always
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/certs:/etc/nginx/certs:ro
+      - nginx_logs:/var/log/nginx
+    profiles: ["nginx"]  # Only starts with --profile nginx (for TLS)
+
+volumes:
+  pgdata:
+  redisdata:
+  nginx_logs:
