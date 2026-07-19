@@ -1,0 +1,38 @@
+{
+  "appId": "app.coterie.mobile",
+  "appName": "Coterie",
+  "webDir": ".next/standalone/public",
+  "server": {
+    "url": "https://app.coterie.app",
+    "cleartext": true
+  },
+  "plugins": {
+    "SplashScreen": {
+      "launchShowDuration": 2000,
+      "backgroundColor": "#0f1a17",
+      "androidSplashResourceName": "splash",
+      "iosSplashResourceName": "Splash",
+      "showSpinner": false
+    },
+    "PushNotifications": {
+      "presentationOptions": ["badge", "sound", "alert"]
+    },
+    "LocalNotifications": {
+      "smallIcon": "ic_stat_icon",
+      "iconColor": "#0f6f5c",
+      "sound": "beep.wav"
+    },
+    "Geolocation": {
+      "permissions": ["location"]
+    },
+    "Camera": {
+      "permissions": ["camera", "photos"]
+    },
+    "BiometricAuth": {
+      "iosFaceIDPermission": "Use Face ID to unlock Coterie",
+      "androidTitle": "Biometric Authentication",
+      "androidSubtitle": "Use your fingerprint or face to unlock"
+    }
+  },
+  "cordova": {}
+}

@@ -41,4 +41,7 @@ export async function register(): Promise<void> {
 
   const { startBackgroundWorkers } = await import('./lib/runtime/worker')
   startBackgroundWorkers()
+
+  // AI agents are registered lazily on first API call to /api/ai/agent
+  // (not at boot) to avoid import chain issues during instrumentation.
 }

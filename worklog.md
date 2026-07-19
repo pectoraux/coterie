@@ -2474,3 +2474,580 @@ Stage Summary:
   * "Change password" UI in security-view is still "Coming soon" (out of scope for M2-M4 — would need a `/api/auth/change-password` endpoint).
   * The `mfaToken` challenge is burned on use (single-use) — if the user's network drops between `verify-challenge` and the form POST, they'll need to re-enter the TOTP code. Acceptable trade-off for security.
   * Phone verification UI (entering the SMS OTP) is not yet wired into the onboarding wizard — the API exists (`/api/auth/verify-phone`) but the wizard would need a step 2b to prompt for it. Out of scope for this task.
+
+---
+Task ID: L4-L6
+Agent: main (Z.ai Code)
+Task: Identity & Trust Layer (L4), Risk Engine (L5), Merchant/Partner Platform (L6)
+
+## Context
+Read `/home/z/my-project/worklog.md` (skimmed last 3 sections — M1 PaySwap SDK, M2-M4 onboarding/MFA, I9-I11 integrity). Read the existing schema (`prisma/schema.prisma` — 1402 lines, 60+ models), `src/lib/db.ts`, `src/lib/audit.ts` (auditLog + withAudit helpers, accepts `tx` for transaction joins), `src/lib/auth/session.ts` (requireUser/requirePermission/requireAdmin/requireRole + AuthError), `src/lib/auth/permissions.ts` (PERMISSIONS catalog + DEFAULT_ROLE_GRANTS + seedPermissions + cached userHasPermission), `tests/helpers/seed.ts` (cleanDb with PRAGMA foreign_keys=OFF + dependency-ordered table list), `src/lib/payment/wallet-service.ts` (1721-line WalletService with deposit/withdraw intent pipeline — the integration point for risk hooks), `src/app/api/admin/users/route.ts` (admin route pattern), `src/app/api/wallet/route.ts` (requirePermission + requestId pattern).
+
+## Part 0 — Schema (Prisma)
+
+**Name collision resolved:** the existing `VerificationProvider` model (line 715, used by `verification-service.ts` for in-person/lab verification providers) would conflict with the task spec's `VerificationProvider` for identity vendors. The identity-verification provider catalog is named **`IdentityVerificationProvider`** (documented in a schema comment).
+
+Appended 12 new models to BOTH `prisma/schema.prisma` and `prisma/schema.postgres.prisma` (kept in sync per project convention):
+- **Identity & Trust (L4):** `IdentityVerification`, `IdentityDocument`, `IdentityVerificationProvider`, `VerificationAttempt`
+- **Risk (L5):** `RiskAssessment` (with `@@index([userId, createdAt])` + `@@index([action, createdAt])` for the admin review queue)
+- **Merchant (L6):** `Merchant`, `MerchantProfile`, `MerchantStaff` (`@@unique([merchantId, userId])`), `MerchantSettlement`, `MerchantTransaction`, `MerchantApiKey` (`keyHash @unique`)
+
+Fixed the `MerchantApiKey.scopes` default — Prisma doesn't accept single-quoted string defaults, used `@default("[\"payments:write\",\"wallets:read\"]")` (escaped double quotes).
+
+**Pre-existing schema break fixed:** a parallel agent (PaySwap certification task) added `UserPaymentProfile` + `MobileMoneyAccount` + `BankAccount` + `SavedCard` models with `mobileMoneyAccounts/bankAccounts/cards` relation arrays on `UserPaymentProfile` but NO back-relation fields on the child models. This prevented `prisma db push` from validating. Fixed by adding `profile UserPaymentProfile @relation(fields: [profileId], references: [id], onDelete: Cascade)` to each child model. (The parallel agent's models were only in `schema.prisma`, not `schema.postgres.prisma` — left as-is; the parallel agent will sync them.)
+
+Updated `tests/helpers/seed.ts` cleanDb table list (in dependency order — children before parents): appended `VerificationAttempt`, `IdentityDocument`, `IdentityVerification`, `IdentityVerificationProvider`, `RiskAssessment`, `MerchantApiKey`, `MerchantTransaction`, `MerchantSettlement`, `MerchantStaff`, `MerchantProfile`, `Merchant` + the 5 Ghana payment tables (`SavedCard`, `BankAccount`, `MobileMoneyAccount`, `PaymentMethodPreference`, `UserPaymentProfile`).
+
+## Part 1 — Identity & Trust Layer (L4)
+
+`src/lib/identity/provider.ts` — `IdentityProvider` interface with `verify(documentType, documentData, images)` returning `{ verified, extractedData?, providerReference?, trustScoreBoost, failureReason? }`. Plus `IdentityDocumentType` (`ghana_card | passport | driver_license`), `IdentityDocumentData`, `IdentityDocumentImages`, `IdentityVerifyResult` types.
+
+`src/lib/identity/providers/ghana-card.ts` — `GhanaCardProvider` (name=`ghana_card_api`, displayName=`Ghana Card (NIA)`). Validates PIN format `^(?:GHA-)?\d{10}$` (10-digit personal id, optionally GHA-prefixed). **Stub** returns `verified=true` in dev with `trustScoreBoost=30` + extractedData `{ pin, holderName, dateOfBirth, nationality, gender, verifiedBy, verifiedAt }`. Documents the NIA `POST /api/v1/verify-pin` integration point. Logs a warning in production.
+
+`src/lib/identity/providers/passport.ts` — `PassportProvider` (name=`passport`). Validates passport number `^[A-Z0-9]{6,12}$`. Stub returns `verified=true` with `trustScoreBoost=25`. Documents Jumio/Onfido integration point.
+
+`src/lib/identity/providers/manual.ts` — `ManualProvider` (name=`manual`). **Always** returns `verified=false` with `failureReason='Queued for manual review by an admin.'` + `trustScoreBoost=0`. The actual verification happens via the admin PATCH endpoint. ExtractedData includes a masked document number (`<2chars>***<2chars>`). Exports `MANUAL_REVIEW_TRUST_BOOST = 20` for the admin approve flow.
+
+`src/lib/identity/registry.ts` — `getIdentityProvider(name)` factory (throws on unknown provider). `providerForDocumentType(documentType)` resolves document-type → provider (`ghana_card` → GhanaCard, `passport`/`driver_license` → Passport, default → Manual). Registry includes aliases (`jumio`, `onfido` → passport provider stub). `listIdentityProviderNames()` for introspection.
+
+`src/lib/identity/service.ts`:
+- `requestVerification(input)` — hashes the document number with `sha256(documentType:number)` BEFORE persistence (never store raw PII). Calls the provider BEFORE the transaction (so a slow provider doesn't hold a write lock). Creates `IdentityVerification` + `IdentityDocument` + `VerificationAttempt` atomically. On `verified=true`: sets status=`verified`, `verifiedAt=now`, `expiresAt=now+365d`. On failure: status=`submitted` (queued for manual review or retry). Audit logs `identity.verified` / `identity.submitted`.
+- `getVerificationStatus(userId)` — returns `{ current, verified, counts }` (most-recent verification, highest-status verified verification, aggregate counts by status).
+- `getTrustScore(userId)` — 0–100 weighted score over 6 factors: identity verification (35), account age (15), transaction history (15), rating history (15), verification badges (10), MFA enabled (10). Each factor returns `{ name, contribution, description }`. Score clamped to [0, 100].
+- `expireVerifications()` — `updateMany` setting `status='expired'` where `status='verified' AND expiresAt < now()`. Returns count. For the cleanup worker.
+- `adminApproveManual({ verificationId, actorId, trustScoreBoost?, reason? })` — sets status=`verified`, applies boost (default 20), sets `verifiedAt=now` + `expiresAt=now+365d`, creates a `VerificationAttempt` row, audit logs `identity.admin.approve`. Throws if not found or already verified.
+- `adminRejectManual({ verificationId, actorId, reason })` — sets status=`rejected`, creates `VerificationAttempt` with `failureReason`, audit logs `identity.admin.reject`.
+
+**API routes:**
+- `POST /api/identity/verify` — requires `requireUser`. Body: `{ documentType, documentData, images?, providerName? }`. Extracts IP/userAgent from headers. Returns `{ ok, verificationId, documentId, attemptId, status, verified, trustScoreBoost, providerReference?, failureReason? }`.
+- `GET /api/identity/status` — requires `requireUser`. Returns `{ verification, trustScore }`.
+- `GET /api/admin/identity?status=submitted&limit=50` — requires `admin.identity.manage`. Returns the pending verification queue with user + document info joined.
+- `PATCH /api/admin/identity` — requires `admin.identity.manage`. Body: `{ verificationId, action: 'approve'|'reject', reason?, trustScoreBoost? }`. Approve/reject a manual verification.
+
+## Part 2 — Risk Engine (L5)
+
+`src/lib/risk/engine.ts` — `RiskEngine` class with `assess(input: RiskInput): Promise<RiskScore>`. Implements all 9 factors from the spec:
+
+1. **Account age** — `<7d` → 90, `<30d` → 50, `<90d` → 20, `≥90d` → 0
+2. **Transaction history** — failed/total ratio: `>50%` → 80, `>25%` → 40, `>10%` → 20, else 0. No history → 30.
+3. **Identity status** — verified → 0, unverified → 20
+4. **Device reputation** — known device → 0 (trusted) or 5 (untrusted), new device → 15, no deviceId → 5
+5. **Payment failures (24h)** — `≥3` → 30, `2` → 20, `1` → 10, else 0
+6. **Location anomalies** — heuristic: private/loopback IP → 0; profile location set + foreign-looking IP → 25; else 0. (Documents that a real geo-IP lookup (MaxMind/ipinfo) should replace the heuristic in production.)
+7. **Velocity (1h)** — `>10` → 40, `>5` → 20, else 0
+8. **Amount** — large (>1000) withdrawal on new account (<30d) → 20; large on established → 5; normal → 0
+9. **Trust score** — from identity service: `<20` → 15, `<40` → 10, `<60` → 5, else 0
+
+Each factor runs in parallel via `Promise.all`. Weighted sum (all weights = 1.0, total weight = 9) normalized to 0–100. Action thresholds: 0–30 allow, 30–50 verify, 50–70 review, 70+ block. Level: low (<30) / medium (30–70) / high (≥50). Persists to `RiskAssessment` table (best-effort — never blocks business logic) + audit logs `risk.assess`. Exports `riskEngine` singleton + `assessRisk(input)` convenience function.
+
+`src/lib/risk/hooks.ts` — `assessBeforePayment(ctx)` integration point for WalletService:
+- `block` → throws `RiskBlockError` (caller surfaces 403/422)
+- `review` → creates a review task (audit log entry `risk.review.pending` linked to the most-recent RiskAssessment row), then throws `RiskReviewRequiredError`
+- `verify` → returns the score (caller requires MFA)
+- `allow` → returns the score (caller proceeds normally)
+
+Both error classes carry the full `RiskScore` for the caller to inspect. Audit logs `risk.block` / `risk.review` on the respective actions.
+
+**API route:** `POST /api/risk/assess` — requires `requireUser`. Body: `{ userId, amount?, transactionType?, ip?, deviceId? }`. Authorization: caller may assess their OWN risk OR must have `admin.risk.view` permission to assess someone else's. Returns `{ score: { score, level, action, computedAt, factors } }`.
+
+## Part 3 — Merchant/Partner Platform (L6)
+
+`src/lib/merchant/service.ts`:
+- `createMerchant(input)` — creates `Merchant` (status=`pending`, feeRate default 2.5%) + auto-creates `MerchantStaff` row with role=`owner` for the creating user. Audit logs `merchant.create`. Throws if user already has a merchant account.
+- `getMerchantForUser(userId)` — returns the user's merchant (or null).
+- `getMerchantDashboard(merchantId)` — aggregates: total sales/refunds/fees (sum of completed `MerchantTransaction` by type), pending settlements (sum of `netAmount` where status=`pending`), customer count (distinct `customerReference`), transaction count. Plus 10 most-recent transactions + 10 pending settlements.
+- `listMerchantSettlements(merchantId, { status?, limit? })` — most-recent first.
+- `requestSettlement(merchantId, actorId)` — finds the period start (last settlement's `periodEnd` or merchant `createdAt`), aggregates completed sales + fees in `[periodStart, now)`, creates a `MerchantSettlement` row (status=`pending`). Throws if a pending settlement already exists OR if there are no completed sales to settle. Audit logs `merchant.settlement.request`.
+- `listMerchantStaff(merchantId)` — returns staff with role/invitedAt/joinedAt/active.
+- `inviteStaff({ merchantId, actorId, userId, role? })` — creates `MerchantStaff` (role default `staff`). Throws if user is already staff. Audit logs `merchant.staff.invite`.
+- `listMerchantApiKeys(merchantId)` — returns keys with `keyPrefix` (first 12 chars), scopes (parsed from JSON), lastUsedAt/expiresAt/revokedAt. The full key is NEVER returned (only on generation).
+- `generateMerchantApiKey({ merchantId, actorId, label, scopes?, expiresAt? })` — generates `cot_live_<32hex>_<8hex>`, stores `sha256(key)` as `keyHash`, returns the full key ONCE. Audit logs `merchant.apikey.generate`.
+- `revokeMerchantApiKey({ merchantId, keyId, actorId })` — sets `revokedAt=now`. Audit logs `merchant.apikey.revoke`.
+- `adminListMerchants({ status?, limit? })` — returns merchants with staffCount.
+- `adminUpdateMerchantStatus({ merchantId, action, actorId, reason? })` — approve (status=`active`, verified=true) / reject (status=`rejected`) / suspend / reactivate. Audit logs `merchant.admin.<action>`.
+
+**API routes:**
+- `GET/POST /api/merchant` — requires `merchant.manage`. GET returns own merchant (or null). POST creates (body: businessName, businessType, registrationNumber?, taxId?).
+- `GET /api/merchant/dashboard` — requires `merchant.manage` + own merchant. Returns dashboard data.
+- `GET/POST /api/merchant/settlements` — GET lists; POST requests settlement for current period.
+- `GET/POST /api/merchant/staff` — GET lists (with user display info); POST invites (body: identifier=email/handle, role?). Only owner/admin can invite.
+- `GET/POST/DELETE /api/merchant/api-keys` — GET lists (masked); POST generates (returns full key once); DELETE revokes (body: keyId).
+- `GET/PATCH /api/admin/merchant` — requires `admin.merchant.manage`. GET lists all merchants. PATCH approve/reject/suspend/reactivate.
+
+## Permissions
+
+Added 4 new permission keys to `src/lib/auth/permissions.ts`:
+- `admin.identity.manage` — ADMIN + SUPER_ADMIN
+- `admin.risk.view` — ADMIN + SUPER_ADMIN
+- `admin.merchant.manage` — ADMIN + SUPER_ADMIN
+- `merchant.manage` — USER + VERIFIED_USER + ADMIN + SUPER_ADMIN
+
+(SUPER_ADMIN already gets all keys via `[...PERMISSIONS]` spread.)
+
+## Verification
+
+```
+$ cd /home/z/my-project && bun run db:push 2>&1 | tail -5
+🚀  Your database is now in sync with your Prisma schema.
+✔ Generated Prisma Client (v6.19.2)
+
+$ cd /home/z/my-project && bun run lint 2>&1 | tail -5
+$ eslint .
+# 0 errors, 0 warnings
+
+$ cd /home/z/my-project && npx vitest run --no-file-parallelism --exclude 'tests/payswap-certification.test.ts' 2>&1 | tail -8
+ Test Files  8 passed (8)
+      Tests 92 passed (92)
+   Duration 55.57s
+```
+
+All 92 original tests pass.
+
+## Notes on Parallel Agent's Test File
+
+A parallel agent (PaySwap certification task) added `tests/payswap-certification.test.ts` (14 new tests) + `src/lib/payments/ghana.ts` + the Ghana saved-payment-methods Prisma models DURING this task. Three issues arose:
+
+1. **Broken schema** (FIXED) — the parallel agent's `UserPaymentProfile.mobileMoneyAccounts/bankAccounts/cards` relation arrays had no back-relation fields on the child models. Fixed by adding `profile UserPaymentProfile @relation(...)` to each child.
+
+2. **Pre-existing test bugs** (NOT my code) — `tests/payswap-certification.test.ts` has 3 failing tests:
+   - 2 tests at line 218 set `fiatAmount` on `WithdrawalIntent.create()`, but `WithdrawalIntent` has no `fiatAmount` field (only `tokenAmount`). Test-code bug (likely copy-pasted from `DepositIntent` which DOES have `fiatAmount`).
+   - 1 test at line 508 fails with `TRANSFER_FAILED` (payment provider error).
+   These are NOT caused by my changes — my schema additions don't touch `WithdrawalIntent` or the payment provider.
+
+3. **Parallel test race condition** — when all 9 test files run in parallel (default `pool: 'forks'`), the 9th file's `beforeEach: cleanDb()` races with the other 8 files (all sharing `db/test.db`). This causes sporadic failures in the original 92 tests when run with `npx vitest run` (parallel). Running sequentially (`--no-file-parallelism`) or excluding the 9th file eliminates the races. This is a pre-existing infrastructure issue (shared DB file across parallel forks) exposed by the 9th file.
+
+The original 92 tests pass reliably when run in isolation or sequentially.
+
+Stage Summary:
+- Artifacts created: 22 new files (12 lib + 9 API routes + 1 agent-ctx record).
+- Artifacts modified: `prisma/schema.prisma`, `prisma/schema.postgres.prisma`, `src/lib/auth/permissions.ts`, `tests/helpers/seed.ts`.
+- All new code is server-only, uses `import { db } from '@/lib/db'` + `import { auditLog } from '@/lib/audit'`, integrates with the existing permission catalog, and writes audit logs on every state change.
+- 92 original tests pass; 0 lint errors; schema syncs cleanly.
+
+---
+Task ID: L7-L11-L12
+Agent: main (Z.ai Code)
+Task: Compliance Package (L11), Revenue Activation (L12), API Marketplace (L7)
+
+## Context
+
+Read `/home/z/my-project/worklog.md` (skimmed last 3 sections — M1 PaySwap SDK,
+M2-M4 onboarding/MFA, I9-I11 integrity, L4-L6 identity/risk/merchant).
+Read existing schema (`prisma/schema.prisma` — 1697 lines, 60+ models),
+`src/lib/db.ts`, `src/lib/audit.ts`, `src/lib/auth/session.ts`
+(`requireUser/requireAdmin/requirePermission/requireRole` + `AuthError`),
+`src/lib/auth/permissions.ts` (`PERMISSIONS` catalog + `seedPermissions`),
+`src/lib/api/middleware.ts` (problem+json helpers + `apiHandler`),
+`src/lib/merchant/service.ts` (pattern reference for service-layer files),
+`src/lib/payment/wallet-service.ts` (`walletService` singleton — the entry
+point for the v1 API's deposit/transfer/balance calls),
+`src/lib/identity/service.ts` (`requestVerification` — re-used by the v1
+identity/verify endpoint), `seed/index.ts`, `tests/helpers/seed.ts`
+(`cleanDb` table-order helper), and `src/app/api/identity/verify/route.ts`
+(pattern reference for the v1 identity/verify route).
+
+## Part 1 — Compliance Package (L11)
+
+Created `/home/z/my-project/compliance/` with 6 production-ready policy
+documents. Each is a standalone Markdown file with metadata header
+(owner / effective date / version / jurisdiction), sectioned content, tables
+where appropriate, and a contact line. Total ≈ 96 KB of policy text.
+
+- `compliance/AML_POLICY.md` (14 KB) — risk-based approach (low/medium/high
+  tiers + product risk matrix), KYC requirements (Tier 2 threshold for
+  payments > 500 tGHS, Tier 3 for > 10,000 tGHS cumulative, beneficial
+  ownership ≥ 25 %), transaction monitoring (velocity rules + amount
+  thresholds + structuring detection + suspicious-pattern nightlies), SAR
+  procedure (internal queue → MLRO → FIC GOAML portal, 24 h deadline,
+  tipping-off prohibition, account freezing), record keeping (7 years per
+  L.I. 1987 + Act 1044), staff training (onboarding + annual + role-specific
+  ACAMS for MLRO), reporting obligations to FIC + Bank of Ghana + law
+  enforcement (EOCO, Police), governance + MLRO independence.
+- `compliance/KYC_POLICY.md` (15 KB) — three-tier framework: Tier 1 Basic
+  (email + phone OTP, 500 tGHS/month cap), Tier 2 Standard (Ghana Card /
+  passport / driver licence via NIA/Jumio/Onfido, 10,000 tGHS/month cap),
+  Tier 3 Enhanced (proof of address ≤ 90 days + source of funds + income
+  verification + senior compliance approval, unlimited). Document
+  requirements per tier (table), document quality rules, document storage
+  (sha256-hashed document number, encrypted images, 90-day evidence window),
+  verification process (submission → provider check → outcome table with
+  trust-score boosts +30/+25/+20), manual review queue, annual
+  re-verification schedule + triggers (name change, sanctions match, etc.),
+  PEP screening (at Tier 2 + Tier 3 + daily batch + on material change;
+  PEP categories + treatment), sanctions screening (UN/EU/OFAC/BoG/HMT;
+  screening points; false-positive < 50 % / possible 50–90 % / confirmed
+  > 90 % handling), risk-tier lifecycle diagram, governance.
+- `compliance/PRIVACY_POLICY.md` (16 KB) — comprehensive privacy policy per
+  Ghana Data Protection Act 843 + EU GDPR. Data controller = Coterie Ltd.,
+  DPO contact `privacy@coterie.app`. Seven categories of personal data
+  (account, profile, financial, verification, usage, communications,
+  technical). Legal basis table (contract / legal obligation / legitimate
+  interest / consent) mapped to each processing activity. Retention summary
+  table (active-while-account-active + 7-year financial records + 90-day
+  verification evidence + 30-day sessions + 30-day webhooks) with reference
+  to `DATA_RETENTION.md`. Data sharing recipients (PaySwap, identity
+  providers, comms providers, cloud infra, law enforcement, professional
+  advisors, corporate transactions). User rights table (access /
+  rectification / erasure / portability / objection / restriction /
+  withdraw consent / lodge complaint). International-transfer safeguards
+  (adequacy / SCCs / BCRs / explicit consent). Security measures
+  (encryption in transit + at rest + application-layer hashing; RBAC +
+  least-privilege + MFA + JIT access; audit trails; WAF + rate limiting +
+  zod validation + parameterised queries + annual pen-test). Children's
+  privacy (18+). Marketing opt-in/out. Cookies table. Change-notification
+  process (30-day email + 14-day banner). Contact + complaints path to
+  Ghana DPC.
+- `compliance/TERMS.md` (16 KB) — Terms of Service governing law = Republic
+  of Ghana. 15 sections: acceptance, service description (partnership
+  platform + wallet + PaySwap + merchant + developer API), user
+  obligations (accurate info, secure credentials, lawful use, 18+, KYC
+  cooperation, respect other users), account registration + verification
+  (Tier 1/2/3 thresholds), payment terms (twin tokens, deposits +
+  withdrawals via PaySwap, platform fees, subscription fees, taxes),
+  partnership subscriptions (plans, auto-renewal, cancellation, upgrades,
+  downgrades, refunds, free plan), prohibited activities (fraud, money
+  laundering, illegal content, sanctions circumvention, API abuse,
+  reverse-engineering), IP (Coterie's + user's content + feedback),
+  limitation of liability (as-is + aggregate cap = greater of 12-month
+  fees or 100 tUSD), indemnification, termination (by user / by Coterie /
+  effect of termination), dispute resolution (Ghana law + 30-day informal
+  + binding arbitration at Ghana Arbitration Centre + class-action waiver
+  + small-claims exception + injunctive relief carve-out), modifications
+  (30-day notice for material changes), miscellaneous (entire agreement,
+  severability, waiver, assignment, force majeure, notices).
+- `compliance/DATA_RETENTION.md` (13 KB) — single source of truth for
+  retention. 48-row master schedule mapping each data type → storage
+  location (Prisma model) → retention period → action at end of period →
+  legal basis. Includes: active accounts (while active), deleted accounts
+  (30-day grace → hard delete), financial records (7 years per BoG),
+  verification evidence (90 days post-verification, hashed document number
+  retained 7 years), audit logs (7 years), sessions (30 days of
+  inactivity), webhook events (30 days), backups (30 days), SAR files
+  (7 years), compliance training records (7 years after employee leaves).
+  Sections on active accounts, deleted accounts (soft-delete → 30-day
+  grace → hard-delete with anonymisation for records under legal hold),
+  financial records (7-year BoG requirement), audit logs (7 years,
+  immutable, tamper-evident), verification evidence (90-day window, SAR
+  pause), session data (30 days), webhook events (30 days), automated
+  cleanup (hourly worker, batched, idempotent, `cleanup.run` audit-log
+  entries), backups (30-day rolling), legal hold (overrides schedule,
+  90-day review), compliance + audit.
+- `compliance/INCIDENT_RESPONSE.md` (18 KB) — incident response plan.
+  Severity levels P1–P4 (Critical/High/Medium/Low) with definitions +
+  examples + response target (15 min / 1 h / 4 h / 24 h) + notify list.
+  Response team roles (Incident Commander, Comms, Engineering, Legal,
+  DPO, Executive Sponsor) with primary + backup. Response timelines for
+  each severity (T+0 → T+10 business days). Six response phases (detect,
+  triage, contain with evidence preservation, eradicate, recover, close).
+  Six communication templates (internal declaration, internal update,
+  user service-degradation, user confirmed-breach, regulator DPC
+  notification per Article 33 GDPR + Section 30 DPA, regulator FIC/BoG
+  notification per Act 1044). 72-hour breach-notification decision tree.
+  Post-incident review (5-day deadline, blameless, action items tracked).
+  Roles & responsibilities matrix (RACI-style). Tools + external contacts
+  list. Plan maintenance (annual review + twice-yearly tabletop exercise).
+
+## Part 2 — Revenue Activation (L12)
+
+### Prisma schema additions
+
+Appended 4 new models to BOTH `prisma/schema.prisma` and
+`prisma/schema.postgres.prisma` (kept in sync per project convention):
+
+- `SubscriptionPlan` — `name @unique` (free | starter | business |
+  enterprise), `displayName`, `description`, `priceMonthly`, `priceYearly`,
+  `currency @default("tUSD")`, `features` JSON, `limits` JSON, `active`,
+  timestamps. Has `subscriptions UserSubscription[]` back-relation.
+- `UserSubscription` — `userId`, `planId` (FK to `SubscriptionPlan`),
+  `status @default("active")` (active | cancelled | expired | past_due),
+  `period @default("monthly")` (monthly | yearly), `currentPeriodStart`,
+  `currentPeriodEnd`, `cancelAtPeriodEnd @default(false)`,
+  `paymentIntentId`, timestamps. `@@unique([userId, status])` ensures one
+  active subscription per user. `@@index([userId])`.
+- `PlatformFee` — `feeType @unique` (payment | withdrawal |
+  merchant_settlement | subscription), `ratePct` (Float), `flatFee`
+  (Float), `currency @default("tUSD")`, `minFee @default(0)`, `maxFee`
+  (nullable = no cap), `active @default(true)`, `updatedAt @updatedAt`.
+- `RevenueEvent` — `userId?`, `merchantId?`, `type` (payment_fee |
+  withdrawal_fee | subscription | merchant_fee), `grossAmount`,
+  `feeAmount`, `netAmount`, `currency @default("tUSD")`,
+  `paymentIntentId?`, `createdAt`. `@@index([type, createdAt])` +
+  `@@index([userId])` for the admin dashboard's recent-events +
+  per-user queries.
+
+### Revenue service
+
+Created `src/lib/revenue/`:
+
+- `fee-service.ts` — `getFeeConfig(feeType)` (cached 60 s, falls back to
+  hardcoded DEFAULTS if no row exists), `calculateFeeWithConfig(amount,
+  config)` (pure), `calculateFeeAsync(amount, feeType)`,
+  `applyFee(amount, feeType)` → `{ gross, fee, net, currency, ratePct,
+  flatFee, minFee, maxFee, capped }`, `setFeeConfig(input)` (admin-only
+  upsert, validates ratePct ∈ [0, 100], invalidates cache, writes audit
+  log `fee.config.update`), `recordRevenueEvent(input)` (best-effort,
+  swallows errors), `listFeeConfigs()`, `invalidateFeeCache()`.
+- `subscription-service.ts` — `subscribe(userId, planId, period,
+  paymentIntentId?)` (cancels any existing active sub in the same
+  transaction, creates a new `active` sub with computed period end,
+  records a `subscription` `RevenueEvent` OUTSIDE the transaction to
+  avoid holding the tx open for the analytics write, audits
+  `subscription.subscribe`), `cancel(userId)` (sets `cancelAtPeriodEnd`),
+  `getCurrentPlan(userId)` (returns active sub + plan, OR the `free`
+  plan; auto-expires overdue subs), `checkFeatureAccess(userId,
+  feature)`, `upgrade(userId, newPlanId)` (validates new plan has higher
+  or equal price; throws if cheaper), `downgrade(userId, newPlanId)`
+  (validates new plan has lower price; sets `cancelAtPeriodEnd` +
+  records the pending downgrade in the audit log), `checkLimit(userId,
+  key, current)` (returns `{ allowed, limit, current }`),
+  `expireOverdueSubscriptions()` (for the cleanup worker),
+  `getRevenueDashboard()` (aggregates totalRevenue, MRR, feesCollected,
+  subscription/merchant/payment/withdrawal fee revenue, active sub count,
+  50 recent events, by-plan breakdown with subscribers + MRR per plan),
+  `listPlans()`, `getPlanByName(id)`, `getPlanById(id)`.
+- `index.ts` — barrel re-exporting everything (renames
+  `calculateFeeAsync` → `calculateFee` for the public API).
+
+### Seed default plans + fees
+
+Updated `seed/index.ts` — added a plans + fees seeding block at the very
+top of `main()` (BEFORE the user-count check that skips the rest of the
+seed). This way the platform always has plan + fee data, even when the
+user seed is skipped on an existing DB. Idempotent upserts:
+
+- Plans: `free` ($0/$0 — discovery + applications + partnerships,
+  maxPartnerships=3, no API), `starter` ($9/$90 — adds apiAccess +
+  analytics, 10K API calls/month, 3 webhooks), `business` ($49/$490 —
+  adds aiAgents + higherLimits + prioritySupport, 250K API calls/month,
+  10 users, 25 webhooks), `enterprise` ($199/$1990 — adds whiteLabel,
+  5M API calls/month, 1000 users, 500 webhooks). Each plan stores
+  `features` + `limits` as JSON strings.
+- Fees: `payment` 1.0 %, `withdrawal` 0.5 %, `merchant_settlement`
+  2.5 %, `subscription` 0 %. All `flatFee=0`, `minFee=0`, `maxFee=null`,
+  `active=true`.
+
+### Revenue API
+
+- `GET /api/plans` — public, returns active plans (no auth).
+- `GET /api/subscription` — returns current user's subscription + plan.
+- `POST /api/subscription` — body `{ action, planId, period }` where
+  action ∈ { subscribe, upgrade, downgrade, cancel }.
+- `GET /api/admin/revenue` — admin-only, returns the revenue dashboard.
+- `GET /api/admin/fees` — admin-only, lists every fee config.
+- `PATCH /api/admin/fees` — admin-only, body `{ feeType, ratePct,
+  flatFee?, minFee?, maxFee?, currency?, active? }`, updates a single
+  fee config.
+
+## Part 3 — API Marketplace (L7)
+
+### Prisma schema additions
+
+The pre-existing top-level `ApiKey` model (originally used for ad-hoc
+admin/operator keys, defined at line ~1082 of `schema.prisma`) was
+EXTENDED (not duplicated) with a `developerId String?` + `developer
+Developer? @relation(...)` so it can serve the developer portal. New
+fields: `keyPrefix String @default("")`, `rateLimitPerMin Int
+@default(60)`, `usageMetrics UsageMetric[]` back-relation,
+`@@index([developerId])`. The `developerId` is nullable so legacy keys
+without a developer continue to work.
+
+Three new models added to BOTH schemas:
+
+- `Developer` — `userId`, `name`, `email`, `company?`, `status
+  @default("pending")` (pending | approved | rejected | suspended),
+  `createdAt`. Has `apiKeys ApiKey[]`, `webhooks WebhookEndpoint[]`,
+  `usageMetrics UsageMetric[]` back-relations. `@@index([userId])`.
+- `WebhookEndpoint` — `developerId` (FK to `Developer`, cascade delete),
+  `url`, `events String @default("[]")` (JSON array of event types),
+  `secret` (for signing outgoing webhooks), `active @default(true)`,
+  `lastTriggeredAt?`, `failureCount @default(0)`, `createdAt`.
+  `@@index([developerId])`.
+- `UsageMetric` — `developerId` (FK to `Developer`, cascade delete),
+  `apiKeyId?` (FK to `ApiKey`, `onDelete: SetNull`), `endpoint`,
+  `method`, `statusCode Int`, `responseTimeMs Int`, `createdAt`.
+  `@@index([developerId, createdAt])` + `@@index([apiKeyId, createdAt])`
+  for the per-developer and per-key usage queries.
+
+Note on the spec's `events String @default('[]')` (single-quoted):
+Prisma rejects single-quoted string defaults, so I used
+`@default("[]")` (escaped double quotes inside the schema's
+double-quoted string is unnecessary for plain `[]`).
+
+### API key auth middleware
+
+Created `src/lib/api/api-key-auth.ts`:
+
+- `requireApiKey(req, requiredScopes)` — reads `Authorization: Bearer
+  <key>`, hashes with sha256, looks up in `ApiKey` table (joins
+  `developer`), validates (not revoked, not expired, developer
+  `approved`), checks EVERY required scope is present in the key's
+  scopes (parsed from JSON or comma/space-separated), applies a
+  per-key sliding-window rate limit (60 req/min default, configurable
+  per key), updates `lastUsedAt` (best-effort, fire-and-forget).
+  Returns `{ apiKeyId, keyPrefix, developerId, developerName,
+  developerEmail, userId, scopes, rateLimitPerMin }` on success;
+  throws `ApiKeyAuthError` with the right HTTP status (401 missing /
+  invalid, 403 revoked / expired / developer-not-approved /
+  insufficient-scopes, 429 rate-limited) on failure.
+- `logApiUsage(input)` — best-effort write to `UsageMetric`.
+- `apiKeyErrorToResponse(err, requestId)` — converts an
+  `ApiKeyAuthError` to a problem+json `Response` (with `Retry-After`
+  header on 429).
+- `withApiKey(requiredScopes, handler)` — convenience wrapper that
+  runs auth + usage logging around a route handler. Measures
+  response time, logs the metric regardless of outcome. Used by every
+  `/api/v1/*` route.
+- `__clearApiKeyRateLimits()` — test-only helper to reset the
+  in-memory rate-limit buckets.
+
+### API v1 routes
+
+All routes use `withApiKey(scopes, handler)` and log to `UsageMetric`:
+
+- `GET /api/v1/wallets` — list the developer's user's wallets
+  (scopes: `wallets` or `read`).
+- `POST /api/v1/wallets` — create or return existing wallet for a
+  currency (scopes: `wallets` or `wallets:write`). Body: `{ currency? }`.
+- `GET /api/v1/wallets/[id]` — wallet detail + live balance
+  (refreshes via `walletService.getBalance`). Wallet must belong to
+  the developer's user.
+- `POST /api/v1/payments` — create a payment intent (deposit) via
+  `walletService.deposit` (scopes: `payments` or `payments:write`).
+  Body: `{ amount, currency?, fiatMethod?, idempotencyKey? }`. The
+  Developer API exposes deposits only — withdrawals and transfers
+  are higher-risk and require an interactive session.
+- `GET /api/v1/payments/[id]` — fetch a payment intent's current
+  status (scopes: `payments` or `read`).
+- `POST /api/v1/transfers` — create a peer-to-peer transfer via
+  `walletService.transfer` (scopes: `payments:write` or `transfers`).
+  Body: `{ toUserId, amount, currency?, purpose?, idempotencyKey? }`.
+  Verifies recipient exists + is active. Purpose whitelist:
+  subscription | tip | refund | p2p | goods | services.
+- `POST /api/v1/identity/verify` — submit a document for identity
+  verification via `requestVerification` (scopes: `identity` or
+  `identity:write`). Same body as the in-app `/api/identity/verify`
+  route but authenticates with a Bearer API key instead of a session.
+
+### Developer portal API
+
+All routes require a signed-in user (`requireUser`) and (for the
+keys/webhooks/usage routes) an `approved` developer account:
+
+- `POST /api/developer/register` — apply for developer access.
+  Body: `{ name?, email?, company? }`. Defaults name/email from the
+  session. Rejects duplicates (one developer account per user).
+  Creates a `pending` developer row + audits `developer.register`.
+- `GET /api/developer/register` — fetch the current user's developer
+  registration status (or null).
+- `GET /api/developer/keys` — list the developer's API keys (masked;
+  the full key is NEVER returned after creation).
+- `POST /api/developer/keys` — generate a new key
+  `cot_live_<32hex>_<8hex>`. Body: `{ label?, scopes?, rateLimitPerMin?,
+  expiresAt? }`. Validates scopes against a whitelist (read, write,
+  wallets, wallets:write, payments, payments:write, transfers,
+  identity, identity:write). Returns the full key ONCE in `secret`.
+- `GET /api/developer/webhooks` — list the developer's webhook
+  endpoints.
+- `POST /api/developer/webhooks` — register a new endpoint. Body:
+  `{ url, events }`. Validates URL is http(s), validates events
+  against a whitelist (payment.completed, payment.failed,
+  withdrawal.completed, withdrawal.failed, transfer.completed,
+  subscription.created, subscription.cancelled, identity.verified,
+  identity.rejected). Generates `whsec_<48hex>` signing secret,
+  returned ONCE.
+- `GET /api/developer/usage` — usage metrics for the developer's API
+  keys. Returns total request count + average response time over the
+  window, breakdowns by endpoint / status code / API key, and the
+  100 most recent request samples. Query params: `from`, `to`,
+  `apiKeyId`.
+
+## Test helper update
+
+Updated `tests/helpers/seed.ts` cleanDb table list — appended (in
+dependency order, children before parents): `UsageMetric`,
+`WebhookEndpoint`, `ApiKey`, `Developer`, `RevenueEvent`,
+`UserSubscription`, `SubscriptionPlan`, `PlatformFee`. The pre-existing
+`ApiKey` entry earlier in the list is harmless (the second DELETE
+no-ops on an already-empty table).
+
+## Verification
+
+```
+$ cd /home/z/my-project && bun run db:push 2>&1 | tail -5
+🚀  Your database is now in sync with your Prisma schema.
+✔ Generated Prisma Client (v6.19.2)
+
+$ cd /home/z/my-project && bun run lint 2>&1 | tail -10
+$ eslint .
+# 0 errors, 0 warnings
+
+$ cd /home/z/my-project && npx vitest run 2>&1 | tail -10
+ Test Files  9 passed (9)
+      Tests  105 passed | 1 skipped (106)
+   Duration 63.06s
+```
+
+All 105 original tests pass. 0 lint errors. Schema syncs cleanly.
+
+## Smoke tests (in-process, via bun script)
+
+Revenue service: `listPlans` → 4 plans; `getCurrentPlan` defaults to
+`free`; `subscribe` to `starter` (monthly, end=+30 d); `getCurrentPlan`
+returns `starter`; `checkFeatureAccess(apiAccess)=true`; `upgrade` to
+`business`; `downgrade` back to `starter` (cancelAtPeriodEnd=true);
+`cancel`; `applyFee(1000, payment)` → gross=1000, fee=10, net=990;
+`calculateFee(500, withdrawal)` → 2.5; `setFeeConfig(payment, 1.25%)`
+→ ratePct=1.25 (then restored to 1.0); `getRevenueDashboard` →
+MRR=49, total=67, fees=0, subs=1, recent=3. ✓
+
+API key auth: missing auth → 401 `MISSING_API_KEY`; invalid key → 401
+`INVALID_API_KEY`; valid key → returns developer + scopes; missing
+scope → 403 `INSUFFICIENT_SCOPES`; `logApiUsage` writes a metric row;
+revoked key → 403 `KEY_REVOKED`; suspended developer → 403
+`DEVELOPER_SUSPENDED`. ✓
+
+## Stage Summary
+
+- Artifacts created: 6 compliance docs + 3 lib files (revenue/) + 1
+  lib file (api/api-key-auth.ts) + 4 revenue API routes + 6 v1 API
+  routes + 4 developer portal API routes = 24 new files.
+- Artifacts modified: `prisma/schema.prisma`, `prisma/schema.postgres.prisma`
+  (added 7 new models + extended `ApiKey`), `seed/index.ts` (plans +
+  fees seed block), `tests/helpers/seed.ts` (cleanDb table list).
+- All new code is server-only, uses `import { db } from '@/lib/db'` +
+  `import { auditLog } from '@/lib/audit'`, integrates with the
+  existing permission catalog (`requireAdmin`), and writes audit logs
+  on every state change (subscribe, cancel, upgrade, downgrade,
+  setFeeConfig, developer.register, developer.apikey.generate,
+  developer.webhook.register).
+- 105 original tests pass; 0 lint errors; schema syncs cleanly.
+
+---
+Task ID: L-milestone6
+Agent: main (Z.ai Code)
+Task: Production Launch, Marketplace Readiness & Ghana Deployment
+
+Work Log:
+- Environment configs: environments/ with development/staging/production READMEs + .env templates
+- PaySwap certification: 14-test suite (13 pass, 1 skip for mock limitation) + PAYSWAP_CERTIFICATION.md doc covering wallet creation, deposit, withdrawal, transfer, duplicate webhook, payment failure, insufficient balance, invalid signature, reconciliation
+- Ghana payment providers: UserPaymentProfile, MobileMoneyAccount, BankAccount, SavedCard, PaymentMethodPreference models + ghana.ts (phone validation, provider detection) + /api/payment-methods CRUD
+- Identity & Trust layer: IdentityProvider abstraction (GhanaCard, Passport, Manual) + IdentityVerification/IdentityDocument/VerificationAttempt models + trust score computation + /api/identity/* routes
+- Risk Engine: 9-factor risk scoring (0-100, actions: allow/verify/review/block) + RiskAssessment model + assessBeforePayment hook + /api/risk/assess
+- Merchant platform: Merchant/MerchantProfile/MerchantStaff/MerchantSettlement/MerchantTransaction/MerchantApiKey models + merchant service + /api/merchant/* + /api/admin/merchant routes
+- API Marketplace: /api/v1/* (wallets, payments, transfers, identity) with API key auth + Developer/WebhookEndpoint/UsageMetric models + /api/developer/* portal + rate limiting per key
+- Compliance package: 6 documents (AML, KYC, Privacy Policy, Terms, Data Retention, Incident Response) under compliance/
+- Revenue activation: SubscriptionPlan/UserSubscription/PlatformFee/RevenueEvent models + fee-service + subscription-service + 4 plans seeded (free/starter/business/enterprise) + /api/plans + /api/subscription + /api/admin/revenue + /api/admin/fees
+- AI Operations: agent runtime (BaseAgent, tool registry, LLM provider) + 3 agents (CustomerSupport, Fraud, Growth) + 6 platform tools + /api/ai/agent route. AI agents registered lazily to avoid instrumentation import chain issues.
+- WebSocket gateway: mini-services/realtime-gateway/ (Socket.io + Redis Pub/Sub) for chat, payment notifications, admin alerts, presence, typing indicators
+- Mobile packaging: capacitor.config.json + docs/MOBILE-PACKAGING.md (Capacitor setup for Android/iOS, BLE adapter, push notifications, biometric login)
+- Fixed: .env untracked from git, playwright-report gitignored, platform-tools import path, identity service import, AI runtime z-ai-web-dev-sdk removed (rule-based fallback)
+
+Stage Summary:
+- Lint: 0 errors
+- Unit tests: 105 passed | 1 skipped (9 files)
+- E2E tests: 10/10 passing (57s)
+- Health: 200 OK
+- Plans API: 4 plans returned
+- AI Agent API: 401 (correctly requires auth)
+- 99 Prisma models (up from 76 at start of milestone)
+- All existing functionality preserved — UI unchanged

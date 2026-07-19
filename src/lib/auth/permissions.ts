@@ -51,6 +51,10 @@ export const PERMISSIONS = [
   'admin.audit.view',
   'admin.finance.manage',
   'admin.verification.assign',
+  'admin.identity.manage',
+  'admin.risk.view',
+  'admin.merchant.manage',
+  'merchant.manage',
   // discovery
   'discovery.view',
 ] as const
@@ -65,6 +69,7 @@ const DEFAULT_ROLE_GRANTS: Record<Role, PermissionKey[]> = {
     'meeting.verify', 'meeting.view', 'verification.request',
     'rating.submit', 'rating.view', 'swap.create', 'swap.review',
     'lottery.create', 'lottery.buy', 'message.send', 'message.report',
+    'merchant.manage',
   ],
   VERIFIED_USER: [
     'discovery.view', 'application.create', 'application.cancel',
@@ -72,6 +77,7 @@ const DEFAULT_ROLE_GRANTS: Record<Role, PermissionKey[]> = {
     'meeting.verify', 'meeting.view', 'verification.request',
     'rating.submit', 'rating.view', 'swap.create', 'swap.review',
     'lottery.create', 'lottery.buy', 'message.send', 'message.report',
+    'merchant.manage',
   ],
   MODERATOR: [
     'discovery.view', 'message.moderate', 'admin.users.manage',
@@ -104,6 +110,8 @@ const DEFAULT_ROLE_GRANTS: Record<Role, PermissionKey[]> = {
       'admin.users.manage', 'admin.profiles.manage', 'admin.config.edit',
       'admin.featureflags.manage', 'admin.audit.view', 'admin.finance.manage',
       'admin.verification.assign', 'application.review',
+      'admin.identity.manage', 'admin.risk.view', 'admin.merchant.manage',
+      'merchant.manage',
     ]),
   ] as PermissionKey[],
   SUPER_ADMIN: [...PERMISSIONS] as PermissionKey[],

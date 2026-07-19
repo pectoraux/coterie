@@ -1,0 +1,236 @@
+# Production environment
+
+The `production` environment is the live customer-facing deployment. It uses
+a high-availability PostgreSQL cluster (primary + read replica), **PaySwap
+production** (`PAYSWAP_ENVIRONMENT=production`), a Redis cluster for the
+queue + cache, and S3 + CDN for media. Demo logins are disabled
+(`DEMO_ENVIRONMENT=false`).
+
+- **URL**: `https://app.coterie.app`
+- **Demo logins**: disabled (`DEMO_ENVIRONMENT=false`)
+- **Database**: PostgreSQL (primary + read replica)
+- **Payment provider**: PaySwap production (`PAYSWAP_ENVIRONMENT=production`)
+- **Queue / cache**: Redis cluster
+- **Storage**: S3 + CDN (CloudFront / Cloud CDN)
+- **Deploy target**: Vercel Pro / Cloud Run (multi-region)
+
+---
+
+## Architecture
+
+```
+                      ┌──────────────────┐
+                      │  Cloud CDN / LB  │
+                      └────────┬─────────┘
+                               │
+              ┌────────────────┴────────────────┐
+              │                                 │
+       ┌──────▼──────┐                  ┌───────▼──────┐
+       │  Web (x N)  │                  │ Worker (x M) │
+       │  Next.js 16 │                  │ WORKER_MODE  │
+       └──────┬──────┘                  └───────┬──────┘
+              │                                 │
+              ├─── Postgres primary ────────────┤
+              ├─── Postgres read replica (web)──┤
+              ├─── Redis cluster ───────────────┤
+              ├─── S3 + CDN ────────────────────┤
+              └─── PaySwap production API ──────┘
+```
+
+- **Web replicas**: 2+ instances of the Next.js standalone server, behind a
+  load balancer. Stateless — session data lives in Postgres / Redis.
+- **Worker replicas**: 1+ instances running with `WORKER_MODE=true`. Drains
+  the outbox, runs scheduled jobs, consumes the queue. Scaled independently
+  of web traffic.
+- **PostgreSQL**: primary (writes) + read replica (reads). Prisma reads go
+  to the replica via a `readUrl` configured in `src/lib/db-pool.ts`.
+- **Redis cluster**: holds the outbox dispatch locks, rate-limit counters,
+  OTP cache, presence, and the job queue.
+- **S3 + CDN**: media uploads land in a production bucket; a CDN
+  (CloudFront / Cloud CDN) fronts public objects with signed URLs for
+  private content.
+- **PaySwap production**: the only external money rail. Webhooks land at
+  `https://app.coterie.app/api/webhooks/payswap` and are verified with the
+  production `PAYSWAP_WEBHOOK_SECRET`.
+
+---
+
+## Provisioning
+
+### Database (PostgreSQL primary + read replica)
+
+Provision a managed PostgreSQL cluster (RDS / Cloud SQL / Neon). Create:
+
+- A **primary** instance (writes).
+- A **read replica** (reads — keeps analytical queries off the primary).
+- A **PgBouncer** pooler in front of the primary (transaction mode).
+
+Set:
+
+```
+DATABASE_URL="postgresql://user:pass@primary.coterie.app:5432/coterie?schema=public&pgbouncer=true&connection_limit=1"
+DATABASE_READ_REPLICA_URL="postgresql://user:pass@replica.coterie.app:5432/coterie?schema=public"
+```
+
+The `DATABASE_READ_REPLICA_URL` is read by `src/lib/db-pool.ts` and routes
+read-only Prisma queries to the replica.
+
+**Migration strategy**: deploy migrations via a one-off Job / Cloud Run job
+that uses the **direct** (non-pooled) DATABASE_URL:
+
+```bash
+DATABASE_URL="postgresql://...direct..." bunx prisma migrate deploy
+```
+
+Never run `prisma db push` in production — always use migrations.
+
+### PaySwap production
+
+1. Provision a production PaySwap account (requires KYC / signed contract).
+2. Generate API key + API secret + webhook secret.
+3. Configure the webhook endpoint to `https://app.coterie.app/api/webhooks/payswap`.
+4. Set:
+
+```
+PAYMENT_PROVIDER="payswap"
+PAYSWAP_ENVIRONMENT="production"
+PAYSWAP_API_URL="https://api.payswap.io"
+PAYSWAP_API_KEY="production-api-key"
+PAYSWAP_API_SECRET="production-request-signing-secret"
+PAYSWAP_WEBHOOK_SECRET="production-webhook-secret"
+```
+
+**Critical**: `PAYSWAP_API_SECRET` is REQUIRED in production — unsigned
+production requests are rejected with 401. The `PaySwapProductionProvider`
+warns loudly if it's missing.
+
+### Redis cluster
+
+Provision a Redis cluster (ElastiCache / MemoryStore / Upstash). The
+connection string goes in `REDIS_URL`:
+
+```
+REDIS_URL="rediss://cluster.coterie.app:6379"
+```
+
+Use `rediss://` (TLS) — never plain `redis://` in production. Configure the
+cluster with:
+
+- **Multi-AZ** for high availability.
+- **In-transit encryption** + **at-rest encryption**.
+- **AUTH** enabled (password in the URL).
+
+### S3 + CDN
+
+Create a production bucket (e.g. `coterie-production-media`) and a CDN
+distribution (CloudFront / Cloud CDN):
+
+```
+STORAGE_PROVIDER="s3"
+S3_BUCKET="coterie-production-media"
+S3_REGION="us-east-1"
+S3_ACCESS_KEY_ID="..."
+S3_SECRET_ACCESS_KEY="..."
+S3_PUBLIC_BASE_URL="https://media.coterie.app"
+```
+
+Bucket policy:
+
+- **Public read**: only via the CDN origin (bucket itself is private).
+- **Signed URLs**: for private media (verification documents, chat
+  attachments) — generated by `src/lib/storage/media-service.ts` with a
+  short TTL (default 1 hour).
+- **Lifecycle**: transition to Glacier after 90 days; delete after 7 years
+  (GDPR / compliance — see `docs/COMPLIANCE.md`).
+
+---
+
+## Deploy
+
+### Vercel Pro
+
+Connect the repo to Vercel, configure the production environment vars in
+the Vercel dashboard, and deploy on a tagged release (NOT on every push —
+use staging for that).
+
+Required Vercel settings:
+
+- **Framework preset**: Next.js
+- **Build command**: `bun run build`
+- **Output directory**: `.next`
+- **Install command**: `bun install`
+- **Node version**: 20.x
+- **Regions**: multi-region (e.g. `iad1`, `sfo1`) for low latency.
+
+### Cloud Run (self-hosted)
+
+```bash
+gcloud builds submit --config cloudbuild.yaml \
+  --substitutions=_ENV=production,_REGION=us-central1
+```
+
+Run two Cloud Run services:
+
+1. **Web**: `WORKER_MODE="false"` — serves HTTP on port 3000.
+2. **Worker**: `WORKER_MODE="true"` — no HTTP, runs the background loop.
+
+Both services share the same env vars (except `WORKER_MODE`). Scale them
+independently based on traffic / queue depth.
+
+### Release process
+
+1. Cut a release tag: `git tag v1.2.3 && git push origin v1.2.3`.
+2. CI builds + deploys to staging automatically. Run the PaySwap
+   certification suite + smoke tests on staging.
+3. Promote to production via the Vercel "Promote to Production" button, or
+   via `gcloud run services update-traffic --to-revisions`.
+4. Run the post-deploy smoke test checklist (see
+   `environments/README.md` § Promotion checklist).
+5. Monitor Sentry + the `/api/health` + `/api/readiness` endpoints for
+   15 minutes. Roll back immediately on P0 incidents.
+
+---
+
+## Environment variables
+
+See [`.env.production`](./.env.production) for the full template. Key
+differences from staging:
+
+| Variable                | staging                            | production                                  |
+| ----------------------- | ---------------------------------- | ------------------------------------------- |
+| `DATABASE_URL`          | sandbox Postgres                   | primary Postgres (pooled)                   |
+| `PAYSWAP_ENVIRONMENT`   | `sandbox`                          | `production`                                |
+| `PAYSWAP_API_URL`       | `https://sandbox-api.payswap.io`   | `https://api.payswap.io`                    |
+| `PAYSWAP_API_SECRET`    | optional                           | **REQUIRED** (request signing)              |
+| `DEMO_ENVIRONMENT`      | `true`                             | `false`                                     |
+| `LOG_LEVEL`             | `debug`                            | `info` (less verbose — production volume)   |
+| `SENTRY_DSN`            | (optional)                         | production Sentry DSN                       |
+| `REDIS_URL`             | single-node Upstash                | Redis cluster (TLS)                         |
+
+---
+
+## Operational runbooks
+
+- **Reconciliation mismatch**: see `docs/PAYSWAP_CERTIFICATION.md` § Reconciliation mismatch.
+  The mismatch creates a `ReconciliationJob` row (status=`mismatched`) +
+  notifies admins in-app. Investigate within 1 hour; freeze withdrawals
+  if the drift exceeds 1% of the wallet balance.
+- **Webhook signature failure spike**: check `WebhookEvent` rows with
+  `verified=false`. Likely cause: PaySwap rotated the webhook secret (see
+  `src/lib/security/key-rotation.ts`).
+- **Outbox backlog**: if `OutboxEvent.state='pending'` count > 1000, scale
+  up the worker replicas. The dispatcher drains 50 rows per tick by
+  default (`WORKER_BATCH=50`).
+- **Database failover**: see `docs/DISASTER-RECOVERY.md`.
+
+---
+
+## See also
+
+- [Development environment](../development/README.md)
+- [Staging environment](../staging/README.md)
+- [Environment overview](../README.md)
+- [`docs/PAYSWAP_CERTIFICATION.md`](../../docs/PAYSWAP_CERTIFICATION.md)
+- [`docs/DISASTER-RECOVERY.md`](../../docs/DISASTER-RECOVERY.md)
+- [`docs/SCALING.md`](../../docs/SCALING.md)
+- [`.env.production`](./.env.production)

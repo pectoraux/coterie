@@ -1080,15 +1080,23 @@ model RecommendationSnapshot {
 }
 
 model ApiKey {
-  id         String   @id @default(cuid())
-  label      String
-  keyHash    String   @unique
-  scopes     String   @default("[]")
-  createdBy  String?
-  lastUsedAt DateTime?
-  expiresAt  DateTime?
-  revokedAt  DateTime?
-  createdAt  DateTime @default(now())
+  id          String   @id @default(cuid())
+  developerId String?
+  developer   Developer? @relation(fields: [developerId], references: [id], onDelete: Cascade)
+  label       String
+  keyHash     String   @unique
+  keyPrefix   String   @default("")  // first 8 chars of the raw key, for display
+  scopes      String   @default("[]")  // JSON array: read | write | payments | wallets | identity
+  rateLimitPerMin Int  @default(60)
+  createdBy   String?
+  lastUsedAt  DateTime?
+  expiresAt   DateTime?
+  revokedAt   DateTime?
+  createdAt   DateTime @default(now())
+
+  usageMetrics UsageMetric[]
+
+  @@index([developerId])
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1399,4 +1407,424 @@ model TenantBilling {
   currentPeriodEnd   DateTime?
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// GHANA PAYMENT PROVIDERS — saved payment methods for Ghanaian users.
+//
+// Coterie's Ghana launch supports four payment rails:
+//   • CARD          — Visa / Mastercard / Verve (tokenised via PaySwap).
+//   • BANK_TRANSFER — Ecobank, GCB, Absa, Stanbic, etc.
+//   • MOBILE_MONEY  — MTN MoMo, Vodafone/Telecel Cash, AirtelTigo Money, Hubtel.
+//   • PAYSWAP_WALLET — the user's in-app twin-token wallet (default).
+//
+// Each user has ONE `UserPaymentProfile` (1:1 with User) that groups their
+// saved payment methods. The profile holds the `defaultMethod` preference;
+// individual accounts (mobile money, bank, card) carry their own
+// `isDefault` flag for per-rail defaults.
+//
+// `PaymentMethodPreference` is a denormalised preference row for fast reads
+// by the deposit / withdrawal flow (preferred deposit method, preferred
+// withdrawal method, preferred mobile money provider). It's the source of
+// truth for the UI's "default" chip; the per-account `isDefault` flags are
+// the source of truth for which specific account to charge.
+//
+// Phone numbers are stored in E.164 (+233…) format. Ghana phone validation
+// + provider auto-detection lives in `src/lib/payments/ghana.ts`. NEVER
+// store raw card numbers — only PaySwap-issued tokens (`SavedCard.token`).
+// ─────────────────────────────────────────────────────────────────────────────
+
+model UserPaymentProfile {
+  id              String   @id @default(cuid())
+  userId          String
+  defaultMethod   String   @default("PAYSWAP_WALLET")  // CARD | BANK_TRANSFER | MOBILE_MONEY | PAYSWAP_WALLET
+  mobileMoneyAccounts MobileMoneyAccount[]
+  bankAccounts    BankAccount[]
+  cards           SavedCard[]
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@unique([userId])
+}
+
+model MobileMoneyAccount {
+  id              String   @id @default(cuid())
+  profileId       String
+  profile         UserPaymentProfile @relation(fields: [profileId], references: [id], onDelete: Cascade)
+  userId          String
+  provider        String   // MTN | VODAFONE | AIRTELTIGO | HUBTEL
+  phoneNumber     String   // +233...
+  accountName     String?
+  verified        Boolean  @default(false)
+  verifiedAt      DateTime?
+  isDefault       Boolean  @default(false)
+  createdAt       DateTime @default(now())
+
+  @@unique([userId, provider, phoneNumber])
+  @@index([userId])
+}
+
+model BankAccount {
+  id              String   @id @default(cuid())
+  profileId       String
+  profile         UserPaymentProfile @relation(fields: [profileId], references: [id], onDelete: Cascade)
+  userId          String
+  bankName        String   // ECOBANK | GCB | ABSA | etc.
+  accountNumber   String
+  accountName     String
+  branchCode      String?
+  verified        Boolean  @default(false)
+  isDefault       Boolean  @default(false)
+  createdAt       DateTime @default(now())
+
+  @@unique([userId, accountNumber])
+  @@index([userId])
+}
+
+model SavedCard {
+  id              String   @id @default(cuid())
+  profileId       String
+  profile         UserPaymentProfile @relation(fields: [profileId], references: [id], onDelete: Cascade)
+  userId          String
+  cardType        String   // VISA | MASTERCARD | VERVE
+  last4           String
+  expiryMonth     String
+  expiryYear      String
+  token           String   // PaySwap card token (never store raw card number)
+  isDefault       Boolean  @default(false)
+  createdAt       DateTime @default(now())
+
+  @@index([userId])
+}
+
+model PaymentMethodPreference {
+  id              String   @id @default(cuid())
+  userId          String   @unique
+  preferredDepositMethod   String  @default("MOBILE_MONEY")
+  preferredWithdrawalMethod String @default("MOBILE_MONEY")
+  preferredMobileMoneyProvider String @default("MTN")
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// IDENTITY & TRUST LAYER (L4)
+//
+// NOTE: A separate `VerificationProvider` model already exists for the
+// in-person/lab verification pipeline (see `verification-service.ts`). To
+// avoid a Prisma collision, the identity-verification provider catalog
+// model is named `IdentityVerificationProvider`.
+// ─────────────────────────────────────────────────────────────────────────────
+
+model IdentityVerification {
+  id              String   @id @default(cuid())
+  userId          String
+  provider        String   // ghana_card | passport | driver_license
+  documentType    String
+  status          String   @default("pending") // pending | submitted | verified | rejected | expired
+  trustScoreBoost Int      @default(0)  // points added to trust score on verification
+  attemptId       String?
+  documentId      String?
+  verifiedAt      DateTime?
+  expiresAt       DateTime?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@index([userId, status])
+}
+
+model IdentityDocument {
+  id              String   @id @default(cuid())
+  verificationId  String   @unique
+  documentType    String   // ghana_card | passport | driver_license
+  documentNumber  String   // hashed/encrypted
+  holderName      String
+  dateOfBirth     DateTime?
+  nationality     String?
+  gender          String?
+  frontImageRef   String?  // storage key (encrypted)
+  backImageRef    String?
+  selfieImageRef  String?
+  extractedData   String?  // JSON of OCR-extracted fields
+  createdAt       DateTime @default(now())
+}
+
+model IdentityVerificationProvider {
+  id          String   @id @default(cuid())
+  name        String   @unique  // ghana_card_api | jumio | onfido | manual
+  displayName String
+  apiKeyRef   String?  // secrets manager reference
+  webhookUrl  String?
+  active      Boolean  @default(true)
+  createdAt   DateTime @default(now())
+}
+
+model VerificationAttempt {
+  id              String   @id @default(cuid())
+  verificationId  String
+  provider        String
+  status          String   @default("pending") // pending | success | failed | error
+  providerReference String?
+  rawResponse     String?  // JSON (sanitized)
+  failureReason   String?
+  ip              String?
+  userAgent       String?
+  createdAt       DateTime @default(now())
+
+  @@index([verificationId])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// RISK ENGINE (L5)
+// ─────────────────────────────────────────────────────────────────────────────
+
+model RiskAssessment {
+  id              String   @id @default(cuid())
+  userId          String
+  score           Int
+  level           String
+  action          String
+  factors         String   // JSON
+  transactionType String?
+  amount          Float?
+  ip              String?
+  deviceId        String?
+  createdAt       DateTime @default(now())
+
+  @@index([userId, createdAt])
+  @@index([action, createdAt])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────
+// MERCHANT / PARTNER PLATFORM (L6)
+// ─────────────────────────────────────────────────────────────────────────────────────
+
+model Merchant {
+  id              String   @id @default(cuid())
+  userId          String   // owner
+  businessName    String
+  businessType    String   // individual | llc | corporation | partnership
+  registrationNumber String?
+  taxId           String?
+  country         String   @default("GH")
+  status          String   @default("pending") // pending | active | suspended | rejected
+  verified        Boolean  @default(false)
+  settlementCurrency String @default("tGHS")
+  feeRate         Float    @default(2.5)  // % per transaction
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  profile         MerchantProfile?
+  staff           MerchantStaff[]
+  settlements     MerchantSettlement[]
+  transactions    MerchantTransaction[]
+  apiKeys         MerchantApiKey[]
+
+  @@index([userId])
+  @@index([status])
+}
+
+model MerchantProfile {
+  id              String   @id @default(cuid())
+  merchantId      String   @unique
+  merchant        Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  description     String?
+  logoUrl         String?
+  websiteUrl      String?
+  supportEmail    String?
+  supportPhone    String?
+  address         String?
+  city            String?
+  region          String?
+  socialLinks     String?  // JSON
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+}
+
+model MerchantStaff {
+  id              String   @id @default(cuid())
+  merchantId      String
+  merchant        Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  userId          String
+  role            String   @default("staff") // owner | admin | staff | viewer
+  invitedAt       DateTime?
+  joinedAt        DateTime @default(now())
+  active          Boolean  @default(true)
+
+  @@unique([merchantId, userId])
+  @@index([userId])
+}
+
+model MerchantSettlement {
+  id              String   @id @default(cuid())
+  merchantId      String
+  merchant        Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  periodStart     DateTime
+  periodEnd       DateTime
+  grossAmount     Float
+  feeAmount       Float
+  netAmount       Float
+  currency        String   @default("tGHS")
+  status          String   @default("pending") // pending | processing | completed | failed
+  paymentIntentId String?
+  settledAt       DateTime?
+  createdAt       DateTime @default(now())
+
+  @@index([merchantId, status])
+}
+
+model MerchantTransaction {
+  id              String   @id @default(cuid())
+  merchantId      String
+  merchant        Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  type            String   // sale | refund | settlement | fee
+  amount          Float
+  currency        String
+  customerReference String?  // customer email/id
+  status          String   @default("pending")
+  metadata        String?  // JSON
+  createdAt       DateTime @default(now())
+
+  @@index([merchantId, createdAt])
+}
+
+model MerchantApiKey {
+  id              String   @id @default(cuid())
+  merchantId      String
+  merchant        Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  label           String
+  keyHash         String   @unique
+  keyPrefix       String   // first 8 chars for display
+  scopes          String   @default("[\"payments:write\",\"wallets:read\"]")
+  lastUsedAt      DateTime?
+  expiresAt       DateTime?
+  revokedAt       DateTime?
+  createdAt       DateTime @default(now())
+
+  @@index([merchantId])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────
+// REVENUE ACTIVATION (L12) — subscription plans, user subscriptions, platform fees,
+// revenue events.
+// ─────────────────────────────────────────────────────────────────────────────────────
+
+model SubscriptionPlan {
+  id              String   @id @default(cuid())
+  name            String   @unique  // free | starter | business | enterprise
+  displayName     String
+  description     String?
+  priceMonthly    Float    @default(0)
+  priceYearly     Float    @default(0)
+  currency        String   @default("tUSD")
+  features        String   @default("{}")  // JSON: { aiAgents, apiAccess, analytics, higherLimits, ... }
+  limits          String   @default("{}")  // JSON: { maxPartnerships, maxApiCalls, maxUsers, ... }
+  active          Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  subscriptions   UserSubscription[]
+}
+
+model UserSubscription {
+  id              String   @id @default(cuid())
+  userId          String
+  planId          String
+  plan            SubscriptionPlan @relation(fields: [planId], references: [id])
+  status          String   @default("active") // active | cancelled | expired | past_due
+  period          String   @default("monthly") // monthly | yearly
+  currentPeriodStart DateTime
+  currentPeriodEnd   DateTime
+  cancelAtPeriodEnd  Boolean @default(false)
+  paymentIntentId String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@unique([userId, status])
+  @@index([userId])
+}
+
+model PlatformFee {
+  id              String   @id @default(cuid())
+  feeType         String   @unique  // payment | withdrawal | merchant_settlement | subscription
+  ratePct         Float    // percentage (e.g. 1.0 = 1%)
+  flatFee         Float    @default(0)  // flat fee in addition to percentage
+  currency        String   @default("tUSD")
+  minFee          Float    @default(0)
+  maxFee          Float?   // null = no cap
+  active          Boolean  @default(true)
+  updatedAt       DateTime @updatedAt
+}
+
+model RevenueEvent {
+  id              String   @id @default(cuid())
+  userId          String?
+  merchantId      String?
+  type            String   // payment_fee | withdrawal_fee | subscription | merchant_fee
+  grossAmount     Float
+  feeAmount       Float
+  netAmount       Float
+  currency        String   @default("tUSD")
+  paymentIntentId String?
+  createdAt       DateTime @default(now())
+
+  @@index([type, createdAt])
+  @@index([userId])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────
+// API MARKETPLACE (L7) — developer registration, API keys, webhook endpoints, usage
+// metrics.
+//
+// NOTE: The pre-existing top-level `ApiKey` model (defined further up in this
+// file, originally used for ad-hoc admin/operator keys) has been EXTENDED with
+// a `developerId` relation + `developer` back-relation so it can serve the
+// developer portal. The `Developer` model owns the relation; the relation
+// field on `ApiKey` is named `developer`.
+// ─────────────────────────────────────────────────────────────────────────────────────
+
+model Developer {
+  id          String   @id @default(cuid())
+  userId      String
+  name        String
+  email       String
+  company     String?
+  status      String   @default("pending") // pending | approved | rejected | suspended
+  createdAt   DateTime @default(now())
+
+  apiKeys     ApiKey[]
+  webhooks    WebhookEndpoint[]
+  usageMetrics UsageMetric[]
+
+  @@index([userId])
+}
+
+model WebhookEndpoint {
+  id          String   @id @default(cuid())
+  developerId String
+  developer   Developer @relation(fields: [developerId], references: [id], onDelete: Cascade)
+  url         String
+  events      String   @default("[]")  // JSON array of event types
+  secret      String   // for signing outgoing webhooks
+  active      Boolean  @default(true)
+  lastTriggeredAt DateTime?
+  failureCount Int     @default(0)
+  createdAt   DateTime @default(now())
+
+  @@index([developerId])
+}
+
+model UsageMetric {
+  id          String   @id @default(cuid())
+  developerId String
+  developer   Developer @relation(fields: [developerId], references: [id], onDelete: Cascade)
+  apiKeyId    String?
+  apiKey      ApiKey?   @relation(fields: [apiKeyId], references: [id], onDelete: SetNull)
+  endpoint    String
+  method      String
+  statusCode  Int
+  responseTimeMs Int
+  createdAt   DateTime @default(now())
+
+  @@index([developerId, createdAt])
+  @@index([apiKeyId, createdAt])
 }

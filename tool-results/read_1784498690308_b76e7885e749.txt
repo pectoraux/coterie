@@ -1,0 +1,1213 @@
+     1→/**
+     2→ * Coterie — master seed.
+     3→ *
+     4→ * Run with: `npm run db:seed` (or `bun run seed/index.ts`)
+     5→ *
+     6→ * This seed is idempotent: if any user already exists it prints a notice and exits.
+     7→ * It populates:
+     8→ *   - permission catalog (via seedPermissions)
+     9→ *   - AppConfig + RatingConfig singletons + default FeatureFlags
+    10→ *   - one demo account per role (super_admin → support) + verification agent row
+    11→ *   - Alex Hart (you@coterie.app) — primary demo user — full Profile + verifications
+    12→ *   - regular subscribers (high-rated & low-rated), suspended user, brand-new user
+    13→ *   - 10 diverse discovery profile owners
+    14→ *   - applications (incoming to Alex + outgoing from Alex)
+    15→ *   - active partnerships (2 Alex subscribes to + 1 someone subscribes to Alex)
+    16→ *     with MonthlyCycles + PaymentSchedule
+    17→ *   - wallet transactions + ledger entries for Alex
+    18→ *   - meetings (1 verified, 1 pending)
+    19→ *   - swaps (1 pending, 1 accepted)
+    20→ *   - lotteries (1 open, 1 completed-with-winner) + a ticket for Alex
+    21→ *   - conversation + messages between Alex and a partner
+    22→ *   - notifications + audit log entries for Alex
+    23→ *   - finally prints a summary table of seeded accounts (email / password / role)
+    24→ */
+    25→
+    26→import { db } from '../src/lib/db'
+    27→import { hashPassword, sha256, signProof } from '../src/lib/crypto'
+    28→import { seedPermissions } from '../src/lib/auth/permissions'
+    29→import type { Role } from '@prisma/client'
+    30→
+    31→// ─────────────────────────────────────────────────────────────────────────────
+    32→// Asset pool — unsplash photos + cover gradients
+    33→// ─────────────────────────────────────────────────────────────────────────────
+    34→const AVATARS = [
+    35→  'https://images.unsplash.com/photo-1494790108377-be9c29b29330?w=400&h=400&fit=crop',
+    36→  'https://images.unsplash.com/photo-1500648767791-00dcc994a43e?w=400&h=400&fit=crop',
+    37→  'https://images.unsplash.com/photo-1438761681033-6461ffad8d80?w=400&h=400&fit=crop',
+    38→  'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=400&h=400&fit=crop',
+    39→  'https://images.unsplash.com/photo-1544005313-94ddf0286df2?w=400&h=400&fit=crop',
+    40→  'https://images.unsplash.com/photo-1539571696357-5a69c17a67c6?w=400&h=400&fit=crop',
+    41→  'https://images.unsplash.com/photo-1517841905240-472988babdf9?w=400&h=400&fit=crop',
+    42→  'https://images.unsplash.com/photo-1463453091185-61582044d556?w=400&h=400&fit=crop',
+    43→  'https://images.unsplash.com/photo-1488426862026-3ee34a7d66df?w=400&h=400&fit=crop',
+    44→  'https://images.unsplash.com/photo-1524504388940-b1c1722653e1?w=400&h=400&fit=crop',
+    45→  'https://images.unsplash.com/photo-1502823403499-6ccfcf4fb453?w=400&h=400&fit=crop',
+    46→  'https://images.unsplash.com/photo-1531123897727-8f129e1688ce?w=400&h=400&fit=crop',
+    47→  'https://images.unsplash.com/photo-1558898479-33c0057a5d12?w=400&h=400&fit=crop',
+    48→  'https://images.unsplash.com/photo-1573496359142-b8d87734a5a2?w=400&h=400&fit=crop',
+    49→  'https://images.unsplash.com/photo-1567532939604-b6b5b0db2604?w=400&h=400&fit=crop',
+    50→]
+    51→
+    52→const COVERS = [
+    53→  'https://images.unsplash.com/photo-1490806843957-31f4c9a91c65?w=800&h=400&fit=crop',
+    54→  'https://images.unsplash.com/photo-1519501025264-65ba15a82390?w=800&h=400&fit=crop',
+    55→  'https://images.unsplash.com/photo-1469474968028-56623f02e42e?w=800&h=400&fit=crop',
+    56→  'https://images.unsplash.com/photo-1500530855697-b586d89ba3ee?w=800&h=400&fit=crop',
+    57→  'https://images.unsplash.com/photo-1500964757637-c85e8a162699?w=800&h=400&fit=crop',
+    58→  'https://images.unsplash.com/photo-1470770841072-f978cf4d019e?w=800&h=400&fit=crop',
+    59→]
+    60→
+    61→const INTERESTS = [
+    62→  ['Art', 'Wine', 'Travel', 'Jazz'],
+    63→  ['Fitness', 'Photography', 'Hiking', 'Cinema'],
+    64→  ['Literature', 'Coffee', 'Architecture', 'Cooking'],
+    65→  ['Music', 'Sailing', 'Fashion', 'Wellness'],
+    66→  ['Tech', 'Startups', 'Tennis', 'Whisky'],
+    67→  ['Yoga', 'Meditation', 'Pottery', 'Gardening'],
+    68→  ['Cycling', 'Coffee', 'Cinema', 'Design'],
+    69→  ['Surfing', 'Reggae', 'Sunsets', 'Seafood'],
+    70→]
+    71→
+    72→const GH_CITIES = [
+    73→  { city: 'Accra', lat: 5.6037, lng: -0.187 },
+    74→  { city: 'Kumasi', lat: 6.6666, lng: -1.6163 },
+    75→  { city: 'Takoradi', lat: 4.894, lng: -1.7591 },
+    76→  { city: 'Tema', lat: 5.678, lng: -0.0156 },
+    77→  { city: 'Cape Coast', lat: 5.1316, lng: -1.2787 },
+    78→]
+    79→
+    80→// ─────────────────────────────────────────────────────────────────────────────
+    81→// Demo account definitions
+    82→// ─────────────────────────────────────────────────────────────────────────────
+    83→interface DemoUserDef {
+    84→  email: string
+    85→  name: string
+    86→  handle: string
+    87→  role: Role
+    88→  status?: string
+    89→  isOnboarded?: boolean
+    90→  bio?: string
+    91→  city?: string
+    92→  lat?: number
+    93→  lng?: number
+    94→  interests?: string[]
+    95→  twinBalance?: number
+    96→  avatarIdx?: number
+    97→  description?: string // for demo-accounts.ts
+    98→  primary?: boolean
+    99→}
+   100→
+   101→const DEMO_PASSWORD = 'demo1234'
+   102→
+   103→const DEMO_DEFS: DemoUserDef[] = [
+   104→  {
+   105→    email: 'superadmin@coterie.app',
+   106→    name: 'Ada Owusu',
+   107→    handle: 'ada',
+   108→    role: 'SUPER_ADMIN',
+   109→    city: 'Accra',
+   110→    interests: ['Operations', 'Security', 'Governance'],
+   111→    twinBalance: 0,
+   112→    avatarIdx: 4,
+   113→    bio: 'Coterie platform owner. Final escalation point.',
+   114→    description: 'Full platform control — every permission granted.',
+   115→  },
+   116→  {
+   117→    email: 'admin@coterie.app',
+   118→    name: 'Kwame Admin',
+   119→    handle: 'kwame_admin',
+   120→    role: 'ADMIN',
+   121→    city: 'Accra',
+   122→    interests: ['Operations', 'Trust & Safety'],
+   123→    twinBalance: 0,
+   124→    avatarIdx: 3,
+   125→    bio: 'Day-to-day administration: users, profiles, feature flags, audit.',
+   126→    description: 'Manage users, profiles, feature flags & audit logs.',
+   127→  },
+   128→  {
+   129→    email: 'finance@coterie.app',
+   130→    name: 'Finance Botchway',
+   131→    handle: 'finance',
+   132→    role: 'FINANCE',
+   133→    city: 'Accra',
+   134→    interests: ['Accounting', 'Reconciliation', 'Compliance'],
+   135→    twinBalance: 0,
+   136→    avatarIdx: 11,
+   137→    bio: 'Treasury operations — approves withdrawals, reviews payouts.',
+   138→    description: 'Approve withdrawals, review payouts & payment intents.',
+   139→  },
+   140→  {
+   141→    email: 'mod@coterie.app',
+   142→    name: 'Mod Adjei',
+   143→    handle: 'mod',
+   144→    role: 'MODERATOR',
+   145→    city: 'Kumasi',
+   146→    interests: ['Community', 'Trust & Safety'],
+   147→    twinBalance: 0,
+   148→    avatarIdx: 6,
+   149→    bio: 'Reviews reported messages and ratings.',
+   150→    description: 'Moderate messages, ratings & user conduct.',
+   151→  },
+   152→  {
+   153→    email: 'support@coterie.app',
+   154→    name: 'Support Team',
+   155→    handle: 'support',
+   156→    role: 'SUPPORT',
+   157→    city: 'Accra',
+   158→    interests: ['Customer Success'],
+   159→    twinBalance: 0,
+   160→    avatarIdx: 9,
+   161→    bio: 'Front-line support for partners and subscribers.',
+   162→    description: 'Help users with partnerships, ratings & disputes.',
+   163→  },
+   164→  {
+   165→    email: 'agent@coterie.app',
+   166→    name: 'Agent Mensah',
+   167→    handle: 'agent',
+   168→    role: 'VERIFICATION_AGENT',
+   169→    city: 'Accra',
+   170→    interests: ['Verifications', 'In-person appointments'],
+   171→    twinBalance: 0,
+   172→    avatarIdx: 1,
+   173→    bio: 'Coterie verification agent — handles in-person appointments in Accra.',
+   174→    description: 'Conducts in-person verifications (height, weight, appearance).',
+   175→  },
+   176→  {
+   177→    email: 'you@coterie.app',
+   178→    name: 'Alex Hart',
+   179→    handle: 'alexhart',
+   180→    role: 'VERIFIED_USER',
+   181→    city: 'Accra',
+   182→    lat: 5.6037,
+   183→    lng: -0.187,
+   184→    interests: ['Art', 'Wine', 'Travel', 'Architecture'],
+   185→    twinBalance: 4820.5,
+   186→    avatarIdx: 0,
+   187→    bio: 'Curator & collector. Building quietly.',
+   188→    description: 'Primary demo user — verified profile owner with active partnerships.',
+   189→    primary: true,
+   190→  },
+   191→  {
+   192→    email: 'sub1@coterie.app',
+   193→    name: 'Liam Bennett',
+   194→    handle: 'liam_bennett',
+   195→    role: 'USER',
+   196→    city: 'Accra',
+   197→    lat: 5.601,
+   198→    lng: -0.182,
+   199→    interests: ['Cinema', 'Whisky', 'Tennis'],
+   200→    twinBalance: 1240,
+   201→    avatarIdx: 7,
+   202→    bio: 'Subscriber with a strong track record on the platform.',
+   203→    description: 'High-rated subscriber (4.8★) — active partnerships.',
+   204→  },
+   205→  {
+   206→    email: 'sub2@coterie.app',
+   207→    name: 'Nadia Haddad',
+   208→    handle: 'nadia_haddad',
+   209→    role: 'USER',
+   210→    city: 'Accra',
+   211→    lat: 5.605,
+   212→    lng: -0.19,
+   213→    interests: ['Coffee', 'Design'],
+   214→    twinBalance: 95,
+   215→    avatarIdx: 8,
+   216→    bio: 'Recently joined — still finding their footing.',
+   217→    description: 'Low-rated subscriber (2.5★) — underperforming.',
+   218→  },
+   219→  {
+   220→    email: 'suspended@coterie.app',
+   221→    name: 'Marcus Lindqvist',
+   222→    handle: 'marcus_lindqvist',
+   223→    role: 'USER',
+   224→    status: 'suspended',
+   225→    city: 'Accra',
+   226→    lat: 5.598,
+   227→    lng: -0.185,
+   228→    interests: ['Surfing', 'Reggae'],
+   229→    twinBalance: 0,
+   230→    avatarIdx: 5,
+   231→    bio: 'Suspended pending trust & safety review.',
+   232→    description: 'Suspended account — sign-in should be blocked.',
+   233→  },
+   234→  {
+   235→    email: 'newbie@coterie.app',
+   236→    name: 'Priya Nair',
+   237→    handle: 'priya_nair',
+   238→    role: 'USER',
+   239→    isOnboarded: false,
+   240→    city: 'Accra',
+   241→    lat: 5.607,
+   242→    lng: -0.184,
+   243→    interests: [],
+   244→    twinBalance: 0,
+   245→    avatarIdx: 10,
+   246→    bio: '',
+   247→    description: 'Brand-new user — not yet onboarded, no profile.',
+   248→  },
+   249→]
+   250→
+   251→// Discovery profile owners — diverse backgrounds
+   252→const DISCOVERY_DEFS: DemoUserDef[] = [
+   253→  {
+   254→    email: 'amara@coterie.app', name: 'Amara Okafor', handle: 'amara',
+   255→    role: 'VERIFIED_USER', city: 'Accra', lat: 5.6, lng: -0.188,
+   256→    interests: INTERESTS[0], twinBalance: 3200, avatarIdx: 0,
+   257→    bio: 'Gallery owner, wine collector, slow evenings.',
+   258→  },
+   259→  {
+   260→    email: 'sofia@coterie.app', name: 'Sofia Marchetti', handle: 'sofia',
+   261→    role: 'VERIFIED_USER', city: 'Accra', lat: 5.604, lng: -0.186,
+   262→    interests: INTERESTS[1], twinBalance: 5400, avatarIdx: 2,
+   263→    bio: 'Photographer + trail runner. Sharp, warm, deliberate.',
+   264→  },
+   265→  {
+   266→    email: 'kenji@coterie.app', name: 'Kenji Tanaka', handle: 'kenji',
+   267→    role: 'VERIFIED_USER', city: 'Kumasi', lat: 6.6666, lng: -1.6163,
+   268→    interests: INTERESTS[2], twinBalance: 2100, avatarIdx: 1,
+   269→    bio: 'Architect & coffee obsessive. Quietly curious.',
+   270→  },
+   271→  {
+   272→    email: 'zara@coterie.app', name: 'Zara Mensah', handle: 'zara',
+   273→    role: 'VERIFIED_USER', city: 'Accra', lat: 5.601, lng: -0.183,
+   274→    interests: INTERESTS[3], twinBalance: 6800, avatarIdx: 3,
+   275→    bio: 'Fashion stylist. Sails on weekends.',
+   276→  },
+   277→  {
+   278→    email: 'mateo@coterie.app', name: 'Mateo Rivera', handle: 'mateo',
+   279→    role: 'VERIFIED_USER', city: 'Takoradi', lat: 4.894, lng: -1.7591,
+   280→    interests: INTERESTS[4], twinBalance: 4300, avatarIdx: 4,
+   281→    bio: 'Founder. Tennis at dawn, whisky at dusk.',
+   282→  },
+   283→  {
+   284→    email: 'elena@coterie.app', name: 'Elena Petrova', handle: 'elena',
+   285→    role: 'VERIFIED_USER', city: 'Accra', lat: 5.605, lng: -0.19,
+   286→    interests: INTERESTS[5], twinBalance: 1900, avatarIdx: 5,
+   287→    bio: 'Yoga teacher, ceramicist, gardener.',
+   288→  },
+   289→  {
+   290→    email: 'daniel@coterie.app', name: 'Daniel Osei', handle: 'daniel',
+   291→    role: 'VERIFIED_USER', city: 'Tema', lat: 5.678, lng: -0.0156,
+   292→    interests: INTERESTS[6], twinBalance: 2750, avatarIdx: 6,
+   293→    bio: 'Cyclist. Design nerd. Cold brew evangelist.',
+   294→  },
+   295→  {
+   296→    email: 'yuki@coterie.app', name: 'Yuki Sato', handle: 'yuki',
+   297→    role: 'VERIFIED_USER', city: 'Cape Coast', lat: 5.1316, lng: -1.2787,
+   298→    interests: INTERESTS[7], twinBalance: 3650, avatarIdx: 7,
+   299→    bio: 'Surfer + reggae DJ. Sunsets and seafood.',
+   300→  },
+   301→  {
+   302→    email: 'yara@coterie.app', name: 'Yara Diallo', handle: 'yara',
+   303→    role: 'USER', city: 'Accra', lat: 5.599, lng: -0.186,
+   304→    interests: INTERESTS[0], twinBalance: 800, avatarIdx: 8,
+   305→    bio: 'Newer owner. Curating slowly.',
+   306→  },
+   307→  {
+   308→    email: 'tobi@coterie.app', name: 'Tobi Adeyemi', handle: 'tobi',
+   309→    role: 'USER', city: 'Accra', lat: 5.602, lng: -0.181,
+   310→    interests: INTERESTS[2], twinBalance: 1500, avatarIdx: 9,
+   311→    bio: 'Literature + jazz. Long walks, longer conversations.',
+   312→  },
+   313→]
+   314→
+   315→// ─────────────────────────────────────────────────────────────────────────────
+   316→// Helpers
+   317→// ─────────────────────────────────────────────────────────────────────────────
+   318→function pick<T>(arr: T[], i: number): T {
+   319→  return arr[i % arr.length]
+   320→}
+   321→
+   322→function randomAddress(): string {
+   323→  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+   324→  let s = 'G'
+   325→  for (let i = 0; i < 45; i++) s += chars[Math.floor(Math.random() * chars.length)]
+   326→  return s
+   327→}
+   328→
+   329→function addDays(d: number): Date {
+   330→  return new Date(Date.now() + d * 86400000)
+   331→}
+   332→
+   333→async function createDemoUser(def: DemoUserDef, passwordHash: string, idx: number) {
+   334→  const cityDef = GH_CITIES.find((c) => c.city === def.city) || GH_CITIES[0]
+   335→  const lat = def.lat ?? cityDef.lat + (Math.random() - 0.5) * 0.02
+   336→  const lng = def.lng ?? cityDef.lng + (Math.random() - 0.5) * 0.02
+   337→  const user = await db.user.create({
+   338→    data: {
+   339→      email: def.email,
+   340→      name: def.name,
+   341→      handle: def.handle,
+   342→      bio: def.bio ?? null,
+   343→      avatarUrl: AVATARS[def.avatarIdx ?? idx % AVATARS.length],
+   344→      coverUrl: pick(COVERS, idx),
+   345→      location: def.city ?? 'Accra',
+   346→      lat,
+   347→      lng,
+   348→      interests: JSON.stringify(def.interests ?? []),
+   349→      passwordHash,
+   350→      role: def.role,
+   351→      status: def.status ?? 'active',
+   352→      twinBalance: def.twinBalance ?? 0,
+   353→      tokenCurrency: 'tUSD',
+   354→      isOnboarded: def.isOnboarded ?? true,
+   355→      walletAddress: randomAddress(),
+   356→      emailVerified: def.role === 'SUPER_ADMIN' || def.role === 'ADMIN' ? addDays(-120) : addDays(-60),
+   357→      lastLoginAt: addDays(-1),
+   358→    },
+   359→  })
+   360→
+   361→  // Wallet (tUSD) — balance matches twinBalance
+   362→  await db.wallet.create({
+   363→    data: {
+   364→      userId: user.id,
+   365→      currency: 'tUSD',
+   366→      balance: def.twinBalance ?? 0,
+   367→      providerAddress: user.walletAddress,
+   368→    },
+   369→  })
+   370→
+   371→  // Account — credentials provider row
+   372→  await db.account.create({
+   373→    data: {
+   374→      userId: user.id,
+   375→      provider: 'credentials',
+   376→      providerAccountId: user.id,
+   377→    },
+   378→  })
+   379→
+   380→  // Notification preference defaults
+   381→  await db.notificationPreference.create({
+   382→    data: { userId: user.id },
+   383→  })
+   384→
+   385→  return user
+   386→}
+   387→
+   388→// Standard 6 verification badges — used for Alex and discovery owners
+   389→async function createVerifications(
+   390→  userId: string,
+   391→  opts: {
+   392→    stdVerified?: boolean
+   393→    height?: string | null
+   394→    weightStatus?: 'verified' | 'pending' | 'expired'
+   395→    photo?: boolean
+   396→    video?: 'verified' | 'expired' | null
+   397→    appearance?: string | null
+   398→  } = {},
+   399→) {
+   400→  const v = {
+   401→    std: opts.stdVerified !== false,
+   402→    height: opts.height ?? `${170 + Math.floor(Math.random() * 18)}cm`,
+   403→    weightStatus: opts.weightStatus ?? 'verified',
+   404→    photo: opts.photo !== false,
+   405→    video: opts.video ?? null,
+   406→    appearance: opts.appearance ?? `${(7 + Math.random() * 2.5).toFixed(1)} / 10`,
+   407→  }
+   408→  const rows: Array<{ category: string; status: string; value: string | null; provider: string | null; issuedAt?: Date; expiresAt?: Date }> = [
+   409→    { category: 'std', status: v.std ? 'verified' : 'pending', value: v.std ? 'Clear' : null, provider: 'LabCorp', issuedAt: addDays(-90), expiresAt: addDays(275) },
+   410→    { category: 'height', status: 'verified', value: v.height, provider: 'Coterie Agent', issuedAt: addDays(-60) },
+   411→    { category: 'weight', status: v.weightStatus, value: v.weightStatus === 'verified' ? `${60 + Math.floor(Math.random() * 25)}kg` : null, provider: 'Coterie Agent', issuedAt: v.weightStatus === 'verified' ? addDays(-60) : undefined },
+   412→    { category: 'photography', status: v.photo ? 'verified' : 'pending', value: v.photo ? 'Pro Set' : null, provider: 'Studio Lumière', issuedAt: v.photo ? addDays(-45) : undefined },
+   413→    { category: 'video', status: v.video ?? 'pending', value: v.video ? 'Profile Video' : null, provider: v.video ? 'Studio Lumière' : null, issuedAt: v.video === 'expired' ? addDays(-400) : v.video === 'verified' ? addDays(-120) : undefined, expiresAt: v.video === 'expired' ? addDays(-35) : v.video === 'verified' ? addDays(245) : undefined },
+   414→    { category: 'appearance', status: v.appearance ? 'verified' : 'pending', value: v.appearance, provider: 'Coterie Agent', issuedAt: addDays(-30) },
+   415→  ]
+   416→  for (const r of rows) {
+   417→    await db.verificationBadge.create({
+   418→      data: {
+   419→        userId,
+   420→        category: r.category,
+   421→        status: r.status,
+   422→        value: r.value,
+   423→        provider: r.provider,
+   424→        issuedAt: r.issuedAt ?? null,
+   425→        expiresAt: r.expiresAt ?? null,
+   426→      },
+   427→    })
+   428→  }
+   429→}
+   430→
+   431→async function createProfile(
+   432→  ownerId: string,
+   433→  opts: {
+   434→    tagline: string
+   435→    description: string
+   436→    city: string
+   437→    lat: number
+   438→    lng: number
+   439→    monthly: number
+   440→    yearly: number
+   441→    maxPartners?: number
+   442→    activePartners?: number
+   443→    minDuration?: string
+   444→    haggling?: boolean
+   445→    exclusivity?: boolean
+   446→    ratingAvg?: number
+   447→    ratingCount?: number
+   448→    responseRate?: number
+   449→  },
+   450→) {
+   451→  return db.profile.create({
+   452→    data: {
+   453→      ownerId,
+   454→      tagline: opts.tagline,
+   455→      description: opts.description,
+   456→      city: opts.city,
+   457→      lat: opts.lat,
+   458→      lng: opts.lng,
+   459→      monthlyPrice: opts.monthly,
+   460→      yearlyPrice: opts.yearly,
+   461→      maxPartners: opts.maxPartners ?? 20,
+   462→      activePartners: opts.activePartners ?? 0,
+   463→      minDuration: opts.minDuration ?? 'monthly',
+   464→      hagglingEnabled: opts.haggling ?? true,
+   465→      exclusivityOpen: opts.exclusivity ?? true,
+   466→      ratingAvg: opts.ratingAvg ?? 0,
+   467→      ratingCount: opts.ratingCount ?? 0,
+   468→      responseRate: opts.responseRate ?? 0.9,
+   469→    },
+   470→  })
+   471→}
+   472→
+   473→// Revenue split snapshot (defaults: 10/60/15/15)
+   474→function splitCycle(gross: number) {
+   475→  return {
+   476→    gross,
+   477→    platformFee: Math.round(gross * 0.1 * 100) / 100,
+   478→    upkeepAmount: Math.round(gross * 0.6 * 100) / 100,
+   479→    reserveAmount: Math.round(gross * 0.15 * 100) / 100,
+   480→    escrowAmount: Math.round(gross * 0.15 * 100) / 100,
+   481→  }
+   482→}
+   483→
+   484→// ─────────────────────────────────────────────────────────────────────────────
+   485→// Main
+   486→// ─────────────────────────────────────────────────────────────────────────────
+   487→async function main() {
+   488→  const existing = await db.user.count()
+   489→  if (existing > 0) {
+   490→    console.log(`\nSeed skipped — ${existing} users already exist. Reset the DB to re-seed.`)
+   491→    return
+   492→  }
+   493→
+   494→  console.log('▶ Seeding permissions…')
+   495→  await seedPermissions()
+   496→
+   497→  console.log('▶ AppConfig + RatingConfig + FeatureFlags…')
+   498→  await db.appConfig.upsert({
+   499→    where: { id: 'singleton' },
+   500→    create: { id: 'singleton' },
+   501→    update: {},
+   502→  })
+   503→  await db.ratingConfig.upsert({
+   504→    where: { id: 'singleton' },
+   505→    create: { id: 'singleton' },
+   506→    update: {},
+   507→  })
+   508→  const flags = [
+   509→    { key: 'meeting_verification', description: 'Cryptographic meeting proof verification', enabled: true, rolloutPct: 100 },
+   510→    { key: 'lotteries', description: 'Community-funded lottery for profile subscriptions', enabled: true, rolloutPct: 100 },
+   511→    { key: 'swaps', description: 'Subscriber & owner swap market', enabled: true, rolloutPct: 100 },
+   512→    { key: 'magic_links', description: 'Email magic-link sign-in', enabled: true, rolloutPct: 100 },
+   513→    { key: 'oauth_google', description: 'Google OAuth sign-in', enabled: !!process.env.GOOGLE_CLIENT_ID, rolloutPct: 0 },
+   514→    { key: 'oauth_apple', description: 'Apple OAuth sign-in', enabled: !!process.env.APPLE_CLIENT_ID, rolloutPct: 0 },
+   515→    { key: 'oauth_github', description: 'GitHub OAuth sign-in', enabled: !!process.env.GITHUB_CLIENT_ID, rolloutPct: 0 },
+   516→  ]
+   517→  for (const f of flags) {
+   518→    await db.featureFlag.create({ data: f })
+   519→  }
+   520→
+   521→  console.log('▶ Hashing demo password…')
+   522→  const passwordHash = await hashPassword(DEMO_PASSWORD)
+   523→
+   524→  // ─── Per-role demo accounts ────────────────────────────────────────────────
+   525→  console.log(`▶ Creating ${DEMO_DEFS.length} role-based demo accounts…`)
+   526→  const accounts: Record<string, { id: string; name: string; email: string; role: Role; handle: string }> = {}
+   527→  for (let i = 0; i < DEMO_DEFS.length; i++) {
+   528→    const def = DEMO_DEFS[i]
+   529→    const u = await createDemoUser(def, passwordHash, i)
+   530→    accounts[def.handle] = { id: u.id, name: u.name, email: u.email, role: u.role, handle: u.handle }
+   531→    if (def.role === 'VERIFICATION_AGENT') {
+   532→      await db.verificationAgent.create({
+   533→        data: {
+   534→          userId: u.id,
+   535→          regions: JSON.stringify(['Greater Accra', 'Ashanti']),
+   536→          categories: JSON.stringify(['height', 'weight', 'appearance']),
+   537→          active: true,
+   538→          ratingAvg: 4.9,
+   539→        },
+   540→      })
+   541→    }
+   542→  }
+   543→
+   544→  const alexId = accounts.alexhart.id
+   545→  const liamId = accounts.liam_bennett.id
+   546→  const nadiaId = accounts.nadia_haddad.id
+   547→
+   548→  // ─── Alex Hart — primary profile + verifications ───────────────────────────
+   549→  console.log('▶ Alex Hart profile + verifications…')
+   550→  await createVerifications(alexId, {
+   551→    stdVerified: true,
+   552→    height: '182cm',
+   553→    weightStatus: 'pending',
+   554→    photo: true,
+   555→    video: 'expired',
+   556→    appearance: '8.7 / 10',
+   557→  })
+   558→  const alexProfile = await createProfile(alexId, {
+   559→    tagline: 'Private art curation & evenings worth remembering',
+   560→    description:
+   561→      'A curated circle for those who appreciate nuance. I host intimate gatherings, share access to private collections, and offer genuine companionship rooted in shared taste. Discretion is non-negotiable.',
+   562→    city: 'Accra',
+   563→    lat: 5.6037,
+   564→    lng: -0.187,
+   565→    monthly: 240,
+   566→    yearly: 2400,
+   567→    maxPartners: 12,
+   568→    activePartners: 4,
+   569→    minDuration: 'monthly',
+   570→    haggling: true,
+   571→    exclusivity: true,
+   572→    ratingAvg: 4.7,
+   573→    ratingCount: 18,
+   574→    responseRate: 0.94,
+   575→  })
+   576→
+   577→  // ─── Discovery profile owners ──────────────────────────────────────────────
+   578→  console.log(`▶ Creating ${DISCOVERY_DEFS.length} discovery profile owners…`)
+   579→  const discoveryProfiles: Array<{ ownerId: string; profileId: string; name: string; handle: string }> = []
+   580→  for (let i = 0; i < DISCOVERY_DEFS.length; i++) {
+   581→    const def = DISCOVERY_DEFS[i]
+   582→    const u = await createDemoUser(def, passwordHash, DEMO_DEFS.length + i)
+   583→    accounts[def.handle] = { id: u.id, name: u.name, email: u.email, role: u.role, handle: u.handle }
+   584→
+   585→    // Verifications (varied)
+   586→    await createVerifications(u.id, {
+   587→      stdVerified: i % 5 !== 4, // most have std
+   588→      height: `${160 + Math.floor(Math.random() * 25)}cm`,
+   589→      weightStatus: i % 3 === 2 ? 'pending' : 'verified',
+   590→      photo: i % 4 !== 3,
+   591→      video: i % 4 === 1 ? 'verified' : i % 4 === 3 ? 'expired' : null,
+   592→      appearance: `${(7 + Math.random() * 2.5).toFixed(1)} / 10`,
+   593→    })
+   594→
+   595→    const monthly = [120, 180, 240, 300, 360, 420, 500][i % 7]
+   596→    const yearly = monthly * 10
+   597→    const maxPartners = [10, 15, 20, 25][i % 4]
+   598→    const activePartners = Math.min(maxPartners, Math.floor(Math.random() * 12))
+   599→    const ratingAvg = Math.round((3.6 + Math.random() * 1.4) * 10) / 10
+   600→    const ratingCount = Math.floor(Math.random() * 40) + 3
+   601→    const responseRate = Math.round((0.7 + Math.random() * 0.29) * 100) / 100
+   602→
+   603→    const p = await createProfile(u.id, {
+   604→      tagline: [
+   605→        'Quiet luxury, loud ideas',
+   606→        'Adventure with a side of ceremony',
+   607→        'Where curiosity meets commitment',
+   608→        'Sunday slow, weekday sharp',
+   609→        'Stories over small talk',
+   610→        'Collecting moments, not things',
+   611→        'The plan is no plan',
+   612→        'Earnest, exacting, on time',
+   613→        'Slow mornings, sharp evenings',
+   614→        'Curated by curiosity',
+   615→      ][i % 10],
+   616→      description: `${def.name.split(' ')[0]} offers a partnership grounded in ${(def.interests ?? ['Art']).slice(0, 2).join(' & ')}. Reliable, authentic, attentive to detail.`,
+   617→      city: def.city ?? 'Accra',
+   618→      lat: u.lat!,
+   619→      lng: u.lng!,
+   620→      monthly,
+   621→      yearly,
+   622→      maxPartners,
+   623→      activePartners,
+   624→      minDuration: i % 3 === 0 ? 'yearly' : 'monthly',
+   625→      haggling: i % 2 === 0,
+   626→      exclusivity: i % 3 !== 0,
+   627→      ratingAvg,
+   628→      ratingCount,
+   629→      responseRate,
+   630→    })
+   631→    discoveryProfiles.push({ ownerId: u.id, profileId: p.id, name: u.name, handle: u.handle })
+   632→  }
+   633→
+   634→  // ─── Applications ──────────────────────────────────────────────────────────
+   635→  console.log('▶ Applications (incoming to Alex + outgoing from Alex)…')
+   636→  const amara = discoveryProfiles[0]
+   637→  const sofia = discoveryProfiles[1]
+   638→  const kenji = discoveryProfiles[2]
+   639→  const zara = discoveryProfiles[3]
+   640→  const mateo = discoveryProfiles[4]
+   641→  const elena = discoveryProfiles[5]
+   642→  const daniel = discoveryProfiles[6]
+   643→  const yuki = discoveryProfiles[7]
+   644→  const yara = discoveryProfiles[8]
+   645→  const tobi = discoveryProfiles[9]
+   646→
+   647→  // Incoming to Alex's profile — pending / countered / accepted
+   648→  await db.application.create({
+   649→    data: {
+   650→      profileId: alexProfile.id,
+   651→      applicantId: amara.ownerId,
+   652→      state: 'submitted',
+   653→      duration: 'monthly',
+   654→      slotsRequested: 1,
+   655→      exclusiveAll: false,
+   656→      offeredPrice: null,
+   657→      message: 'I loved your approach to slow gatherings. Would love to join.',
+   658→      submittedAt: addDays(-2),
+   659→      expiresAt: addDays(12),
+   660→    },
+   661→  })
+   662→  const counteredApp = await db.application.create({
+   663→    data: {
+   664→      profileId: alexProfile.id,
+   665→      applicantId: kenji.ownerId,
+   666→      state: 'negotiating',
+   667→      duration: 'monthly',
+   668→      slotsRequested: 1,
+   669→      exclusiveAll: false,
+   670→      offeredPrice: 200,
+   671→      message: 'On a tighter budget — open to a reduced tier?',
+   672→      submittedAt: addDays(-4),
+   673→      expiresAt: addDays(10),
+   674→      counters: {
+   675→        create: { amount: 220, awardedSlots: 1, note: 'Best I can do for monthly.', by: 'owner' },
+   676→      },
+   677→    },
+   678→  })
+   679→  // Accepted application → becomes a partnership (created below)
+   680→  const acceptedApp = await db.application.create({
+   681→    data: {
+   682→      profileId: alexProfile.id,
+   683→      applicantId: liamId,
+   684→      state: 'accepted',
+   685→      duration: 'monthly',
+   686→      slotsRequested: 1,
+   687→      exclusiveAll: false,
+   688→      offeredPrice: null,
+   689→      message: 'First time here. Excited to connect.',
+   690→      awardedSlots: 1,
+   691→      submittedAt: addDays(-8),
+   692→      decidedAt: addDays(-8),
+   693→      expiresAt: addDays(22),
+   694→    },
+   695→  })
+   696→
+   697→  // Outgoing from Alex
+   698→  await db.application.create({
+   699→    data: {
+   700→      profileId: sofia.profileId,
+   701→      applicantId: alexId,
+   702→      state: 'submitted',
+   703→      duration: 'monthly',
+   704→      slotsRequested: 1,
+   705→      exclusiveAll: false,
+   706→      offeredPrice: 160,
+   707→      message: 'Genuinely drawn to your travel stories. Hoping for a spot.',
+   708→      submittedAt: addDays(-3),
+   709→      expiresAt: addDays(11),
+   710→    },
+   711→  })
+   712→  await db.application.create({
+   713→    data: {
+   714→      profileId: mateo.profileId,
+   715→      applicantId: alexId,
+   716→      state: 'negotiating',
+   717→      duration: 'yearly',
+   718→      slotsRequested: 1,
+   719→      exclusiveAll: true,
+   720→      offeredPrice: 1700,
+   721→      message: 'Interested in exclusive yearly access.',
+   722→      submittedAt: addDays(-6),
+   723→      expiresAt: addDays(8),
+   724→      counters: {
+   725→        create: { amount: 1900, awardedSlots: 1, note: 'Yearly exclusive is 1900.', by: 'owner' },
+   726→      },
+   727→    },
+   728→  })
+   729→
+   730→  // ─── Partnerships + MonthlyCycles + PaymentSchedule ────────────────────────
+   731→  console.log('▶ Partnerships + MonthlyCycles + PaymentSchedule…')
+   732→  // Partnership 1: Alex subscribes to Sofia (monthly)
+   733→  const p1 = await db.partnership.create({
+   734→    data: {
+   735→      profileId: sofia.profileId,
+   736→      ownerId: sofia.ownerId,
+   737→      holderId: alexId,
+   738→      applicationId: null,
+   739→      state: 'active',
+   740→      duration: 'monthly',
+   741→      slots: 1,
+   742→      pricePerCycle: 240,
+   743→      startDate: addDays(-12),
+   744→      endDate: addDays(18),
+   745→      active: true,
+   746→      meetingsThisMonth: 1,
+   747→    },
+   748→  })
+   749→  // Partnership 2: Alex subscribes to Mateo (yearly)
+   750→  const p2 = await db.partnership.create({
+   751→    data: {
+   752→      profileId: mateo.profileId,
+   753→      ownerId: mateo.ownerId,
+   754→      holderId: alexId,
+   755→      state: 'active',
+   756→      duration: 'yearly',
+   757→      slots: 1,
+   758→      pricePerCycle: 2400,
+   759→      startDate: addDays(-45),
+   760→      endDate: addDays(320),
+   761→      active: true,
+   762→      meetingsThisMonth: 0,
+   763→      ratingGiven: 5,
+   764→    },
+   765→  })
+   766→  // Partnership 3: Liam subscribes to Alex (monthly) — came from acceptedApp
+   767→  const p3 = await db.partnership.create({
+   768→    data: {
+   769→      profileId: alexProfile.id,
+   770→      ownerId: alexId,
+   771→      holderId: liamId,
+   772→      applicationId: acceptedApp.id,
+   773→      state: 'active',
+   774→      duration: 'monthly',
+   775→      slots: 1,
+   776→      pricePerCycle: 240,
+   777→      startDate: addDays(-8),
+   778→      endDate: addDays(22),
+   779→      active: true,
+   780→      meetingsThisMonth: 1,
+   781→    },
+   782→  })
+   783→  // Update acceptedApp with partnership link
+   784→  // (the Partnership row already carries applicationId; the 1:1 link is established)
+   785→
+   786→  // MonthlyCycles for p1 (one paid, one scheduled)
+   787→  const p1Split = splitCycle(240)
+   788→  await db.monthlyCycle.create({
+   789→    data: {
+   790→      partnershipId: p1.id,
+   791→      cycleNumber: 1,
+   792→      periodStart: addDays(-12),
+   793→      periodEnd: addDays(18),
+   794→      state: 'paid',
+   795→      grossAmount: p1Split.gross,
+   796→      platformFee: p1Split.platformFee,
+   797→      upkeepAmount: p1Split.upkeepAmount,
+   798→      reserveAmount: p1Split.reserveAmount,
+   799→      escrowAmount: p1Split.escrowAmount,
+   800→      payoutReleased: p1Split.upkeepAmount,
+   801→      ratingAverage: 4.6,
+   802→      meetingVerifiedAt: addDays(-6),
+   803→      processedAt: addDays(-10),
+   804→    },
+   805→  })
+   806→  await db.monthlyCycle.create({
+   807→    data: {
+   808→      partnershipId: p1.id,
+   809→      cycleNumber: 2,
+   810→      periodStart: addDays(18),
+   811→      periodEnd: addDays(48),
+   812→      state: 'scheduled',
+   813→      grossAmount: p1Split.gross,
+   814→      platformFee: p1Split.platformFee,
+   815→      upkeepAmount: p1Split.upkeepAmount,
+   816→      reserveAmount: p1Split.reserveAmount,
+   817→      escrowAmount: p1Split.escrowAmount,
+   818→    },
+   819→  })
+   820→  // Schedule for p1 cycle 2
+   821→  await db.paymentSchedule.create({
+   822→    data: {
+   823→      partnershipId: p1.id,
+   824→      scheduledFor: addDays(18),
+   825→      amount: 240,
+   826→      currency: 'tUSD',
+   827→      status: 'scheduled',
+   828→    },
+   829→  })
+   830→
+   831→  // Cycle for p2 (yearly — single cycle, paid)
+   832→  const p2Split = splitCycle(2400)
+   833→  await db.monthlyCycle.create({
+   834→    data: {
+   835→      partnershipId: p2.id,
+   836→      cycleNumber: 1,
+   837→      periodStart: addDays(-45),
+   838→      periodEnd: addDays(320),
+   839→      state: 'paid',
+   840→      grossAmount: p2Split.gross,
+   841→      platformFee: p2Split.platformFee,
+   842→      upkeepAmount: p2Split.upkeepAmount,
+   843→      reserveAmount: p2Split.reserveAmount,
+   844→      escrowAmount: p2Split.escrowAmount,
+   845→      payoutReleased: p2Split.upkeepAmount,
+   846→      processedAt: addDays(-44),
+   847→    },
+   848→  })
+   849→
+   850→  // Cycle for p3 — scheduled
+   851→  const p3Split = splitCycle(240)
+   852→  await db.monthlyCycle.create({
+   853→    data: {
+   854→      partnershipId: p3.id,
+   855→      cycleNumber: 1,
+   856→      periodStart: addDays(-8),
+   857→      periodEnd: addDays(22),
+   858→      state: 'scheduled',
+   859→      grossAmount: p3Split.gross,
+   860→      platformFee: p3Split.platformFee,
+   861→      upkeepAmount: p3Split.upkeepAmount,
+   862→      reserveAmount: p3Split.reserveAmount,
+   863→      escrowAmount: p3Split.escrowAmount,
+   864→    },
+   865→  })
+   866→
+   867→  // ─── Wallet transactions + ledger entries for Alex ─────────────────────────
+   868→  console.log('▶ Wallet transactions + ledger entries for Alex…')
+   869→  const alexWallet = await db.wallet.findFirst({ where: { userId: alexId, currency: 'tUSD' } })
+   870→  if (alexWallet) {
+   871→    type Tx = { type: string; amount: number; description: string; intentId: string; blockchainHash?: string; createdAt: Date; refType: string; memo: string }
+   872→    const txs: Tx[] = [
+   873→      { type: 'deposit', amount: 2000, description: 'Stripe deposit', intentId: 'int_seed_001', blockchainHash: 'h_' + sha256('dep1').slice(0, 32), createdAt: addDays(-50), refType: 'deposit', memo: 'Stripe deposit' },
+   874→      { type: 'subscription', amount: -240, description: `Subscription → Sofia Marchetti`, intentId: 'int_seed_002', createdAt: addDays(-12), refType: 'subscription', memo: 'p1 cycle 1' },
+   875→      { type: 'upkeep', amount: 144, description: 'Incoming upkeep (Liam Bennett)', intentId: 'int_seed_003', createdAt: addDays(-8), refType: 'upkeep', memo: 'p3 cycle 1 (60% of 240)' },
+   876→      { type: 'subscription', amount: -2400, description: 'Yearly subscription → Mateo Rivera', intentId: 'int_seed_004', createdAt: addDays(-45), refType: 'subscription', memo: 'p2 yearly' },
+   877→      { type: 'payout', amount: 144, description: 'Upkeep payout (Sofia cycle 1)', intentId: 'int_seed_005', createdAt: addDays(-10), refType: 'payout', memo: 'p1 cycle 1 payout' },
+   878→      { type: 'deposit', amount: 3000, description: 'Mobile Money (MTN)', intentId: 'int_seed_006', blockchainHash: 'h_' + sha256('dep2').slice(0, 32), createdAt: addDays(-30), refType: 'deposit', memo: 'MTN MoMo deposit' },
+   879→      { type: 'payout', amount: 1296, description: 'Upkeep payout (Liam yearly)', intentId: 'int_seed_007', createdAt: addDays(-44), refType: 'payout', memo: 'p2 cycle 1 payout' },
+   880→      { type: 'fee', amount: -24, description: 'Platform fee (Sofia cycle 1)', intentId: 'int_seed_008', createdAt: addDays(-10), refType: 'fee', memo: '10% platform fee' },
+   881→    ]
+   882→    let balance = 0
+   883→    for (const t of txs) {
+   884→      balance = Math.round((balance + t.amount) * 100) / 100
+   885→      const wt = await db.walletTransaction.create({
+   886→        data: {
+   887→          userId: alexId,
+   888→          walletId: alexWallet.id,
+   889→          type: t.type,
+   890→          amount: t.amount,
+   891→          currency: 'tUSD',
+   892→          status: 'completed',
+   893→          description: t.description,
+   894→          intentId: t.intentId,
+   895→          blockchainHash: t.blockchainHash ?? null,
+   896→          createdAt: t.createdAt,
+   897→        },
+   898→      })
+   899→      await db.ledgerEntry.create({
+   900→        data: {
+   901→          walletId: alexWallet.id,
+   902→          entryType: t.amount >= 0 ? 'credit' : 'debit',
+   903→          amount: Math.abs(t.amount),
+   904→          currency: 'tUSD',
+   905→          refType: t.refType,
+   906→          refId: wt.id,
+   907→          intentId: t.intentId,
+   908→          balanceAfter: balance,
+   909→          memo: t.memo,
+   910→          createdAt: t.createdAt,
+   911→        },
+   912→      })
+   913→    }
+   914→  }
+   915→
+   916→  // ─── Meetings ──────────────────────────────────────────────────────────────
+   917→  console.log('▶ Meetings (1 verified, 1 pending)…')
+   918→  const verifiedProofPayload = `${p1.id}|${alexId}|${sofia.ownerId}|${addDays(-6).getTime()}`
+   919→  await db.meeting.create({
+   920→    data: {
+   921→      partnershipId: p1.id,
+   922→      cycleId: null,
+   923→      initiatorId: alexId,
+   924→      receiverId: sofia.ownerId,
+   925→      state: 'verified',
+   926→      distanceM: 0.7,
+   927→      durationSec: 215,
+   928→      signature: signProof(verifiedProofPayload, process.env.NEXTAUTH_SECRET || 'coterie-dev-secret-change-me'),
+   929→      proofHash: sha256(verifiedProofPayload),
+   930→      deviceIdInitiator: 'dev_alex_web',
+   931→      deviceIdReceiver: 'dev_sofia_ios',
+   932→      gpsInitiator: { lat: 5.6037, lng: -0.187, acc: 4 },
+   933→      gpsReceiver: { lat: 5.6038, lng: -0.1872, acc: 5 },
+   934→      bleRssi: -52,
+   935→      fraudFlags: '[]',
+   936→      verifiedAt: addDays(-6),
+   937→      expiresAt: addDays(18),
+   938→      syncedAt: addDays(-6),
+   939→    },
+   940→  })
+   941→  await db.meetingAuditLog.create({
+   942→    data: {
+   943→      meetingId: (await db.meeting.findFirst({ where: { partnershipId: p1.id } }))!.id,
+   944→      event: 'verified',
+   945→      detail: JSON.stringify({ distanceM: 0.7, durationSec: 215, proofHash: sha256(verifiedProofPayload).slice(0, 16) }),
+   946→      createdAt: addDays(-6),
+   947→    },
+   948→  })
+   949→  await db.meeting.create({
+   950→    data: {
+   951→      partnershipId: p2.id,
+   952→      cycleId: null,
+   953→      initiatorId: alexId,
+   954→      receiverId: mateo.ownerId,
+   955→      state: 'pending',
+   956→      expiresAt: addDays(1),
+   957→      createdAt: addDays(-1),
+   958→    },
+   959→  })
+   960→
+   961→  // ─── Swaps ─────────────────────────────────────────────────────────────────
+   962→  console.log('▶ Swaps (1 pending, 1 accepted)…')
+   963→  await db.swap.create({
+   964→    data: {
+   965→      market: 'subscriber',
+   966→      mode: 'temporary',
+   967→      requesterId: liamId,
+   968→      offererId: alexId,
+   969→      offerProfileId: sofia.profileId,
+   970→      requestProfileId: alexProfile.id,
+   971→      partnershipId: p3.id,
+   972→      state: 'pending',
+   973→      effectiveAt: addDays(22),
+   974→    },
+   975→  })
+   976→  await db.swap.create({
+   977→    data: {
+   978→      market: 'owner',
+   979→      mode: 'permanent',
+   980→      requesterId: alexId,
+   981→      offererId: zara.ownerId,
+   982→      requestProfileId: alexProfile.id,
+   983→      offerProfileId: zara.profileId,
+   984→      state: 'accepted',
+   985→      effectiveAt: addDays(5),
+   986→    },
+   987→  })
+   988→
+   989→  // ─── Lotteries ─────────────────────────────────────────────────────────────
+   990→  console.log('▶ Lotteries (1 open, 1 completed) + ticket for Alex…')
+   991→  const openLot = await db.lottery.create({
+   992→    data: {
+   993→      creatorId: amara.ownerId,
+   994→      targetProfileId: sofia.profileId,
+   995→      title: 'Send 5 friends to Sofia for a year',
+   996→      description: 'Fundraising lottery to gift five yearly subscriptions to Sofia Marchetti’s circle. Every ticket brings someone closer to a verified, long-term partnership.',
+   997→      ticketPrice: 25,
+   998→      maxTickets: 480,
+   999→      ticketsSold: 312,
+  1000→      targetDuration: 'yearly',
+  1001→      targetSlots: 5,
+  1002→      state: 'open',
+  1003→      drawAt: addDays(9),
+  1004→    },
+  1005→  })
+  1006→  await db.lotteryTicket.create({
+  1007→    data: { lotteryId: openLot.id, userId: alexId, quantity: 4 },
+  1008→  })
+  1009→  const closedLot = await db.lottery.create({
+  1010→    data: {
+  1011→      creatorId: kenji.ownerId,
+  1012→      targetProfileId: kenji.profileId,
+  1013→      title: 'Monthly membership giveaway x10',
+  1014→      description: 'Ten monthly subscriptions up for grabs. Community-funded, community-won.',
+  1015→      ticketPrice: 10,
+  1016→      maxTickets: 600,
+  1017→      ticketsSold: 600,
+  1018→      targetDuration: 'monthly',
+  1019→      targetSlots: 10,
+  1020→      state: 'completed',
+  1021→      drawAt: addDays(-3),
+  1022→      winnerId: alexId,
+  1023→    },
+  1024→  })
+  1025→  await db.lotteryTicket.create({
+  1026→    data: { lotteryId: closedLot.id, userId: alexId, quantity: 2 },
+  1027→  })
+  1028→
+  1029→  // ─── Conversation + messages ───────────────────────────────────────────────
+  1030→  console.log('▶ Conversation + messages (Alex ↔ Sofia)…')
+  1031→  const conv = await db.conversation.create({
+  1032→    data: {
+  1033→      userAId: alexId,
+  1034→      userBId: sofia.ownerId,
+  1035→      partnershipId: p1.id,
+  1036→      encrypted: true,
+  1037→    },
+  1038→  })
+  1039→  await db.message.createMany({
+  1040→    data: [
+  1041→      { conversationId: conv.id, senderId: sofia.ownerId, body: 'Looking forward to this month’s gathering. The gallery opens at 7.', kind: 'text', deliveredAt: addDays(-6), readAt: addDays(-6), createdAt: addDays(-6) },
+  1042→      { conversationId: conv.id, senderId: alexId, body: 'Wouldn’t miss it. I’ll bring the catalogue.', kind: 'text', deliveredAt: addDays(-6), readAt: addDays(-6), createdAt: addDays(-6) },
+  1043→      { conversationId: conv.id, senderId: sofia.ownerId, body: 'Perfect. Discretion as always.', kind: 'text', deliveredAt: addDays(-5), readAt: addDays(-5), createdAt: addDays(-5) },
+  1044→      { conversationId: conv.id, senderId: alexId, body: 'Already confirmed with the doorman. See you at 7 sharp.', kind: 'text', deliveredAt: addDays(-1), createdAt: addDays(-1) },
+  1045→    ],
+  1046→  })
+  1047→
+  1048→  // ─── Notifications ─────────────────────────────────────────────────────────
+  1049→  console.log('▶ Notifications for Alex…')
+  1050→  await db.notification.createMany({
+  1051→    data: [
+  1052→      {
+  1053→        userId: alexId,
+  1054→        channel: 'in_app',
+  1055→        type: 'application_submitted',
+  1056→        title: 'New application',
+  1057→        body: 'Amara Okafor applied to your profile.',
+  1058→        data: JSON.stringify({ applicationId: counteredApp.id }),
+  1059→        state: 'sent',
+  1060→        sentAt: addDays(-2),
+  1061→        createdAt: addDays(-2),
+  1062→      },
+  1063→      {
+  1064→        userId: alexId,
+  1065→        channel: 'in_app',
+  1066→        type: 'meeting_verified',
+  1067→        title: 'Meeting verified',
+  1068→        body: 'Meeting proof with Sofia Marchetti was verified (distance 0.7m, 3m35s).',
+  1069→        state: 'sent',
+  1070→        sentAt: addDays(-6),
+  1071→        createdAt: addDays(-6),
+  1072→      },
+  1073→      {
+  1074→        userId: alexId,
+  1075→        channel: 'in_app',
+  1076→        type: 'payout_released',
+  1077→        title: 'Payout released',
+  1078→        body: '144 tUSD upkeep released from Sofia cycle 1.',
+  1079→        state: 'sent',
+  1080→        sentAt: addDays(-10),
+  1081→        createdAt: addDays(-10),
+  1082→      },
+  1083→      {
+  1084→        userId: alexId,
+  1085→        channel: 'in_app',
+  1086→        type: 'lottery_won',
+  1087→        title: 'Lottery won',
+  1088→        body: 'You won the Kenji monthly giveaway — 1 slot awarded.',
+  1089→        state: 'pending',
+  1090→        createdAt: addDays(-3),
+  1091→      },
+  1092→      {
+  1093→        userId: alexId,
+  1094→        channel: 'in_app',
+  1095→        type: 'counter_received',
+  1096→        title: 'Counter-offer received',
+  1097→        body: 'Mateo Rivera countered your yearly application at 1900 tUSD.',
+  1098→        readAt: addDays(-5),
+  1099→        state: 'sent',
+  1100→        sentAt: addDays(-6),
+  1101→        createdAt: addDays(-6),
+  1102→      },
+  1103→    ],
+  1104→  })
+  1105→
+  1106→  // ─── Audit logs ────────────────────────────────────────────────────────────
+  1107→  console.log('▶ Audit log entries…')
+  1108→  await db.auditLog.createMany({
+  1109→    data: [
+  1110→      {
+  1111→        actorId: alexId,
+  1112→        action: 'user.signin',
+  1113→        entityType: 'User',
+  1114→        entityId: alexId,
+  1115→        ip: '127.0.0.1',
+  1116→        userAgent: 'coterie-seed/1.0',
+  1117→        outcome: 'success',
+  1118→        createdAt: addDays(-1),
+  1119→      },
+  1120→      {
+  1121→        actorId: alexId,
+  1122→        action: 'application.submit',
+  1123→        entityType: 'Application',
+  1124→        entityId: (await db.application.findFirst({ where: { applicantId: alexId, profileId: sofia.profileId } }))?.id ?? 'unknown',
+  1125→        ip: '127.0.0.1',
+  1126→        userAgent: 'coterie-seed/1.0',
+  1127→        outcome: 'success',
+  1128→        createdAt: addDays(-3),
+  1129→      },
+  1130→      {
+  1131→        actorId: alexId,
+  1132→        action: 'wallet.deposit',
+  1133→        entityType: 'WalletTransaction',
+  1134→        entityId: alexWallet?.id ?? 'unknown',
+  1135→        after: JSON.stringify({ amount: 3000, method: 'momo' }),
+  1136→        ip: '127.0.0.1',
+  1137→        userAgent: 'coterie-seed/1.0',
+  1138→        outcome: 'success',
+  1139→        createdAt: addDays(-30),
+  1140→      },
+  1141→      {
+  1142→        actorId: alexId,
+  1143→        action: 'meeting.verify',
+  1144→        entityType: 'Meeting',
+  1145→        entityId: (await db.meeting.findFirst({ where: { partnershipId: p1.id } }))?.id ?? 'unknown',
+  1146→        after: JSON.stringify({ distanceM: 0.7, durationSec: 215 }),
+  1147→        ip: '127.0.0.1',
+  1148→        userAgent: 'coterie-seed/1.0',
+  1149→        outcome: 'success',
+  1150→        createdAt: addDays(-6),
+  1151→      },
+  1152→      {
+  1153→        actorId: accounts.kwame_admin.id,
+  1154→        action: 'admin.featureflags.update',
+  1155→        entityType: 'FeatureFlag',
+  1156→        entityId: 'meeting_verification',
+  1157→        before: JSON.stringify({ enabled: false }),
+  1158→        after: JSON.stringify({ enabled: true }),
+  1159→        ip: '127.0.0.1',
+  1160→        userAgent: 'coterie-seed/1.0',
+  1161→        outcome: 'success',
+  1162→        createdAt: addDays(-15),
+  1163→      },
+  1164→    ],
+  1165→  })
+  1166→
+  1167→  // ─── Summary ───────────────────────────────────────────────────────────────
+  1168→  const allDefs = [...DEMO_DEFS, ...DISCOVERY_DEFS]
+  1169→  console.log('\n──────────────────────────────────────────────────────────────────')
+  1170→  console.log('  COTERIE SEED — demo accounts')
+  1171→  console.log('  (password for every account: ' + DEMO_PASSWORD + ')')
+  1172→  console.log('──────────────────────────────────────────────────────────────────')
+  1173→  const rows = allDefs.map((d) => ({
+  1174→    email: d.email.padEnd(28),
+  1175→    role: String(d.role).padEnd(18),
+  1176→    handle: ('@' + d.handle).padEnd(18),
+  1177→    name: d.name.padEnd(22),
+  1178→    primary: d.primary ? '★ PRIMARY' : '',
+  1179→  }))
+  1180→  for (const r of rows) {
+  1181→    console.log(`  ${r.email} ${r.role} ${r.handle} ${r.name} ${r.primary}`)
+  1182→  }
+  1183→  console.log('──────────────────────────────────────────────────────────────────')
+  1184→  console.log(`  Users:          ${await db.user.count()}`)
+  1185→  console.log(`  Profiles:       ${await db.profile.count()}`)
+  1186→  console.log(`  Applications:   ${await db.application.count()}`)
+  1187→  console.log(`  Partnerships:   ${await db.partnership.count()}`)
+  1188→  console.log(`  MonthlyCycles:  ${await db.monthlyCycle.count()}`)
+  1189→  console.log(`  Wallets:        ${await db.wallet.count()}`)
+  1190→  console.log(`  WalletTxns:     ${await db.walletTransaction.count()}`)
+  1191→  console.log(`  LedgerEntries:  ${await db.ledgerEntry.count()}`)
+  1192→  console.log(`  VerifBadges:    ${await db.verificationBadge.count()}`)
+  1193→  console.log(`  Meetings:       ${await db.meeting.count()}`)
+  1194→  console.log(`  Swaps:          ${await db.swap.count()}`)
+  1195→  console.log(`  Lotteries:      ${await db.lottery.count()}`)
+  1196→  console.log(`  LotteryTickets: ${await db.lotteryTicket.count()}`)
+  1197→  console.log(`  Conversations:  ${await db.conversation.count()}`)
+  1198→  console.log(`  Messages:       ${await db.message.count()}`)
+  1199→  console.log(`  Notifications:  ${await db.notification.count()}`)
+  1200→  console.log(`  AuditLogs:      ${await db.auditLog.count()}`)
+  1201→  console.log(`  FeatureFlags:   ${await db.featureFlag.count()}`)
+  1202→  console.log('──────────────────────────────────────────────────────────────────\n')
+  1203→}
+  1204→
+  1205→main()
+  1206→  .catch((e) => {
+  1207→    console.error('Seed failed:', e)
+  1208→    process.exit(1)
+  1209→  })
+  1210→  .finally(async () => {
+  1211→    await db.$disconnect()
+  1212→  })
+  1213→

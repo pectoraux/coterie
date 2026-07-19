@@ -224,6 +224,12 @@ export async function cleanDb(): Promise<void> {
     'TransferIntent',
     'PaymentIntent',
     'Wallet',
+    // ghana saved payment methods (parallel feature)
+    'SavedCard',
+    'BankAccount',
+    'MobileMoneyAccount',
+    'PaymentMethodPreference',
+    'UserPaymentProfile',
     // partnership domain
     'PaymentSchedule',
     'MonthlyCycle',
@@ -257,6 +263,38 @@ export async function cleanDb(): Promise<void> {
     'MFABackupCode',
     'MFADevice',
     'MFAChallenge',
+    // identity & trust (L4)
+    'VerificationAttempt',
+    'IdentityDocument',
+    'IdentityVerification',
+    'IdentityVerificationProvider',
+    // risk engine (L5)
+    'RiskAssessment',
+    // merchant / partner platform (L6)
+    'MerchantApiKey',
+    'MerchantTransaction',
+    'MerchantSettlement',
+    'MerchantStaff',
+    'MerchantProfile',
+    'Merchant',
+    // Ghana payment methods (L3) — deleted AFTER User because the
+    // userId is a soft-FK (plain String, no Prisma relation); order
+    // doesn't strictly matter for SQLite with FK enforcement OFF.
+    'MobileMoneyAccount',
+    'BankAccount',
+    'SavedCard',
+    'PaymentMethodPreference',
+    'UserPaymentProfile',
+    // API Marketplace (L7) — children before parents.
+    'UsageMetric',
+    'WebhookEndpoint',
+    'ApiKey',
+    'Developer',
+    // Revenue Activation (L12).
+    'RevenueEvent',
+    'UserSubscription',
+    'SubscriptionPlan',
+    'PlatformFee',
   ]
 
   for (const table of tableOrder) {

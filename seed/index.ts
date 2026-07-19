@@ -485,6 +485,140 @@ function splitCycle(gross: number) {
 // Main
 // ─────────────────────────────────────────────────────────────────────────────
 async function main() {
+  // ─── L12 — Revenue Activation: subscription plans + platform fees ─────────
+  // Always run (idempotent upserts) — even when the user seed is skipped.
+  console.log('▶ Subscription plans + platform fees…')
+  const PLANS = [
+    {
+      name: 'free',
+      displayName: 'Free',
+      description: 'For individuals exploring Coterie.',
+      priceMonthly: 0,
+      priceYearly: 0,
+      features: JSON.stringify({
+        discovery: true,
+        applications: true,
+        partnerships: true,
+        apiAccess: false,
+        analytics: false,
+        aiAgents: false,
+        higherLimits: false,
+        prioritySupport: false,
+      }),
+      limits: JSON.stringify({
+        maxPartnerships: 3,
+        maxApiCalls: 0,
+        maxUsers: 1,
+        maxWebhooks: 0,
+      }),
+    },
+    {
+      name: 'starter',
+      displayName: 'Starter',
+      description: 'For verified individuals ready to grow.',
+      priceMonthly: 9,
+      priceYearly: 90,
+      features: JSON.stringify({
+        discovery: true,
+        applications: true,
+        partnerships: true,
+        apiAccess: true,
+        analytics: true,
+        aiAgents: false,
+        higherLimits: false,
+        prioritySupport: false,
+      }),
+      limits: JSON.stringify({
+        maxPartnerships: 25,
+        maxApiCalls: 10_000,
+        maxUsers: 1,
+        maxWebhooks: 3,
+      }),
+    },
+    {
+      name: 'business',
+      displayName: 'Business',
+      description: 'For merchants and growing teams.',
+      priceMonthly: 49,
+      priceYearly: 490,
+      features: JSON.stringify({
+        discovery: true,
+        applications: true,
+        partnerships: true,
+        apiAccess: true,
+        analytics: true,
+        aiAgents: true,
+        higherLimits: true,
+        prioritySupport: true,
+      }),
+      limits: JSON.stringify({
+        maxPartnerships: 250,
+        maxApiCalls: 250_000,
+        maxUsers: 10,
+        maxWebhooks: 25,
+      }),
+    },
+    {
+      name: 'enterprise',
+      displayName: 'Enterprise',
+      description: 'For platforms and large merchants.',
+      priceMonthly: 199,
+      priceYearly: 1990,
+      features: JSON.stringify({
+        discovery: true,
+        applications: true,
+        partnerships: true,
+        apiAccess: true,
+        analytics: true,
+        aiAgents: true,
+        higherLimits: true,
+        prioritySupport: true,
+        whiteLabel: true,
+      }),
+      limits: JSON.stringify({
+        maxPartnerships: 10_000,
+        maxApiCalls: 5_000_000,
+        maxUsers: 1_000,
+        maxWebhooks: 500,
+      }),
+    },
+  ]
+  for (const p of PLANS) {
+    await db.subscriptionPlan.upsert({
+      where: { name: p.name },
+      update: {
+        displayName: p.displayName,
+        description: p.description,
+        priceMonthly: p.priceMonthly,
+        priceYearly: p.priceYearly,
+        features: p.features,
+        limits: p.limits,
+        active: true,
+      },
+      create: p,
+    })
+  }
+
+  const FEES = [
+    { feeType: 'payment', ratePct: 1.0, flatFee: 0, minFee: 0, maxFee: null },
+    { feeType: 'withdrawal', ratePct: 0.5, flatFee: 0, minFee: 0, maxFee: null },
+    { feeType: 'merchant_settlement', ratePct: 2.5, flatFee: 0, minFee: 0, maxFee: null },
+    { feeType: 'subscription', ratePct: 0, flatFee: 0, minFee: 0, maxFee: null },
+  ]
+  for (const f of FEES) {
+    await db.platformFee.upsert({
+      where: { feeType: f.feeType },
+      update: {
+        ratePct: f.ratePct,
+        flatFee: f.flatFee,
+        minFee: f.minFee,
+        maxFee: f.maxFee,
+        active: true,
+      },
+      create: f,
+    })
+  }
+
   const existing = await db.user.count()
   if (existing > 0) {
     console.log(`\nSeed skipped — ${existing} users already exist. Reset the DB to re-seed.`)
