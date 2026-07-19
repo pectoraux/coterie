@@ -1,0 +1,262 @@
+// Coterie — Exclusive Paid Partnerships
+// Prisma schema (SQLite)
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id            String   @id @default(cuid())
+  email         String   @unique
+  name          String
+  handle        String   @unique
+  bio           String?
+  avatarUrl     String?
+  coverUrl      String?
+  location      String?
+  lat           Float?
+  lng           Float?
+  interests     String   @default("[]") // JSON array
+  walletAddress String?
+  twinBalance   Float    @default(0) // fiat equivalent
+  tokenCurrency String   @default("tUSD")
+  isOnboarded   Boolean  @default(false)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  profilesOwned      Profile[]      @relation("OwnedProfiles")
+  applicationsMade   Application[]  @relation("ApplicantApplications")
+  partnershipsOwned  Partnership[]  @relation("OwnerPartnerships")
+  partnershipsHeld   Partnership[]  @relation("HolderPartnerships")
+  transactions       Transaction[]
+  verifications      Verification[]
+  ratingsGiven       Rating[]       @relation("RaterRatings")
+  ratingsReceived    Rating[]       @relation("RateeRatings")
+  meetingsInitiated  Meeting[]      @relation("InitiatorMeetings")
+  meetingsReceived   Meeting[]      @relation("ReceiverMeetings")
+  swapsRequested     Swap[]         @relation("SwapRequester")
+  swapsOffered       Swap[]         @relation("SwapOfferer")
+  lotteriesCreated   Lottery[]      @relation("LotteryCreator")
+  tickets            LotteryTicket[]
+  messagesSent       Message[]
+  conversationsA     Conversation[] @relation("ConvUserA")
+  conversationsB     Conversation[] @relation("ConvUserB")
+}
+
+model Profile {
+  id              String   @id @default(cuid())
+  ownerId         String
+  owner           User     @relation("OwnedProfiles", fields: [ownerId], references: [id])
+  tagline         String
+  description     String
+  city            String
+  lat             Float
+  lng             Float
+  monthlyPrice    Float
+  yearlyPrice     Float
+  maxPartners     Int      @default(20)
+  activePartners  Int      @default(0)
+  minDuration     String   @default("monthly") // monthly | yearly
+  hagglingEnabled Boolean  @default(true)
+  exclusivityOpen Boolean  @default(true)
+  ratingAvg       Float    @default(0)
+  ratingCount     Int      @default(0)
+  responseRate    Float    @default(0.9)
+  active          Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  applications Application[]
+  partnerships Partnership[]
+  ratings      Rating[]      @relation("ProfileRatings")
+  lotteries    Lottery[]
+}
+
+model Application {
+  id             String   @id @default(cuid())
+  profileId      String
+  profile        Profile  @relation(fields: [profileId], references: [id])
+  applicantId    String
+  applicant      User     @relation("ApplicantApplications", fields: [applicantId], references: [id])
+  duration       String   @default("monthly") // monthly | yearly
+  slotsRequested Int      @default(1)
+  exclusiveAll   Boolean  @default(false)
+  offeredPrice   Float?
+  message        String?
+  status         String   @default("pending") // pending | accepted | rejected | countered
+  awardedSlots   Int?
+  counterPrice   Float?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+}
+
+model Partnership {
+  id            String   @id @default(cuid())
+  profileId     String
+  profile       Profile  @relation(fields: [profileId], references: [id])
+  ownerId       String
+  owner         User     @relation("OwnerPartnerships", fields: [ownerId], references: [id])
+  holderId      String
+  holder        User     @relation("HolderPartnerships", fields: [holderId], references: [id])
+  duration      String   @default("monthly")
+  slots         Int      @default(1)
+  pricePaid     Float
+  startDate     DateTime @default(now())
+  endDate       DateTime
+  active        Boolean  @default(true)
+  meetingsThisMonth Int  @default(0)
+  ratingGiven   Int?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+}
+
+model Transaction {
+  id          String   @id @default(cuid())
+  userId      String
+  user        User     @relation(fields: [userId], references: [id])
+  type        String   // deposit | withdraw | subscription | upkeep | payout | fee | reserve | escrow | refund
+  amount      Float
+  currency    String   @default("tUSD")
+  status      String   @default("completed") // pending | reserved | completed | failed | rolled_back
+  description String?
+  intentId    String?
+  blockchainHash String?
+  createdAt   DateTime @default(now())
+}
+
+model Verification {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id])
+  category  String   // std | height | weight | photography | video | appearance
+  status    String   @default("pending") // pending | verified | expired | rejected
+  value     String?  // e.g. "175cm", "Score 8.4"
+  provider  String?
+  issuedAt  DateTime?
+  expiresAt DateTime?
+  createdAt DateTime @default(now())
+}
+
+model Rating {
+  id         String   @id @default(cuid())
+  profileId  String?
+  profile    Profile? @relation("ProfileRatings", fields: [profileId], references: [id])
+  raterId    String
+  rater      User     @relation("RaterRatings", fields: [raterId], references: [id])
+  rateeId    String
+  ratee      User     @relation("RateeRatings", fields: [rateeId], references: [id])
+  role       String   // subscriber | owner
+  month      String   // YYYY-MM
+  politeness Int?
+  honesty    Int?
+  reliability Int?
+  commitments Int?
+  authenticity Int?
+  communication Int?
+  appointments Int?
+  matching    Int?
+  average    Float
+  comment    String?
+  createdAt  DateTime @default(now())
+}
+
+model Meeting {
+  id           String   @id @default(cuid())
+  partnershipId String?
+  initiatorId  String
+  initiator    User     @relation("InitiatorMeetings", fields: [initiatorId], references: [id])
+  receiverId   String
+  receiver     User     @relation("ReceiverMeetings", fields: [receiverId], references: [id])
+  status       String   @default("pending") // pending | in_progress | verified | failed | synced
+  distanceM    Float?
+  durationSec  Int?
+  signature    String?
+  verifiedAt   DateTime?
+  syncedAt     DateTime?
+  createdAt    DateTime @default(now())
+}
+
+model Swap {
+  id           String   @id @default(cuid())
+  market       String   // subscriber | owner
+  mode         String   // temporary | permanent
+  requesterId  String
+  requester    User     @relation("SwapRequester", fields: [requesterId], references: [id])
+  offererId    String
+  offerer      User     @relation("SwapOfferer", fields: [offererId], references: [id])
+  offerProfileId String?
+  requestProfileId String?
+  status       String   @default("pending") // pending | accepted | rejected
+  effectiveAt  DateTime?
+  createdAt    DateTime @default(now())
+}
+
+model Lottery {
+  id            String   @id @default(cuid())
+  creatorId     String
+  creator       User     @relation("LotteryCreator", fields: [creatorId], references: [id])
+  targetProfileId String?
+  targetProfile Profile? @relation(fields: [targetProfileId], references: [id])
+  title         String
+  description   String
+  ticketPrice   Float
+  maxTickets    Int
+  ticketsSold   Int      @default(0)
+  targetDuration String  @default("yearly")
+  targetSlots   Int      @default(5)
+  status        String   @default("open") // open | drawing | completed
+  drawAt        DateTime
+  winnerId      String?
+  createdAt     DateTime @default(now())
+  tickets       LotteryTicket[]
+}
+
+model LotteryTicket {
+  id        String   @id @default(cuid())
+  lotteryId String
+  lottery   Lottery  @relation(fields: [lotteryId], references: [id])
+  userId    String
+  user      User     @relation(fields: [userId], references: [id])
+  quantity  Int      @default(1)
+  createdAt DateTime @default(now())
+}
+
+model Conversation {
+  id        String   @id @default(cuid())
+  userAId   String
+  userA     User     @relation("ConvUserA", fields: [userAId], references: [id])
+  userBId   String
+  userB     User     @relation("ConvUserB", fields: [userBId], references: [id])
+  partnershipId String?
+  createdAt DateTime @default(now())
+  messages  Message[]
+}
+
+model Message {
+  id             String   @id @default(cuid())
+  conversationId String
+  conversation   Conversation @relation(fields: [conversationId], references: [id])
+  senderId       String
+  sender         User     @relation(fields: [senderId], references: [id])
+  body           String
+  kind           String   @default("text") // text | photo | video | voice | video_call
+  createdAt      DateTime @default(now())
+}
+
+model AppConfig {
+  id                    String   @id @default("singleton")
+  maxProfilesSubscribed Int      @default(5)
+  maxPartnersPerProfile Int      @default(20)
+  platformFeePct        Float    @default(10)
+  upkeepPct             Float    @default(60)
+  reservePct            Float    @default(15)
+  escrowPct             Float    @default(15)
+  ratingPayoutMap       String   @default("[{\"rating\":1,\"payout\":40},{\"rating\":2,\"payout\":50},{\"rating\":3,\"payout\":60},{\"rating\":4,\"payout\":70},{\"rating\":5,\"payout\":80}]")
+  blockchain            String   @default("Stellar")
+  updatedAt             DateTime @updatedAt
+}
