@@ -1,0 +1,1592 @@
+     1→import { db } from '@/lib/db'
+     2→import type { Prisma } from '@prisma/client'
+     3→import type { LedgerEntry } from '@prisma/client'
+     4→import { eventBus } from '@/lib/events/bus'
+     5→import type { PaymentProvider } from './provider'
+     6→import { getPaymentProvider } from './registry'
+     7→import {
+     8→  PaymentError,
+     9→  InsufficientFundsError,
+    10→  IdempotencyConflictError,
+    11→} from './errors'
+    12→
+    13→/**
+    14→ * WalletService — the ONLY entry point business code uses to move money.
+    15→ *
+    16→ * It orchestrates the {@link PaymentProvider} abstraction with the Prisma
+    17→ * ledger so that every financial operation is:
+    18→ *   • **Atomic** — wrapped in `db.$transaction`; either all writes commit or
+    19→ *     none do.
+    20→ *   • **Idempotent** — keyed by `IdempotencyKey`; a retried request returns the
+    21→ *     cached response instead of double-charging.
+    22→ *   **Auditable** — every balance change writes an immutable `LedgerEntry`
+    23→ *     with `balanceAfter` and a `WalletTransaction` with the provider ref.
+    24→ *   • **Event-driven** — emits outbox events (`DepositCompleted`,
+    25→ *     `WithdrawalCompleted`, `FundsLocked`, …) inside the same transaction so
+    26→ *     subscribers react only to committed state.
+    27→ *
+    28→ * Vocabulary: this service speaks only in **fiat**, **twin tokens**,
+    29→ * **deposit**, **withdraw**, **transfer**, **lock**, **release**, **upkeep**.
+    30→ * No blockchain terms leak here — chain/address/hash specifics live entirely
+    31→ * in the provider implementation (`mock-provider.ts`).
+    32→ *
+    33→ * Status flow for intent-based ops (deposit/withdraw/transfer):
+    34→ *   `reserved → validated → transferring → confirmed → finalized`
+    35→ * (the `draft` state is skipped; intents are created already `reserved`.)
+    36→ */
+    37→
+    38→type Tx = Prisma.TransactionClient
+    39→
+    40→/** Provider payment intent with its sub-intent relations populated. */
+    41→export type PaymentIntentWithRelations = Prisma.PaymentIntentGetPayload<{
+    42→  include: { deposit: true; withdrawal: true; transfer: true }
+    43→}>
+    44→
+    45→// ─────────────────────────────────────────────────────────────────────────────
+    46→// Public result shapes
+    47→// ─────────────────────────────────────────────────────────────────────────────
+    48→
+    49→export interface WalletBalanceResult {
+    50→  walletId: string
+    51→  userId: string
+    52→  currency: string
+    53→  /** Free / withdrawable twin tokens. */
+    54→  balance: number
+    55→  /** Held in reserve / escrow (not withdrawable until released). */
+    56→  lockedBalance: number
+    57→  /** `balance + lockedBalance`. */
+    58→  totalBalance: number
+    59→}
+    60→
+    61→export interface DepositResult {
+    62→  intentId: string
+    63→  status: 'confirmed'
+    64→  amount: number
+    65→  currency: string
+    66→  /** Opaque provider confirmation reference. */
+    67→  providerRef: string
+    68→  balanceAfter: number
+    69→}
+    70→
+    71→export interface WithdrawalResult {
+    72→  intentId: string
+    73→  status: 'confirmed'
+    74→  amount: number
+    75→  currency: string
+    76→  providerRef: string
+    77→  payoutId: string
+    78→  payoutStatus: 'pending' | 'succeeded' | 'failed'
+    79→  balanceAfter: number
+    80→}
+    81→
+    82→export interface TransferResult {
+    83→  intentId: string
+    84→  status: 'confirmed'
+    85→  amount: number
+    86→  currency: string
+    87→  purpose: string
+    88→  providerRef: string
+    89→  fromBalanceAfter: number
+    90→  toBalanceAfter: number
+    91→}
+    92→
+    93→export interface LockFundsResult {
+    94→  walletId: string
+    95→  balanceAfter: number
+    96→  lockedBalanceAfter: number
+    97→  ledgerEntryId: string
+    98→}
+    99→
+   100→export interface ReleaseFundsResult {
+   101→  walletId: string
+   102→  balanceAfter: number
+   103→  lockedBalanceAfter: number
+   104→  ledgerEntryId: string
+   105→}
+   106→
+   107→export interface CreditUpkeepResult {
+   108→  walletId: string
+   109→  balanceAfter: number
+   110→  ledgerEntryId: string
+   111→}
+   112→
+   113→export interface ListOptions {
+   114→  limit?: number
+   115→  cursor?: string
+   116→}
+   117→
+   118→export interface LedgerListOptions extends ListOptions {
+   119→  refType?: string
+   120→}
+   121→
+   122→export interface IntentListOptions extends ListOptions {
+   123→  intentType?: string
+   124→  status?: string
+   125→}
+   126→
+   127→export interface PaginatedResult<T> {
+   128→  items: T[]
+   129→  nextCursor: string | null
+   130→}
+   131→
+   132→// ─────────────────────────────────────────────────────────────────────────────
+   133→// WalletService
+   134→// ─────────────────────────────────────────────────────────────────────────────
+   135→
+   136→class WalletService {
+   137→  /** Cached provider instance (singletons are cheap; name is cached in registry). */
+   138→  private provider: PaymentProvider | null = null
+   139→
+   140→  private async getProvider(): Promise<PaymentProvider> {
+   141→    if (!this.provider) this.provider = await getPaymentProvider()
+   142→    return this.provider
+   143→  }
+   144→
+   145→  /** Clear the cached provider (call after `AppConfig.paymentProvider` changes). */
+   146→  resetProviderCache(): void {
+   147→    this.provider = null
+   148→  }
+   149→
+   150→  // ───────────────────────────────────────────────────────────────────────────
+   151→  // Idempotency helpers (transaction-scoped)
+   152→  // ───────────────────────────────────────────────────────────────────────────
+   153→
+   154→  /**
+   155→   * Claim (or inspect) an idempotency key inside a transaction.
+   156→   * Returns `{ cached, isFirst }`:
+   157→   *   - `cached !== null` → a previous call completed; return its cached response.
+   158→   *   - `isFirst === true` → this call owns the key (newly claimed or reclaimed
+   159→   *     from a `failed` prior attempt).
+   160→   * Throws `IdempotencyConflictError` if the key is `in_progress` (concurrent
+   161→   * call) or bound to a different operation.
+   162→   */
+   163→  private async checkIdempotency<T>(
+   164→    tx: Tx,
+   165→    key: string,
+   166→    operation: string,
+   167→    actorId?: string | null,
+   168→  ): Promise<{ cached: T | null; isFirst: boolean }> {
+   169→    const existing = await tx.idempotencyKey.findUnique({ where: { key } })
+   170→    if (!existing) {
+   171→      await tx.idempotencyKey.create({
+   172→        data: {
+   173→          key,
+   174→          operation,
+   175→          status: 'in_progress',
+   176→          actorId: actorId ?? null,
+   177→        },
+   178→      })
+   179→      return { cached: null, isFirst: true }
+   180→    }
+   181→    if (existing.operation !== operation) {
+   182→      throw new IdempotencyConflictError(
+   183→        `Idempotency key '${key}' is bound to operation '${existing.operation}', not '${operation}'.`,
+   184→        { key, expectedOperation: operation, actualOperation: existing.operation },
+   185→      )
+   186→    }
+   187→    if (existing.status === 'in_progress') {
+   188→      throw new IdempotencyConflictError(
+   189→        `Operation '${operation}' with key '${key}' is already in progress.`,
+   190→        { key, operation },
+   191→      )
+   192→    }
+   193→    if (existing.status === 'completed' && existing.response) {
+   194→      return { cached: JSON.parse(existing.response) as T, isFirst: false }
+   195→    }
+   196→    // status === 'failed' (or completed without response) → reclaim for retry.
+   197→    await tx.idempotencyKey.update({
+   198→      where: { key },
+   199→      data: {
+   200→        status: 'in_progress',
+   201→        actorId: actorId ?? null,
+   202→        response: null,
+   203→        completedAt: null,
+   204→      },
+   205→    })
+   206→    return { cached: null, isFirst: true }
+   207→  }
+   208→
+   209→  private async completeIdempotency<T>(
+   210→    tx: Tx,
+   211→    key: string,
+   212→    response: T,
+   213→  ): Promise<void> {
+   214→    await tx.idempotencyKey.update({
+   215→      where: { key },
+   216→      data: {
+   217→        status: 'completed',
+   218→        response: JSON.stringify(response),
+   219→        completedAt: new Date(),
+   220→      },
+   221→    })
+   222→  }
+   223→
+   224→  private async failIdempotency(tx: Tx, key: string): Promise<void> {
+   225→    await tx.idempotencyKey.update({
+   226→      where: { key },
+   227→      data: { status: 'failed', completedAt: new Date() },
+   228→    })
+   229→  }
+   230→
+   231→  /**
+   232→   * Mark an intent (and its sub-intent) as failed after a provider error.
+   233→   * Reserved funds are intentionally LEFT LOCKED — the provider may have
+   234→   * partially executed (e.g. burned tokens but payout failed). A reconciliation
+   235→   * job compares provider balances to the ledger and releases/debits as needed.
+   236→   */
+   237→  private async compensate(
+   238→    intentId: string,
+   239→    idempotencyKey: string,
+   240→    err: unknown,
+   241→  ): Promise<void> {
+   242→    const reason = err instanceof Error ? `${err.name}: ${err.message}` : String(err)
+   243→    try {
+   244→      await db.$transaction(async (tx) => {
+   245→        await tx.paymentIntent.updateMany({
+   246→          where: { id: intentId },
+   247→          data: { status: 'failed', failureReason: reason.slice(0, 2000) },
+   248→        })
+   249→        await tx.depositIntent.updateMany({
+   250→          where: { paymentIntentId: intentId },
+   251→          data: { status: 'failed' },
+   252→        })
+   253→        await tx.withdrawalIntent.updateMany({
+   254→          where: { paymentIntentId: intentId },
+   255→          data: { status: 'failed' },
+   256→        })
+   257→        await tx.transferIntent.updateMany({
+   258→          where: { paymentIntentId: intentId },
+   259→          data: { status: 'failed' },
+   260→        })
+   261→        await tx.idempotencyKey.updateMany({
+   262→          where: { key: idempotencyKey },
+   263→          data: { status: 'failed', completedAt: new Date() },
+   264→        })
+   265→      })
+   266→    } catch {
+   267→      // Best-effort compensation — never mask the original error.
+   268→    }
+   269→  }
+   270→
+   271→  // ───────────────────────────────────────────────────────────────────────────
+   272→  // Wallet provisioning
+   273→  // ───────────────────────────────────────────────────────────────────────────
+   274→
+   275→  /**
+   276→   * Find or create a `Wallet` row for `userId` + `currency`. If the wallet is
+   277→   * new (or missing its provider linkage), provision it at the provider first
+   278→   * (outside the transaction — external call) then upsert atomically. Emits a
+   279→   * `WalletCreated` outbox event on first creation.
+   280→   */
+   281→  async ensureWallet(userId: string, currency = 'tUSD') {
+   282→    const existing = await db.wallet.findUnique({
+   283→      where: { userId_currency: { userId, currency } },
+   284→    })
+   285→    if (existing && existing.providerWalletId) return existing
+   286→
+   287→    // Provision at the provider (outside any tx — external I/O).
+   288→    const provider = await this.getProvider()
+   289→    const created = await provider.createWallet(userId, currency)
+   290→
+   291→    return db.$transaction(async (tx) => {
+   292→      const w = await tx.wallet.findUnique({
+   293→        where: { userId_currency: { userId, currency } },
+   294→      })
+   295→      if (w && w.providerWalletId) return w
+   296→      if (w) {
+   297→        // Row existed but lacked provider linkage — fill it in.
+   298→        return tx.wallet.update({
+   299→          where: { id: w.id },
+   300→          data: {
+   301→            providerWalletId: created.providerWalletId,
+   302→            providerAddress: created.address,
+   303→          },
+   304→        })
+   305→      }
+   306→      const wallet = await tx.wallet.create({
+   307→        data: {
+   308→          userId,
+   309→          currency,
+   310→          balance: 0,
+   311→          lockedBalance: 0,
+   312→          providerWalletId: created.providerWalletId,
+   313→          providerAddress: created.address,
+   314→        },
+   315→      })
+   316→      await eventBus.append(tx, {
+   317→        eventType: 'WalletCreated',
+   318→        aggregateType: 'Wallet',
+   319→        aggregateId: wallet.id,
+   320→        actorId: userId,
+   321→        payload: {
+   322→          userId,
+   323→          walletId: wallet.id,
+   324→          currency,
+   325→          providerWalletId: created.providerWalletId,
+   326→        },
+   327→        metadata: { operation: 'ensure_wallet' },
+   328→      })
+   329→      return wallet
+   330→    })
+   331→  }
+   332→
+   333→  /**
+   334→   * Read the wallet balance from the local ledger (authoritative). If the
+   335→   * wallet hasn't been synced with the provider in 5 minutes, cross-check the
+   336→   * provider balance for observability — the local ledger is never overwritten
+   337→   * by the provider read.
+   338→   */
+   339→  async getBalance(
+   340→    userId: string,
+   341→    currency = 'tUSD',
+   342→  ): Promise<WalletBalanceResult> {
+   343→    const wallet = await this.ensureWallet(userId, currency)
+   344→    const staleMs = Date.now() - wallet.updatedAt.getTime()
+   345→    if (staleMs > 5 * 60 * 1000 && wallet.providerWalletId) {
+   346→      try {
+   347→        const provider = await this.getProvider()
+   348→        // Cross-check provider balance; our ledger remains authoritative.
+   349→        await provider.getBalance(wallet.providerWalletId)
+   350→        await db.wallet.update({
+   351→          where: { id: wallet.id },
+   352→          data: { updatedAt: new Date() },
+   353→        })
+   354→      } catch {
+   355→        // Provider sync is best-effort — never block reads on provider errors.
+   356→      }
+   357→    }
+   358→    return {
+   359→      walletId: wallet.id,
+   360→      userId: wallet.userId,
+   361→      currency: wallet.currency,
+   362→      balance: wallet.balance,
+   363→      lockedBalance: wallet.lockedBalance,
+   364→      totalBalance: wallet.balance + wallet.lockedBalance,
+   365→    }
+   366→  }
+   367→
+   368→  // ───────────────────────────────────────────────────────────────────────────
+   369→  // Deposit (fiat in → twin tokens minted)
+   370→  // ───────────────────────────────────────────────────────────────────────────
+   371→
+   372→  /**
+   373→   * Deposit fiat into the user's wallet: charge fiat at the provider, mint
+   374→   * twin tokens 1:1, credit the wallet, write a credit `LedgerEntry` and a
+   375→   * `WalletTransaction`, and emit `DepositCompleted`. Idempotent on
+   376→   * `idempotencyKey`.
+   377→   *
+   378→   * Three-phase atomic flow:
+   379→   *   1. tx: claim idempotency + create PaymentIntent (reserved→validated) +
+   380→   *      DepositIntent.
+   381→   *   2. provider: chargeFiat → mintTokens (outside tx).
+   382→   *   3. tx: credit wallet + ledger + WalletTransaction + outbox, mark intent
+   383→   *      confirmed→finalized, complete idempotency.
+   384→   */
+   385→  async deposit(
+   386→    userId: string,
+   387→    amount: number,
+   388→    currency: string,
+   389→    fiatMethod: string,
+   390→    idempotencyKey: string,
+   391→    actorId?: string,
+   392→  ): Promise<DepositResult> {
+   393→    if (!Number.isFinite(amount) || amount <= 0) {
+   394→      throw new PaymentError('Deposit amount must be a positive number.', {
+   395→        code: 'INVALID_AMOUNT',
+   396→        statusCode: 400,
+   397→        details: { amount },
+   398→      })
+   399→    }
+   400→
+   401→    // Phase 1 — reserve.
+   402→    const phase1 = await db.$transaction(async (tx) => {
+   403→      const idem = await this.checkIdempotency<DepositResult>(
+   404→        tx,
+   405→        idempotencyKey,
+   406→        'deposit',
+   407→        actorId ?? userId,
+   408→      )
+   409→      if (idem.cached !== null) {
+   410→        return { cached: idem.cached, intent: null, wallet: null }
+   411→      }
+   412→      const wallet = await tx.wallet.findUnique({
+   413→        where: { userId_currency: { userId, currency } },
+   414→      })
+   415→      if (!wallet || !wallet.providerWalletId) {
+   416→        await this.failIdempotency(tx, idempotencyKey)
+   417→        throw new PaymentError(
+   418→          'Wallet not provisioned for this currency. Call ensureWallet first.',
+   419→          {
+   420→            code: 'WALLET_NOT_FOUND',
+   421→            statusCode: 404,
+   422→            details: { userId, currency },
+   423→          },
+   424→        )
+   425→      }
+   426→      const intent = await tx.paymentIntent.create({
+   427→        data: {
+   428→          userId,
+   429→          intentType: 'deposit',
+   430→          status: 'reserved',
+   431→          amount,
+   432→          currency,
+   433→          fiatMethod,
+   434→          idempotencyKey,
+   435→          metadata: JSON.stringify({ fiatMethod }),
+   436→        },
+   437→      })
+   438→      const deposit = await tx.depositIntent.create({
+   439→        data: {
+   440→          paymentIntentId: intent.id,
+   441→          walletId: wallet.id,
+   442→          fiatAmount: amount,
+   443→          fiatCurrency: currency,
+   444→          fiatMethod,
+   445→          status: 'reserved',
+   446→        },
+   447→      })
+   448→      await tx.paymentIntent.update({
+   449→        where: { id: intent.id },
+   450→        data: { depositId: deposit.id, status: 'validated' },
+   451→      })
+   452→      return { cached: null as DepositResult | null, intent, wallet }
+   453→    })
+   454→
+   455→    if (phase1.cached) return phase1.cached
+   456→
+   457→    const intent = phase1.intent!
+   458→    const wallet = phase1.wallet!
+   459→    const provider = await this.getProvider()
+   460→
+   461→    // Phase 2 — provider calls (outside tx).
+   462→    let providerRef: string
+   463→    try {
+   464→      const charge = await provider.chargeFiat(
+   465→        wallet.providerWalletId!,
+   466→        amount,
+   467→        currency,
+   468→        fiatMethod,
+   469→      )
+   470→      if (charge.status === 'failed') {
+   471→        throw new PaymentError('Fiat charge failed at provider.', {
+   472→          code: 'FIAT_CHARGE_FAILED',
+   473→          statusCode: 502,
+   474→          details: { chargeId: charge.chargeId },
+   475→        })
+   476→      }
+   477→      await db.$transaction(async (tx) => {
+   478→        await tx.depositIntent.update({
+   479→          where: { paymentIntentId: intent.id },
+   480→          data: { providerChargeId: charge.chargeId, status: 'validated' },
+   481→        })
+   482→        await tx.paymentIntent.update({
+   483→          where: { id: intent.id },
+   484→          data: {
+   485→            status: 'transferring',
+   486→            providerTransactionId: charge.chargeId,
+   487→          },
+   488→        })
+   489→      })
+   490→
+   491→      const mint = await provider.mintTokens(
+   492→        wallet.providerWalletId!,
+   493→        amount,
+   494→        currency,
+   495→        charge.chargeId,
+   496→      )
+   497→      if (mint.status === 'failed') {
+   498→        throw new PaymentError('Twin token mint failed at provider.', {
+   499→          code: 'MINT_FAILED',
+   500→          statusCode: 502,
+   501→          details: { providerRef: mint.txHash },
+   502→        })
+   503→      }
+   504→      providerRef = mint.txHash
+   505→    } catch (err) {
+   506→      await this.compensate(intent.id, idempotencyKey, err)
+   507→      throw err instanceof PaymentError
+   508→        ? err
+   509→        : new PaymentError('Deposit failed at provider.', {
+   510→            code: 'DEPOSIT_PROVIDER_ERROR',
+   511→            statusCode: 502,
+   512→            details: {
+   513→              originalError: err instanceof Error ? err.message : String(err),
+   514→            },
+   515→          })
+   516→    }
+   517→
+   518→    // Phase 3 — finalize.
+   519→    return db.$transaction(async (tx) => {
+   520→      const w = await tx.wallet.findUniqueOrThrow({ where: { id: wallet.id } })
+   521→      const newBalance = w.balance + amount
+   522→      await tx.wallet.update({
+   523→        where: { id: w.id },
+   524→        data: { balance: newBalance },
+   525→      })
+   526→      const ledgerEntry = await tx.ledgerEntry.create({
+   527→        data: {
+   528→          walletId: w.id,
+   529→          entryType: 'credit',
+   530→          amount,
+   531→          currency: w.currency,
+   532→          refType: 'deposit',
+   533→          refId: intent.id,
+   534→          intentId: intent.id,
+   535→          balanceAfter: newBalance,
+   536→          memo: `Deposit via ${fiatMethod}`,
+   537→        },
+   538→      })
+   539→      await tx.walletTransaction.create({
+   540→        data: {
+   541→          userId,
+   542→          walletId: w.id,
+   543→          type: 'deposit',
+   544→          amount,
+   545→          currency: w.currency,
+   546→          status: 'completed',
+   547→          description: `Deposited ${amount} ${currency} via ${fiatMethod}`,
+   548→          intentId: intent.id,
+   549→          blockchainHash: providerRef,
+   550→          ledgerEntryId: ledgerEntry.id,
+   551→        },
+   552→      })
+   553→      await tx.depositIntent.update({
+   554→        where: { paymentIntentId: intent.id },
+   555→        data: { status: 'confirmed', tokensMinted: amount },
+   556→      })
+   557→      await tx.paymentIntent.update({
+   558→        where: { id: intent.id },
+   559→        data: { status: 'confirmed', blockchainHash: providerRef },
+   560→      })
+   561→
+   562→      const result: DepositResult = {
+   563→        intentId: intent.id,
+   564→        status: 'confirmed',
+   565→        amount,
+   566→        currency,
+   567→        providerRef,
+   568→        balanceAfter: newBalance,
+   569→      }
+   570→
+   571→      await eventBus.append(tx, {
+   572→        eventType: 'DepositCompleted',
+   573→        aggregateType: 'Wallet',
+   574→        aggregateId: w.id,
+   575→        actorId: actorId ?? userId,
+   576→        payload: {
+   577→          userId,
+   578→          walletId: w.id,
+   579→          amount,
+   580→          currency,
+   581→          paymentIntentId: intent.id,
+   582→          providerRef,
+   583→          fiatMethod,
+   584→          balanceAfter: newBalance,
+   585→        },
+   586→        metadata: { idempotencyKey, operation: 'deposit' },
+   587→      })
+   588→
+   589→      await tx.paymentIntent.update({
+   590→        where: { id: intent.id },
+   591→        data: { status: 'finalized' },
+   592→      })
+   593→      await this.completeIdempotency(tx, idempotencyKey, result)
+   594→      return result
+   595→    })
+   596→  }
+   597→
+   598→  // ───────────────────────────────────────────────────────────────────────────
+   599→  // Withdrawal (twin tokens burned → fiat paid out)
+   600→  // ───────────────────────────────────────────────────────────────────────────
+   601→
+   602→  /**
+   603→   * Withdraw fiat from the user's wallet: validate free balance, reserve funds
+   604→   * (free→locked), burn twin tokens at the provider, pay out fiat, debit the
+   605→   * locked balance, write a debit `LedgerEntry`, emit `WithdrawalCompleted`.
+   606→   * Idempotent on `idempotencyKey`. Throws `InsufficientFundsError` if the free
+   607→   * balance cannot cover the amount.
+   608→   */
+   609→  async withdraw(
+   610→    userId: string,
+   611→    amount: number,
+   612→    currency: string,
+   613→    fiatMethod: string,
+   614→    idempotencyKey: string,
+   615→    actorId?: string,
+   616→  ): Promise<WithdrawalResult> {
+   617→    if (!Number.isFinite(amount) || amount <= 0) {
+   618→      throw new PaymentError('Withdrawal amount must be a positive number.', {
+   619→        code: 'INVALID_AMOUNT',
+   620→        statusCode: 400,
+   621→        details: { amount },
+   622→      })
+   623→    }
+   624→
+   625→    // Phase 1 — reserve funds + create intent.
+   626→    const phase1 = await db.$transaction(async (tx) => {
+   627→      const idem = await this.checkIdempotency<WithdrawalResult>(
+   628→        tx,
+   629→        idempotencyKey,
+   630→        'withdraw',
+   631→        actorId ?? userId,
+   632→      )
+   633→      if (idem.cached !== null) {
+   634→        return { cached: idem.cached, intent: null, wallet: null }
+   635→      }
+   636→      const wallet = await tx.wallet.findUnique({
+   637→        where: { userId_currency: { userId, currency } },
+   638→      })
+   639→      if (!wallet || !wallet.providerWalletId) {
+   640→        await this.failIdempotency(tx, idempotencyKey)
+   641→        throw new PaymentError(
+   642→          'Wallet not provisioned for this currency. Call ensureWallet first.',
+   643→          {
+   644→            code: 'WALLET_NOT_FOUND',
+   645→            statusCode: 404,
+   646→            details: { userId, currency },
+   647→          },
+   648→        )
+   649→      }
+   650→      if (wallet.balance < amount) {
+   651→        await this.failIdempotency(tx, idempotencyKey)
+   652→        throw new InsufficientFundsError(
+   653→          `Insufficient free balance for withdrawal: have ${wallet.balance} ${currency}, need ${amount}.`,
+   654→          {
+   655→            userId,
+   656→            currency,
+   657→            available: wallet.balance,
+   658→            locked: wallet.lockedBalance,
+   659→            requested: amount,
+   660→          },
+   661→        )
+   662→      }
+   663→
+   664→      // Reserve: free → locked (prevents concurrent double-spend).
+   665→      const reservedBalance = wallet.balance - amount
+   666→      const reservedLocked = wallet.lockedBalance + amount
+   667→      await tx.wallet.update({
+   668→        where: { id: wallet.id },
+   669→        data: { balance: reservedBalance, lockedBalance: reservedLocked },
+   670→      })
+   671→      const reserveLedger = await tx.ledgerEntry.create({
+   672→        data: {
+   673→          walletId: wallet.id,
+   674→          entryType: 'debit',
+   675→          amount,
+   676→          currency: wallet.currency,
+   677→          refType: 'reserve',
+   678→          balanceAfter: reservedBalance,
+   679→          memo: 'Reserve for withdrawal',
+   680→        },
+   681→      })
+   682→      await tx.walletTransaction.create({
+   683→        data: {
+   684→          userId,
+   685→          walletId: wallet.id,
+   686→          type: 'reserve',
+   687→          amount,
+   688→          currency: wallet.currency,
+   689→          status: 'reserved',
+   690→          description: `Reserved ${amount} ${currency} for withdrawal`,
+   691→          ledgerEntryId: reserveLedger.id,
+   692→        },
+   693→      })
+   694→
+   695→      const intent = await tx.paymentIntent.create({
+   696→        data: {
+   697→          userId,
+   698→          intentType: 'withdrawal',
+   699→          status: 'reserved',
+   700→          amount,
+   701→          currency,
+   702→          fiatMethod,
+   703→          idempotencyKey,
+   704→          metadata: JSON.stringify({ fiatMethod }),
+   705→        },
+   706→      })
+   707→      const withdrawal = await tx.withdrawalIntent.create({
+   708→        data: {
+   709→          paymentIntentId: intent.id,
+   710→          walletId: wallet.id,
+   711→          tokenAmount: amount,
+   712→          fiatCurrency: currency,
+   713→          fiatMethod,
+   714→          status: 'reserved',
+   715→        },
+   716→      })
+   717→      await tx.paymentIntent.update({
+   718→        where: { id: intent.id },
+   719→        data: { withdrawalId: withdrawal.id, status: 'validated' },
+   720→      })
+   721→      return { cached: null as WithdrawalResult | null, intent, wallet }
+   722→    })
+   723→
+   724→    if (phase1.cached) return phase1.cached
+   725→
+   726→    const intent = phase1.intent!
+   727→    const wallet = phase1.wallet!
+   728→    const provider = await this.getProvider()
+   729→
+   730→    // Phase 2 — burn tokens then pay out fiat.
+   731→    let providerRef: string
+   732→    let payoutId: string
+   733→    let payoutStatus: 'pending' | 'succeeded' | 'failed'
+   734→    try {
+   735→      const burn = await provider.burnTokens(
+   736→        wallet.providerWalletId!,
+   737→        amount,
+   738→        currency,
+   739→      )
+   740→      if (burn.status === 'failed') {
+   741→        throw new PaymentError('Twin token burn failed at provider.', {
+   742→          code: 'BURN_FAILED',
+   743→          statusCode: 502,
+   744→          details: { providerRef: burn.txHash },
+   745→        })
+   746→      }
+   747→      providerRef = burn.txHash
+   748→      await db.$transaction(async (tx) => {
+   749→        await tx.paymentIntent.update({
+   750→          where: { id: intent.id },
+   751→          data: { status: 'transferring', blockchainHash: providerRef },
+   752→        })
+   753→      })
+   754→
+   755→      const payout = await provider.payoutFiat(
+   756→        wallet.providerWalletId!,
+   757→        amount,
+   758→        currency,
+   759→        fiatMethod,
+   760→      )
+   761→      if (payout.status === 'failed') {
+   762→        throw new PaymentError('Fiat payout failed at provider.', {
+   763→          code: 'PAYOUT_FAILED',
+   764→          statusCode: 502,
+   765→          details: { payoutId: payout.payoutId },
+   766→        })
+   767→      }
+   768→      payoutId = payout.payoutId
+   769→      payoutStatus = payout.status
+   770→    } catch (err) {
+   771→      // Reserved funds stay locked — provider may have partially executed.
+   772→      // A reconciliation job resolves the locked balance later.
+   773→      await this.compensate(intent.id, idempotencyKey, err)
+   774→      throw err instanceof PaymentError
+   775→        ? err
+   776→        : new PaymentError('Withdrawal failed at provider.', {
+   777→            code: 'WITHDRAWAL_PROVIDER_ERROR',
+   778→            statusCode: 502,
+   779→            details: {
+   780→              originalError: err instanceof Error ? err.message : String(err),
+   781→            },
+   782→          })
+   783→    }
+   784→
+   785→    // Phase 3 — finalize: debit locked balance.
+   786→    return db.$transaction(async (tx) => {
+   787→      const w = await tx.wallet.findUniqueOrThrow({ where: { id: wallet.id } })
+   788→      const newLocked = w.lockedBalance - amount
+   789→      await tx.wallet.update({
+   790→        where: { id: w.id },
+   791→        data: { lockedBalance: newLocked },
+   792→      })
+   793→      const ledgerEntry = await tx.ledgerEntry.create({
+   794→        data: {
+   795→          walletId: w.id,
+   796→          entryType: 'debit',
+   797→          amount,
+   798→          currency: w.currency,
+   799→          refType: 'withdrawal',
+   800→          refId: intent.id,
+   801→          intentId: intent.id,
+   802→          balanceAfter: w.balance,
+   803→          memo: `Withdrawal via ${fiatMethod}`,
+   804→        },
+   805→      })
+   806→      await tx.walletTransaction.create({
+   807→        data: {
+   808→          userId,
+   809→          walletId: w.id,
+   810→          type: 'withdraw',
+   811→          amount,
+   812→          currency: w.currency,
+   813→          status: 'completed',
+   814→          description: `Withdrew ${amount} ${currency} via ${fiatMethod}`,
+   815→          intentId: intent.id,
+   816→          blockchainHash: providerRef,
+   817→          ledgerEntryId: ledgerEntry.id,
+   818→        },
+   819→      })
+   820→      await tx.withdrawalIntent.update({
+   821→        where: { paymentIntentId: intent.id },
+   822→        data: {
+   823→          status: 'confirmed',
+   824→          tokensBurned: amount,
+   825→          providerPayoutId: payoutId,
+   826→        },
+   827→      })
+   828→      await tx.paymentIntent.update({
+   829→        where: { id: intent.id },
+   830→        data: {
+   831→          status: 'confirmed',
+   832→          blockchainHash: providerRef,
+   833→          providerTransactionId: payoutId,
+   834→        },
+   835→      })
+   836→
+   837→      const result: WithdrawalResult = {
+   838→        intentId: intent.id,
+   839→        status: 'confirmed',
+   840→        amount,
+   841→        currency,
+   842→        providerRef,
+   843→        payoutId,
+   844→        payoutStatus,
+   845→        balanceAfter: w.balance,
+   846→      }
+   847→
+   848→      await eventBus.append(tx, {
+   849→        eventType: 'WithdrawalCompleted',
+   850→        aggregateType: 'Wallet',
+   851→        aggregateId: w.id,
+   852→        actorId: actorId ?? userId,
+   853→        payload: {
+   854→          userId,
+   855→          walletId: w.id,
+   856→          amount,
+   857→          currency,
+   858→          paymentIntentId: intent.id,
+   859→          providerRef,
+   860→          payoutId,
+   861→          payoutStatus,
+   862→          fiatMethod,
+   863→          balanceAfter: w.balance,
+   864→        },
+   865→        metadata: { idempotencyKey, operation: 'withdraw' },
+   866→      })
+   867→
+   868→      await tx.paymentIntent.update({
+   869→        where: { id: intent.id },
+   870→        data: { status: 'finalized' },
+   871→      })
+   872→      await this.completeIdempotency(tx, idempotencyKey, result)
+   873→      return result
+   874→    })
+   875→  }
+   876→
+   877→  // ───────────────────────────────────────────────────────────────────────────
+   878→  // Transfer (internal twin-token movement, e.g. subscription payment)
+   879→  // ───────────────────────────────────────────────────────────────────────────
+   880→
+   881→  /**
+   882→   * Transfer twin tokens from one user's wallet to another's. Reserves funds on
+   883→   * the sender (free→locked), calls `provider.transfer`, debits the sender's
+   884→   * locked balance, credits the recipient's free balance, writes a
+   885→   * `LedgerEntry` on each wallet, emits `TransferCompleted`. Idempotent on
+   886→   * `idempotencyKey`. Used by the subscription engine to pay owners.
+   887→   */
+   888→  async transfer(
+   889→    fromUserId: string,
+   890→    toUserId: string,
+   891→    amount: number,
+   892→    currency: string,
+   893→    purpose: string,
+   894→    idempotencyKey: string,
+   895→    actorId?: string,
+   896→  ): Promise<TransferResult> {
+   897→    if (!Number.isFinite(amount) || amount <= 0) {
+   898→      throw new PaymentError('Transfer amount must be a positive number.', {
+   899→        code: 'INVALID_AMOUNT',
+   900→        statusCode: 400,
+   901→        details: { amount },
+   902→      })
+   903→    }
+   904→    if (fromUserId === toUserId) {
+   905→      throw new PaymentError('Cannot transfer to the same user.', {
+   906→        code: 'INVALID_TRANSFER',
+   907→        statusCode: 400,
+   908→        details: { fromUserId, toUserId },
+   909→      })
+   910→    }
+   911→
+   912→    // Ensure both wallets are provisioned (external provider calls).
+   913→    const fromWallet = await this.ensureWallet(fromUserId, currency)
+   914→    const toWallet = await this.ensureWallet(toUserId, currency)
+   915→
+   916→    // Phase 1 — reserve on sender + create intent.
+   917→    const phase1 = await db.$transaction(async (tx) => {
+   918→      const idem = await this.checkIdempotency<TransferResult>(
+   919→        tx,
+   920→        idempotencyKey,
+   921→        'transfer',
+   922→        actorId ?? fromUserId,
+   923→      )
+   924→      if (idem.cached !== null) {
+   925→        return {
+   926→          cached: idem.cached,
+   927→          intent: null,
+   928→          fromWallet: null,
+   929→          toWallet: null,
+   930→        }
+   931→      }
+   932→      const fw = await tx.wallet.findUniqueOrThrow({ where: { id: fromWallet.id } })
+   933→      const tw = await tx.wallet.findUniqueOrThrow({ where: { id: toWallet.id } })
+   934→      if (!fw.providerWalletId || !tw.providerWalletId) {
+   935→        await this.failIdempotency(tx, idempotencyKey)
+   936→        throw new PaymentError('Both wallets must be provisioned at the provider.', {
+   937→          code: 'WALLET_NOT_PROVISIONED',
+   938→          statusCode: 409,
+   939→          details: { fromWalletId: fw.id, toWalletId: tw.id },
+   940→        })
+   941→      }
+   942→      if (fw.balance < amount) {
+   943→        await this.failIdempotency(tx, idempotencyKey)
+   944→        throw new InsufficientFundsError(
+   945→          `Insufficient free balance for transfer: have ${fw.balance} ${currency}, need ${amount}.`,
+   946→          {
+   947→            userId: fromUserId,
+   948→            currency,
+   949→            available: fw.balance,
+   950→            locked: fw.lockedBalance,
+   951→            requested: amount,
+   952→          },
+   953→        )
+   954→      }
+   955→
+   956→      const newFromBalance = fw.balance - amount
+   957→      const newFromLocked = fw.lockedBalance + amount
+   958→      await tx.wallet.update({
+   959→        where: { id: fw.id },
+   960→        data: { balance: newFromBalance, lockedBalance: newFromLocked },
+   961→      })
+   962→      const reserveLedger = await tx.ledgerEntry.create({
+   963→        data: {
+   964→          walletId: fw.id,
+   965→          entryType: 'debit',
+   966→          amount,
+   967→          currency: fw.currency,
+   968→          refType: 'reserve',
+   969→          balanceAfter: newFromBalance,
+   970→          memo: `Reserve for ${purpose} transfer`,
+   971→        },
+   972→      })
+   973→      await tx.walletTransaction.create({
+   974→        data: {
+   975→          userId: fromUserId,
+   976→          walletId: fw.id,
+   977→          type: 'reserve',
+   978→          amount,
+   979→          currency: fw.currency,
+   980→          status: 'reserved',
+   981→          description: `Reserved ${amount} ${currency} for ${purpose}`,
+   982→          ledgerEntryId: reserveLedger.id,
+   983→        },
+   984→      })
+   985→
+   986→      const intent = await tx.paymentIntent.create({
+   987→        data: {
+   988→          userId: fromUserId,
+   989→          intentType: 'subscription',
+   990→          status: 'reserved',
+   991→          amount,
+   992→          currency,
+   993→          idempotencyKey,
+   994→          metadata: JSON.stringify({ purpose, toUserId }),
+   995→        },
+   996→      })
+   997→      const transferRec = await tx.transferIntent.create({
+   998→        data: {
+   999→          paymentIntentId: intent.id,
+  1000→          fromWalletId: fw.id,
+  1001→          toWalletId: tw.id,
+  1002→          amount,
+  1003→          currency,
+  1004→          purpose,
+  1005→          status: 'reserved',
+  1006→        },
+  1007→      })
+  1008→      await tx.paymentIntent.update({
+  1009→        where: { id: intent.id },
+  1010→        data: { transferId: transferRec.id, status: 'validated' },
+  1011→      })
+  1012→      return {
+  1013→        cached: null as TransferResult | null,
+  1014→        intent,
+  1015→        fromWallet: fw,
+  1016→        toWallet: tw,
+  1017→      }
+  1018→    })
+  1019→
+  1020→    if (phase1.cached) return phase1.cached
+  1021→
+  1022→    const intent = phase1.intent!
+  1023→    const fw = phase1.fromWallet!
+  1024→    const tw = phase1.toWallet!
+  1025→    const provider = await this.getProvider()
+  1026→
+  1027→    // Phase 2 — provider transfer.
+  1028→    let providerRef: string
+  1029→    let providerTransferId: string
+  1030→    try {
+  1031→      const res = await provider.transfer(
+  1032→        fw.providerWalletId!,
+  1033→        tw.providerWalletId!,
+  1034→        amount,
+  1035→        currency,
+  1036→        purpose,
+  1037→      )
+  1038→      if (res.status === 'failed') {
+  1039→        throw new PaymentError('Provider transfer failed.', {
+  1040→          code: 'TRANSFER_FAILED',
+  1041→          statusCode: 502,
+  1042→          details: { transferId: res.transferId, providerRef: res.txHash },
+  1043→        })
+  1044→      }
+  1045→      providerRef = res.txHash
+  1046→      providerTransferId = res.transferId
+  1047→    } catch (err) {
+  1048→      await this.compensate(intent.id, idempotencyKey, err)
+  1049→      throw err instanceof PaymentError
+  1050→        ? err
+  1051→        : new PaymentError('Transfer failed at provider.', {
+  1052→            code: 'TRANSFER_PROVIDER_ERROR',
+  1053→            statusCode: 502,
+  1054→            details: {
+  1055→              originalError: err instanceof Error ? err.message : String(err),
+  1056→            },
+  1057→          })
+  1058→    }
+  1059→
+  1060→    // Phase 3 — finalize: debit sender locked, credit recipient free.
+  1061→    return db.$transaction(async (tx) => {
+  1062→      const fwNow = await tx.wallet.findUniqueOrThrow({ where: { id: fw.id } })
+  1063→      const twNow = await tx.wallet.findUniqueOrThrow({ where: { id: tw.id } })
+  1064→
+  1065→      // Sender: funds leave the locked bucket.
+  1066→      const senderLockedAfter = fwNow.lockedBalance - amount
+  1067→      await tx.wallet.update({
+  1068→        where: { id: fwNow.id },
+  1069→        data: { lockedBalance: senderLockedAfter },
+  1070→      })
+  1071→      const senderLedger = await tx.ledgerEntry.create({
+  1072→        data: {
+  1073→          walletId: fwNow.id,
+  1074→          entryType: 'debit',
+  1075→          amount,
+  1076→          currency: fwNow.currency,
+  1077→          refType: purpose,
+  1078→          refId: intent.id,
+  1079→          intentId: intent.id,
+  1080→          balanceAfter: fwNow.balance,
+  1081→          memo: `Transfer to ${toUserId} (${purpose})`,
+  1082→        },
+  1083→      })
+  1084→      await tx.walletTransaction.create({
+  1085→        data: {
+  1086→          userId: fromUserId,
+  1087→          walletId: fwNow.id,
+  1088→          type: purpose,
+  1089→          amount,
+  1090→          currency: fwNow.currency,
+  1091→          status: 'completed',
+  1092→          description: `Transferred ${amount} ${currency} for ${purpose}`,
+  1093→          intentId: intent.id,
+  1094→          blockchainHash: providerRef,
+  1095→          ledgerEntryId: senderLedger.id,
+  1096→        },
+  1097→      })
+  1098→
+  1099→      // Recipient: funds arrive in the free bucket.
+  1100→      const recipientBalanceAfter = twNow.balance + amount
+  1101→      await tx.wallet.update({
+  1102→        where: { id: twNow.id },
+  1103→        data: { balance: recipientBalanceAfter },
+  1104→      })
+  1105→      const recipientLedger = await tx.ledgerEntry.create({
+  1106→        data: {
+  1107→          walletId: twNow.id,
+  1108→          entryType: 'credit',
+  1109→          amount,
+  1110→          currency: twNow.currency,
+  1111→          refType: purpose,
+  1112→          refId: intent.id,
+  1113→          intentId: intent.id,
+  1114→          balanceAfter: recipientBalanceAfter,
+  1115→          memo: `Transfer from ${fromUserId} (${purpose})`,
+  1116→        },
+  1117→      })
+  1118→      await tx.walletTransaction.create({
+  1119→        data: {
+  1120→          userId: toUserId,
+  1121→          walletId: twNow.id,
+  1122→          type: purpose,
+  1123→          amount,
+  1124→          currency: twNow.currency,
+  1125→          status: 'completed',
+  1126→          description: `Received ${amount} ${currency} for ${purpose}`,
+  1127→          intentId: intent.id,
+  1128→          blockchainHash: providerRef,
+  1129→          ledgerEntryId: recipientLedger.id,
+  1130→        },
+  1131→      })
+  1132→
+  1133→      await tx.transferIntent.update({
+  1134→        where: { paymentIntentId: intent.id },
+  1135→        data: { status: 'confirmed', providerTransferId },
+  1136→      })
+  1137→      await tx.paymentIntent.update({
+  1138→        where: { id: intent.id },
+  1139→        data: {
+  1140→          status: 'confirmed',
+  1141→          blockchainHash: providerRef,
+  1142→          providerTransferId,
+  1143→        },
+  1144→      })
+  1145→
+  1146→      const result: TransferResult = {
+  1147→        intentId: intent.id,
+  1148→        status: 'confirmed',
+  1149→        amount,
+  1150→        currency,
+  1151→        purpose,
+  1152→        providerRef,
+  1153→        fromBalanceAfter: fwNow.balance,
+  1154→        toBalanceAfter: recipientBalanceAfter,
+  1155→      }
+  1156→
+  1157→      await eventBus.append(tx, {
+  1158→        eventType: 'TransferCompleted',
+  1159→        aggregateType: 'Wallet',
+  1160→        aggregateId: fwNow.id,
+  1161→        actorId: actorId ?? fromUserId,
+  1162→        payload: {
+  1163→          intentId: intent.id,
+  1164→          fromUserId,
+  1165→          toUserId,
+  1166→          fromWalletId: fwNow.id,
+  1167→          toWalletId: twNow.id,
+  1168→          amount,
+  1169→          currency,
+  1170→          purpose,
+  1171→          providerRef,
+  1172→          fromBalanceAfter: fwNow.balance,
+  1173→          toBalanceAfter: recipientBalanceAfter,
+  1174→        },
+  1175→        metadata: { idempotencyKey, operation: 'transfer' },
+  1176→      })
+  1177→
+  1178→      await tx.paymentIntent.update({
+  1179→        where: { id: intent.id },
+  1180→        data: { status: 'finalized' },
+  1181→      })
+  1182→      await this.completeIdempotency(tx, idempotencyKey, result)
+  1183→      return result
+  1184→    })
+  1185→  }
+  1186→
+  1187→  // ───────────────────────────────────────────────────────────────────────────
+  1188→  // Lock / Release / Upkeep (single-transaction, no provider calls)
+  1189→  // ───────────────────────────────────────────────────────────────────────────
+  1190→
+  1191→  /**
+  1192→   * Move `amount` from free balance to locked balance (escrow / reserve).
+  1193→   * Idempotent on a derived key `lock:<userId>:<currency>:<purpose>:<refId>`.
+  1194→   * Emits `FundsLocked`. Throws `InsufficientFundsError` if the free balance
+  1195→   * cannot cover the amount.
+  1196→   */
+  1197→  async lockFunds(
+  1198→    userId: string,
+  1199→    amount: number,
+  1200→    currency: string,
+  1201→    purpose: string,
+  1202→    refId: string,
+  1203→  ): Promise<LockFundsResult> {
+  1204→    if (!Number.isFinite(amount) || amount <= 0) {
+  1205→      throw new PaymentError('Lock amount must be a positive number.', {
+  1206→        code: 'INVALID_AMOUNT',
+  1207→        statusCode: 400,
+  1208→        details: { amount },
+  1209→      })
+  1210→    }
+  1211→    const idempotencyKey = `lock:${userId}:${currency}:${purpose}:${refId}`
+  1212→    return db.$transaction(async (tx) => {
+  1213→      const idem = await this.checkIdempotency<LockFundsResult>(
+  1214→        tx,
+  1215→        idempotencyKey,
+  1216→        'lock',
+  1217→        userId,
+  1218→      )
+  1219→      if (idem.cached !== null) return idem.cached
+  1220→
+  1221→      const wallet = await tx.wallet.findUnique({
+  1222→        where: { userId_currency: { userId, currency } },
+  1223→      })
+  1224→      if (!wallet) {
+  1225→        await this.failIdempotency(tx, idempotencyKey)
+  1226→        throw new PaymentError('Wallet not found.', {
+  1227→          code: 'WALLET_NOT_FOUND',
+  1228→          statusCode: 404,
+  1229→          details: { userId, currency },
+  1230→        })
+  1231→      }
+  1232→      if (wallet.balance < amount) {
+  1233→        await this.failIdempotency(tx, idempotencyKey)
+  1234→        throw new InsufficientFundsError(
+  1235→          `Insufficient free balance to lock: have ${wallet.balance} ${currency}, need ${amount}.`,
+  1236→          {
+  1237→            userId,
+  1238→            currency,
+  1239→            available: wallet.balance,
+  1240→            locked: wallet.lockedBalance,
+  1241→            requested: amount,
+  1242→          },
+  1243→        )
+  1244→      }
+  1245→
+  1246→      const newBalance = wallet.balance - amount
+  1247→      const newLocked = wallet.lockedBalance + amount
+  1248→      await tx.wallet.update({
+  1249→        where: { id: wallet.id },
+  1250→        data: { balance: newBalance, lockedBalance: newLocked },
+  1251→      })
+  1252→      const ledgerEntry = await tx.ledgerEntry.create({
+  1253→        data: {
+  1254→          walletId: wallet.id,
+  1255→          entryType: 'debit',
+  1256→          amount,
+  1257→          currency: wallet.currency,
+  1258→          refType: 'reserve',
+  1259→          refId,
+  1260→          balanceAfter: newBalance,
+  1261→          memo: `Lock funds for ${purpose}`,
+  1262→        },
+  1263→      })
+  1264→      await tx.walletTransaction.create({
+  1265→        data: {
+  1266→          userId,
+  1267→          walletId: wallet.id,
+  1268→          type: 'reserve',
+  1269→          amount,
+  1270→          currency: wallet.currency,
+  1271→          status: 'completed',
+  1272→          description: `Locked ${amount} ${currency} for ${purpose}`,
+  1273→          ledgerEntryId: ledgerEntry.id,
+  1274→        },
+  1275→      })
+  1276→
+  1277→      const result: LockFundsResult = {
+  1278→        walletId: wallet.id,
+  1279→        balanceAfter: newBalance,
+  1280→        lockedBalanceAfter: newLocked,
+  1281→        ledgerEntryId: ledgerEntry.id,
+  1282→      }
+  1283→
+  1284→      await eventBus.append(tx, {
+  1285→        eventType: 'FundsLocked',
+  1286→        aggregateType: 'Wallet',
+  1287→        aggregateId: wallet.id,
+  1288→        actorId: userId,
+  1289→        payload: {
+  1290→          walletId: wallet.id,
+  1291→          amount,
+  1292→          currency: wallet.currency,
+  1293→          purpose,
+  1294→          refId,
+  1295→          balanceAfter: newBalance,
+  1296→          lockedBalanceAfter: newLocked,
+  1297→        },
+  1298→        metadata: { idempotencyKey, operation: 'lock' },
+  1299→      })
+  1300→
+  1301→      await this.completeIdempotency(tx, idempotencyKey, result)
+  1302→      return result
+  1303→    })
+  1304→  }
+  1305→
+  1306→  /**
+  1307→   * Move `amount` from locked balance back to free balance (release reserve).
+  1308→   * Idempotent on a derived key `release:<userId>:<currency>:<purpose>:<refId>`.
+  1309→   * Emits `FundsReleased`. Throws `InsufficientFundsError` if the locked
+  1310→   * balance cannot cover the amount.
+  1311→   */
+  1312→  async releaseFunds(
+  1313→    userId: string,
+  1314→    amount: number,
+  1315→    currency: string,
+  1316→    purpose: string,
+  1317→    refId: string,
+  1318→  ): Promise<ReleaseFundsResult> {
+  1319→    if (!Number.isFinite(amount) || amount <= 0) {
+  1320→      throw new PaymentError('Release amount must be a positive number.', {
+  1321→        code: 'INVALID_AMOUNT',
+  1322→        statusCode: 400,
+  1323→        details: { amount },
+  1324→      })
+  1325→    }
+  1326→    const idempotencyKey = `release:${userId}:${currency}:${purpose}:${refId}`
+  1327→    return db.$transaction(async (tx) => {
+  1328→      const idem = await this.checkIdempotency<ReleaseFundsResult>(
+  1329→        tx,
+  1330→        idempotencyKey,
+  1331→        'release',
+  1332→        userId,
+  1333→      )
+  1334→      if (idem.cached !== null) return idem.cached
+  1335→
+  1336→      const wallet = await tx.wallet.findUnique({
+  1337→        where: { userId_currency: { userId, currency } },
+  1338→      })
+  1339→      if (!wallet) {
+  1340→        await this.failIdempotency(tx, idempotencyKey)
+  1341→        throw new PaymentError('Wallet not found.', {
+  1342→          code: 'WALLET_NOT_FOUND',
+  1343→          statusCode: 404,
+  1344→          details: { userId, currency },
+  1345→        })
+  1346→      }
+  1347→      if (wallet.lockedBalance < amount) {
+  1348→        await this.failIdempotency(tx, idempotencyKey)
+  1349→        throw new InsufficientFundsError(
+  1350→          `Insufficient locked balance to release: have ${wallet.lockedBalance} ${currency}, need ${amount}.`,
+  1351→          {
+  1352→            userId,
+  1353→            currency,
+  1354→            available: wallet.balance,
+  1355→            locked: wallet.lockedBalance,
+  1356→            requested: amount,
+  1357→          },
+  1358→        )
+  1359→      }
+  1360→
+  1361→      const newLocked = wallet.lockedBalance - amount
+  1362→      const newBalance = wallet.balance + amount
+  1363→      await tx.wallet.update({
+  1364→        where: { id: wallet.id },
+  1365→        data: { balance: newBalance, lockedBalance: newLocked },
+  1366→      })
+  1367→      const ledgerEntry = await tx.ledgerEntry.create({
+  1368→        data: {
+  1369→          walletId: wallet.id,
+  1370→          entryType: 'credit',
+  1371→          amount,
+  1372→          currency: wallet.currency,
+  1373→          refType: 'reserve',
+  1374→          refId,
+  1375→          balanceAfter: newBalance,
+  1376→          memo: `Release funds from ${purpose}`,
+  1377→        },
+  1378→      })
+  1379→      await tx.walletTransaction.create({
+  1380→        data: {
+  1381→          userId,
+  1382→          walletId: wallet.id,
+  1383→          type: 'refund',
+  1384→          amount,
+  1385→          currency: wallet.currency,
+  1386→          status: 'completed',
+  1387→          description: `Released ${amount} ${currency} from ${purpose}`,
+  1388→          ledgerEntryId: ledgerEntry.id,
+  1389→        },
+  1390→      })
+  1391→
+  1392→      const result: ReleaseFundsResult = {
+  1393→        walletId: wallet.id,
+  1394→        balanceAfter: newBalance,
+  1395→        lockedBalanceAfter: newLocked,
+  1396→        ledgerEntryId: ledgerEntry.id,
+  1397→      }
+  1398→
+  1399→      await eventBus.append(tx, {
+  1400→        eventType: 'FundsReleased',
+  1401→        aggregateType: 'Wallet',
+  1402→        aggregateId: wallet.id,
+  1403→        actorId: userId,
+  1404→        payload: {
+  1405→          walletId: wallet.id,
+  1406→          amount,
+  1407→          currency: wallet.currency,
+  1408→          purpose,
+  1409→          refId,
+  1410→          balanceAfter: newBalance,
+  1411→          lockedBalanceAfter: newLocked,
+  1412→        },
+  1413→        metadata: { idempotencyKey, operation: 'release' },
+  1414→      })
+  1415→
+  1416→      await this.completeIdempotency(tx, idempotencyKey, result)
+  1417→      return result
+  1418→    })
+  1419→  }
+  1420→
+  1421→  /**
+  1422→   * Credit withdrawable upkeep to a user's wallet (free balance). Used by the
+  1423→   * subscription engine to release the withdrawable portion of a subscription
+  1424→   * payment to the profile owner. Idempotent on
+  1425→   * `upkeep:<userId>:<currency>:<refId>`. Emits `UpkeepCredited`.
+  1426→   */
+  1427→  async creditUpkeep(
+  1428→    userId: string,
+  1429→    amount: number,
+  1430→    currency: string,
+  1431→    refId: string,
+  1432→  ): Promise<CreditUpkeepResult> {
+  1433→    if (!Number.isFinite(amount) || amount <= 0) {
+  1434→      throw new PaymentError('Upkeep credit amount must be a positive number.', {
+  1435→        code: 'INVALID_AMOUNT',
+  1436→        statusCode: 400,
+  1437→        details: { amount },
+  1438→      })
+  1439→    }
+  1440→    const idempotencyKey = `upkeep:${userId}:${currency}:${refId}`
+  1441→    return db.$transaction(async (tx) => {
+  1442→      const idem = await this.checkIdempotency<CreditUpkeepResult>(
+  1443→        tx,
+  1444→        idempotencyKey,
+  1445→        'credit_upkeep',
+  1446→        userId,
+  1447→      )
+  1448→      if (idem.cached !== null) return idem.cached
+  1449→
+  1450→      const wallet = await tx.wallet.findUnique({
+  1451→        where: { userId_currency: { userId, currency } },
+  1452→      })
+  1453→      if (!wallet) {
+  1454→        await this.failIdempotency(tx, idempotencyKey)
+  1455→        throw new PaymentError('Wallet not found.', {
+  1456→          code: 'WALLET_NOT_FOUND',
+  1457→          statusCode: 404,
+  1458→          details: { userId, currency },
+  1459→        })
+  1460→      }
+  1461→
+  1462→      const newBalance = wallet.balance + amount
+  1463→      await tx.wallet.update({
+  1464→        where: { id: wallet.id },
+  1465→        data: { balance: newBalance },
+  1466→      })
+  1467→      const ledgerEntry = await tx.ledgerEntry.create({
+  1468→        data: {
+  1469→          walletId: wallet.id,
+  1470→          entryType: 'credit',
+  1471→          amount,
+  1472→          currency: wallet.currency,
+  1473→          refType: 'upkeep',
+  1474→          refId,
+  1475→          balanceAfter: newBalance,
+  1476→          memo: 'Upkeep credit',
+  1477→        },
+  1478→      })
+  1479→      await tx.walletTransaction.create({
+  1480→        data: {
+  1481→          userId,
+  1482→          walletId: wallet.id,
+  1483→          type: 'upkeep',
+  1484→          amount,
+  1485→          currency: wallet.currency,
+  1486→          status: 'completed',
+  1487→          description: `Upkeep credit ${amount} ${currency}`,
+  1488→          ledgerEntryId: ledgerEntry.id,
+  1489→        },
+  1490→      })
+  1491→
+  1492→      const result: CreditUpkeepResult = {
+  1493→        walletId: wallet.id,
+  1494→        balanceAfter: newBalance,
+  1495→        ledgerEntryId: ledgerEntry.id,
+  1496→      }
+  1497→
+  1498→      await eventBus.append(tx, {
+  1499→        eventType: 'UpkeepCredited',
+  1500→        aggregateType: 'Wallet',
+  1501→        aggregateId: wallet.id,
+  1502→        actorId: userId,
+  1503→        payload: {
+  1504→          userId,
+  1505→          walletId: wallet.id,
+  1506→          amount,
+  1507→          currency: wallet.currency,
+  1508→          refId,
+  1509→          balanceAfter: newBalance,
+  1510→        },
+  1511→        metadata: { idempotencyKey, operation: 'credit_upkeep' },
+  1512→      })
+  1513→
+  1514→      await this.completeIdempotency(tx, idempotencyKey, result)
+  1515→      return result
+  1516→    })
+  1517→  }
+  1518→
+  1519→  // ───────────────────────────────────────────────────────────────────────────
+  1520→  // Reads (admin / explorer)
+  1521→  // ───────────────────────────────────────────────────────────────────────────
+  1522→
+  1523→  /** Paginated audit read of a wallet's immutable ledger entries (newest first). */
+  1524→  async getLedgerEntries(
+  1525→    walletId: string,
+  1526→    opts: LedgerListOptions = {},
+  1527→  ): Promise<PaginatedResult<LedgerEntry>> {
+  1528→    const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200)
+  1529→    const items = await db.ledgerEntry.findMany({
+  1530→      where: {
+  1531→        walletId,
+  1532→        ...(opts.refType ? { refType: opts.refType } : {}),
+  1533→      },
+  1534→      orderBy: { createdAt: 'desc' },
+  1535→      take: limit + 1,
+  1536→      ...(opts.cursor
+  1537→        ? { cursor: { id: opts.cursor }, skip: 1 }
+  1538→        : {}),
+  1539→    })
+  1540→    const hasMore = items.length > limit
+  1541→    const slice = hasMore ? items.slice(0, limit) : items
+  1542→    return {
+  1543→      items: slice,
+  1544→      nextCursor: hasMore
+  1545→        ? slice[slice.length - 1]?.id ?? null
+  1546→        : null,
+  1547→    }
+  1548→  }
+  1549→
+  1550→  /** Fetch a single payment intent with its sub-intent relations. */
+  1551→  async getPaymentIntent(
+  1552→    id: string,
+  1553→  ): Promise<PaymentIntentWithRelations | null> {
+  1554→    return db.paymentIntent.findUnique({
+  1555→      where: { id },
+  1556→      include: { deposit: true, withdrawal: true, transfer: true },
+  1557→    })
+  1558→  }
+  1559→
+  1560→  /** Paginated list of a user's payment intents (newest first). */
+  1561→  async listPaymentIntents(
+  1562→    userId: string,
+  1563→    opts: IntentListOptions = {},
+  1564→  ): Promise<PaginatedResult<PaymentIntentWithRelations>> {
+  1565→    const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200)
+  1566→    const items = await db.paymentIntent.findMany({
+  1567→      where: {
+  1568→        userId,
+  1569→        ...(opts.intentType ? { intentType: opts.intentType } : {}),
+  1570→        ...(opts.status ? { status: opts.status } : {}),
+  1571→      },
+  1572→      orderBy: { createdAt: 'desc' },
+  1573→      take: limit + 1,
+  1574→      ...(opts.cursor
+  1575→        ? { cursor: { id: opts.cursor }, skip: 1 }
+  1576→        : {}),
+  1577→      include: { deposit: true, withdrawal: true, transfer: true },
+  1578→    })
+  1579→    const hasMore = items.length > limit
+  1580→    const slice = hasMore ? items.slice(0, limit) : items
+  1581→    return {
+  1582→      items: slice,
+  1583→      nextCursor: hasMore
+  1584→        ? slice[slice.length - 1]?.id ?? null
+  1585→        : null,
+  1586→    }
+  1587→  }
+  1588→}
+  1589→
+  1590→/** Singleton — the ONLY wallet entry point business code should use. */
+  1591→export const walletService = new WalletService()
+  1592→

@@ -1,8 +1,11 @@
 'use client'
 
 import { useEffect, useState } from 'react'
-import { AppShell } from '@/components/app-shell'
+import { AppShell, type AppShellUser } from '@/components/app-shell'
+import { AuthGuard, DemoModeBanner } from '@/components/auth-guard'
+import { Providers } from '@/components/providers'
 import { useApp, api } from '@/lib/store'
+import { useSession } from 'next-auth/react'
 import { DiscoveryView } from '@/components/views/discovery-view'
 import { PartnershipsView } from '@/components/views/partnerships-view'
 import { WalletView } from '@/components/views/wallet-view'
@@ -13,17 +16,36 @@ import { SwapsView } from '@/components/views/swaps-view'
 import { LotteriesView } from '@/components/views/lotteries-view'
 import { ChatView } from '@/components/views/chat-view'
 import { SettingsView } from '@/components/views/settings-view'
+import { AdminView } from '@/components/views/admin-view'
 import { Sparkles, ShieldCheck, Radio } from 'lucide-react'
+import type { Role } from '@prisma/client'
 
 export default function Home() {
+  return (
+    <Providers>
+      <AuthGuard>
+        <App />
+      </AuthGuard>
+    </Providers>
+  )
+}
+
+function App() {
   const { view } = useApp()
-  const [me, setMe] = useState<{ name: string; handle: string; avatarUrl: string | null } | null>(null)
+  const { status } = useSession()
+  const [me, setMe] = useState<AppShellUser | null>(null)
 
   useEffect(() => {
-    api<{ me: { name: string; handle: string; avatarUrl: string | null } }>('/api/me')
-      .then((d) => setMe(d.me))
+    if (status !== 'authenticated') return
+    api<{ me: { name: string; handle: string; avatarUrl: string | null; role: Role } }>('/api/me')
+      .then((d) => setMe({
+        name: d.me.name,
+        handle: d.me.handle,
+        avatarUrl: d.me.avatarUrl,
+        role: d.me.role,
+      }))
       .catch(() => {})
-  }, [])
+  }, [status])
 
   return (
     <AppShell me={me}>
@@ -39,9 +61,13 @@ export default function Home() {
           {view === 'lotteries' && <LotteriesView />}
           {view === 'chat' && <ChatView />}
           {view === 'settings' && <SettingsView />}
+          {view === 'admin' && <AdminView />}
         </div>
 
         <Footer />
+
+        {/* Dev-mode demo banner: shown only in development when session is missing. */}
+        {process.env.NODE_ENV === 'development' && status === 'unauthenticated' && <DemoModeBanner />}
       </div>
     </AppShell>
   )

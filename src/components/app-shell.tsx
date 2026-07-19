@@ -2,7 +2,7 @@
 
 import {
   Compass, Handshake, Wallet, Radar, BadgeCheck, Star,
-  RefreshCw, Ticket, MessageCircle, Settings, Sparkles,
+  RefreshCw, Ticket, MessageCircle, Settings, Sparkles, ShieldCheck,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useApp, type ViewId } from '@/lib/store'
@@ -10,13 +10,17 @@ import { Button } from '@/components/ui/button'
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
 import { useTheme } from 'next-themes'
 import { Moon, Sun } from 'lucide-react'
+import type { Role } from '@prisma/client'
 
 interface NavItem {
   id: ViewId
   label: string
   icon: typeof Compass
-  group: 'main' | 'trust' | 'market'
+  group: 'main' | 'trust' | 'market' | 'admin'
+  roles?: Role[]
 }
+
+const ADMIN_ROLES: Role[] = ['ADMIN', 'SUPER_ADMIN', 'FINANCE', 'MODERATOR', 'SUPPORT']
 
 const NAV: NavItem[] = [
   { id: 'discover', label: 'Discover', icon: Compass, group: 'main' },
@@ -29,12 +33,14 @@ const NAV: NavItem[] = [
   { id: 'swaps', label: 'Swaps', icon: RefreshCw, group: 'market' },
   { id: 'lotteries', label: 'Lotteries', icon: Ticket, group: 'market' },
   { id: 'settings', label: 'Settings', icon: Settings, group: 'market' },
+  { id: 'admin', label: 'Admin', icon: ShieldCheck, group: 'admin', roles: ADMIN_ROLES },
 ]
 
 const GROUPS: { id: NavItem['group']; label: string }[] = [
   { id: 'main', label: 'Circle' },
   { id: 'trust', label: 'Trust' },
   { id: 'market', label: 'Marketplace' },
+  { id: 'admin', label: 'Administration' },
 ]
 
 function ThemeToggle() {
@@ -57,8 +63,23 @@ function ThemeToggle() {
   )
 }
 
-export function AppShell({ children, me }: { children: React.ReactNode; me: { name: string; handle: string; avatarUrl: string | null } | null }) {
+export interface AppShellUser {
+  name: string
+  handle: string
+  avatarUrl: string | null
+  role?: Role
+}
+
+export function AppShell({ children, me }: { children: React.ReactNode; me: AppShellUser | null }) {
   const { view, setView } = useApp()
+
+  // Filter NAV: admin items only render if the current user has a matching role.
+  const visibleNav = NAV.filter((n) => {
+    if (!n.roles) return true
+    if (!me?.role) return false
+    return n.roles.includes(me.role)
+  })
+  const visibleGroups = GROUPS.filter((g) => visibleNav.some((n) => n.group === g.id))
 
   return (
     <div className="min-h-screen flex bg-background">
@@ -75,13 +96,13 @@ export function AppShell({ children, me }: { children: React.ReactNode; me: { na
         </div>
 
         <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-5">
-          {GROUPS.map((g) => (
+          {visibleGroups.map((g) => (
             <div key={g.id}>
               <div className="px-3 mb-1.5 text-[10px] font-semibold uppercase tracking-widest text-sidebar-foreground/40">
                 {g.label}
               </div>
               <div className="space-y-0.5">
-                {NAV.filter((n) => n.group === g.id).map((item) => {
+                {visibleNav.filter((n) => n.group === g.id).map((item) => {
                   const active = view === item.id
                   return (
                     <button
@@ -141,7 +162,7 @@ export function AppShell({ children, me }: { children: React.ReactNode; me: { na
         {/* Mobile bottom nav */}
         <nav className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-sidebar/95 backdrop-blur border-t border-sidebar-border pb-[env(safe-area-inset-bottom)]">
           <div className="grid grid-cols-5 gap-0.5 px-1 py-1.5">
-            {NAV.filter((n) => ['discover', 'partnerships', 'wallet', 'meetings', 'chat'].includes(n.id)).map((item) => {
+            {visibleNav.filter((n) => ['discover', 'partnerships', 'wallet', 'meetings', 'chat'].includes(n.id)).map((item) => {
               const active = view === item.id
               return (
                 <button

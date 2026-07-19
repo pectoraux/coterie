@@ -1,0 +1,1293 @@
+     1→/**
+     2→ * Domain state machines + transactional `advanceX` helpers.
+     3→ *
+     4→ * Each machine is a frozen `StateMachine` built from the schema's state enum.
+     5→ * Each `advanceX(tx, id, event, ctx?)` helper:
+     6→ *   1. Loads the entity (throws `NotFoundError` if missing).
+     7→ *   2. Runs the transition through the machine (guards + onEnter).
+     8→ *   3. Persists the new state + lifecycle fields inside the supplied tx
+     9→ *      (or a fresh `db.$transaction` when `tx` is null/undefined).
+    10→ *   4. Appends the corresponding outbox event(s) via `eventBus.append`.
+    11→ *   5. Returns the updated entity.
+    12→ *
+    13→ * The `ctx` passed to `transition` always includes `{ tx, actorId, ... }` so
+    14→ * guards and onEnter hooks can perform transactional side-effects (e.g.
+    15→ * creating a VerificationBadge inside the same tx).
+    16→ *
+    17→ * Server-only. No routes. No tests.
+    18→ */
+    19→
+    20→import { db } from '@/lib/db'
+    21→import { eventBus } from '@/lib/events/bus'
+    22→import type { PrismaTransaction } from '@/lib/events/bus'
+    23→import {
+    24→  defineStateMachine,
+    25→  type Transition,
+    26→} from '@/lib/state-machine'
+    27→
+    28→// ─────────────────────────────────────────────────────────────────────────────
+    29→// Shared errors
+    30→// ─────────────────────────────────────────────────────────────────────────────
+    31→
+    32→export class NotFoundError extends Error {
+    33→  readonly code = 'NOT_FOUND'
+    34→  readonly statusCode = 404
+    35→  readonly entityType: string
+    36→  readonly entityId: string
+    37→  constructor(entityType: string, id: string) {
+    38→    super(`${entityType} not found: ${id}`)
+    39→    this.name = 'NotFoundError'
+    40→    this.entityType = entityType
+    41→    this.entityId = id
+    42→    Object.setPrototypeOf(this, NotFoundError.prototype)
+    43→  }
+    44→}
+    45→
+    46→// ─────────────────────────────────────────────────────────────────────────────
+    47→// Transaction helper — use the supplied tx, or open a fresh one.
+    48→// ─────────────────────────────────────────────────────────────────────────────
+    49→
+    50→async function runInTx<T>(
+    51→  tx: PrismaTransaction | null | undefined,
+    52→  fn: (tx: PrismaTransaction) => Promise<T>,
+    53→): Promise<T> {
+    54→  if (tx) return fn(tx)
+    55→  return db.$transaction(fn)
+    56→}
+    57→
+    58→type MaybeTx = PrismaTransaction | null | undefined
+    59→
+    60→// ═════════════════════════════════════════════════════════════════════════════
+    61→// APPLICATION
+    62→// ═════════════════════════════════════════════════════════════════════════════
+    63→
+    64→export type ApplicationState =
+    65→  | 'draft'
+    66→  | 'submitted'
+    67→  | 'negotiating'
+    68→  | 'accepted'
+    69→  | 'rejected'
+    70→  | 'expired'
+    71→  | 'cancelled'
+    72→
+    73→export type ApplicationEvent =
+    74→  | 'submit'
+    75→  | 'negotiate'
+    76→  | 'accept'
+    77→  | 'reject'
+    78→  | 'cancel'
+    79→  | 'expire'
+    80→
+    81→export interface ApplicationTransitionCtx {
+    82→  tx: PrismaTransaction
+    83→  actorId?: string
+    84→  correlationId?: string
+    85→  /** Required on `accept`. */
+    86→  awardedSlots?: number
+    87→  /** Required on `accept`. */
+    88→  pricePerCycle?: number
+    89→  /** Optional — set when a partnership was created alongside the accept. */
+    90→  partnershipId?: string
+    91→  reason?: string
+    92→}
+    93→
+    94→const applicationTransitions: Transition<
+    95→  ApplicationState,
+    96→  ApplicationEvent,
+    97→  ApplicationTransitionCtx
+    98→>[] = [
+    99→  { from: ['draft'], event: 'submit', to: 'submitted' },
+   100→  { from: ['submitted'], event: 'negotiate', to: 'negotiating' },
+   101→  {
+   102→    from: ['submitted', 'negotiating'],
+   103→    event: 'accept',
+   104→    to: 'accepted',
+   105→    guard: (ctx) => {
+   106→      if (ctx.awardedSlots == null || ctx.awardedSlots <= 0) {
+   107→        return 'awardedSlots must be a positive integer'
+   108→      }
+   109→      if (ctx.pricePerCycle == null || ctx.pricePerCycle <= 0) {
+   110→        return 'pricePerCycle must be a positive number'
+   111→      }
+   112→      return true
+   113→    },
+   114→  },
+   115→  { from: ['submitted', 'negotiating'], event: 'reject', to: 'rejected' },
+   116→  { from: ['submitted', 'negotiating'], event: 'cancel', to: 'cancelled' },
+   117→  { from: ['submitted', 'negotiating'], event: 'expire', to: 'expired' },
+   118→]
+   119→
+   120→export const applicationMachine = defineStateMachine<
+   121→  ApplicationState,
+   122→  ApplicationEvent,
+   123→  ApplicationTransitionCtx
+   124→>({
+   125→  name: 'Application',
+   126→  initial: 'draft',
+   127→  transitions: applicationTransitions,
+   128→})
+   129→
+   130→async function emitApplicationEvent(
+   131→  tx: PrismaTransaction,
+   132→  event: ApplicationEvent,
+   133→  app: {
+   134→    id: string
+   135→    profileId: string
+   136→    applicantId: string
+   137→    state: string
+   138→    duration: string
+   139→    slotsRequested: number
+   140→    offeredPrice: number | null
+   141→    awardedSlots: number | null
+   142→  },
+   143→  ctx: ApplicationTransitionCtx,
+   144→): Promise<void> {
+   145→  const base = {
+   146→    aggregateType: 'Application' as const,
+   147→    aggregateId: app.id,
+   148→    actorId: ctx.actorId ?? null,
+   149→    applicationId: app.id,
+   150→    metadata: ctx.correlationId ? { correlationId: ctx.correlationId } : null,
+   151→  }
+   152→  if (event === 'submit') {
+   153→    await eventBus.append(tx, {
+   154→      ...base,
+   155→      eventType: 'ApplicationSubmitted',
+   156→      payload: {
+   157→        applicationId: app.id,
+   158→        profileId: app.profileId,
+   159→        applicantId: app.applicantId,
+   160→        duration: app.duration,
+   161→        slots: app.slotsRequested,
+   162→        offeredPrice: app.offeredPrice ?? undefined,
+   163→      },
+   164→    })
+   165→  } else if (event === 'negotiate') {
+   166→    await eventBus.append(tx, {
+   167→      ...base,
+   168→      eventType: 'ApplicationNegotiated',
+   169→      payload: {
+   170→        applicationId: app.id,
+   171→        by: 'owner',
+   172→        awardedSlots: ctx.awardedSlots,
+   173→        counterPrice: ctx.pricePerCycle,
+   174→      },
+   175→    })
+   176→  } else if (event === 'accept') {
+   177→    await eventBus.append(tx, {
+   178→      ...base,
+   179→      eventType: 'ApplicationAccepted',
+   180→      partnershipId: ctx.partnershipId ?? null,
+   181→      payload: {
+   182→        applicationId: app.id,
+   183→        partnershipId: ctx.partnershipId ?? '',
+   184→        awardedSlots: ctx.awardedSlots ?? app.awardedSlots ?? 0,
+   185→        pricePerCycle: ctx.pricePerCycle ?? app.offeredPrice ?? 0,
+   186→      },
+   187→    })
+   188→  } else if (event === 'reject') {
+   189→    await eventBus.append(tx, {
+   190→      ...base,
+   191→      eventType: 'ApplicationRejected',
+   192→      payload: {
+   193→        applicationId: app.id,
+   194→        reason: ctx.reason,
+   195→      },
+   196→    })
+   197→  } else if (event === 'cancel') {
+   198→    await eventBus.append(tx, {
+   199→      ...base,
+   200→      eventType: 'ApplicationCancelled',
+   201→      payload: {
+   202→        applicationId: app.id,
+   203→        reason: ctx.reason ?? 'cancelled',
+   204→      },
+   205→    })
+   206→  } else if (event === 'expire') {
+   207→    await eventBus.append(tx, {
+   208→      ...base,
+   209→      eventType: 'ApplicationExpired',
+   210→      payload: { applicationId: app.id },
+   211→    })
+   212→  }
+   213→}
+   214→
+   215→export async function advanceApplication(
+   216→  tx: MaybeTx,
+   217→  id: string,
+   218→  event: ApplicationEvent,
+   219→  ctx: Omit<ApplicationTransitionCtx, 'tx'> & { tx?: PrismaTransaction } = {},
+   220→): Promise<{
+   221→  id: string
+   222→  state: string
+   223→  [k: string]: unknown
+   224→}> {
+   225→  return runInTx(tx, async (tx2) => {
+   226→    const fullCtx: ApplicationTransitionCtx = { tx: tx2, ...ctx }
+   227→    const app = await tx2.application.findUnique({ where: { id } })
+   228→    if (!app) throw new NotFoundError('Application', id)
+   229→    const result = await applicationMachine.transition(
+   230→      app.state as ApplicationState,
+   231→      event,
+   232→      fullCtx,
+   233→    )
+   234→    if (!result.changed) return app
+   235→    const data: Record<string, unknown> = { state: result.next }
+   236→    if (event === 'submit') data.submittedAt = new Date()
+   237→    if (event === 'accept' || event === 'reject') data.decidedAt = new Date()
+   238→    if (event === 'cancel') data.cancellationReason = ctx.reason ?? null
+   239→    if (ctx.awardedSlots != null) data.awardedSlots = ctx.awardedSlots
+   240→    if (ctx.pricePerCycle != null) data.offeredPrice = ctx.pricePerCycle
+   241→    const updated = await tx2.application.update({ where: { id }, data })
+   242→    await emitApplicationEvent(tx2, event, updated, fullCtx)
+   243→    return updated
+   244→  })
+   245→}
+   246→
+   247→// ═════════════════════════════════════════════════════════════════════════════
+   248→// PARTNERSHIP
+   249→// ═════════════════════════════════════════════════════════════════════════════
+   250→
+   251→export type PartnershipState =
+   252→  | 'pending_activation'
+   253→  | 'active'
+   254→  | 'paused'
+   255→  | 'suspended'
+   256→  | 'expiring'
+   257→  | 'expired'
+   258→  | 'terminated'
+   259→  | 'renewing'
+   260→
+   261→export type PartnershipEvent =
+   262→  | 'activate'
+   263→  | 'pause'
+   264→  | 'resume'
+   265→  | 'suspend'
+   266→  | 'mark_expiring'
+   267→  | 'renew'
+   268→  | 'renew_complete'
+   269→  | 'expire'
+   270→  | 'terminate'
+   271→
+   272→export interface PartnershipTransitionCtx {
+   273→  tx: PrismaTransaction
+   274→  actorId?: string
+   275→  correlationId?: string
+   276→  /** Required to `resume` from `suspended` (admin / support authorization). */
+   277→  authorized?: boolean
+   278→  reason?: string
+   279→  /** New endDate for renew flows. */
+   280→  newEndDate?: Date | string
+   281→}
+   282→
+   283→const partnershipTransitions: Transition<
+   284→  PartnershipState,
+   285→  PartnershipEvent,
+   286→  PartnershipTransitionCtx
+   287→>[] = [
+   288→  { from: ['pending_activation'], event: 'activate', to: 'active' },
+   289→  { from: ['active'], event: 'pause', to: 'paused' },
+   290→  { from: ['paused'], event: 'resume', to: 'active' },
+   291→  { from: ['active'], event: 'suspend', to: 'suspended' },
+   292→  {
+   293→    from: ['suspended'],
+   294→    event: 'resume',
+   295→    to: 'active',
+   296→    guard: (ctx) =>
+   297→      ctx.authorized === true ||
+   298→      'Resuming a suspended partnership requires authorization',
+   299→  },
+   300→  { from: ['active'], event: 'mark_expiring', to: 'expiring' },
+   301→  { from: ['expiring'], event: 'renew', to: 'renewing' },
+   302→  { from: ['renewing'], event: 'renew_complete', to: 'active' },
+   303→  { from: ['active'], event: 'expire', to: 'expired' },
+   304→  { from: ['expiring'], event: 'expire', to: 'expired' },
+   305→  { from: ['renewing'], event: 'expire', to: 'expired' },
+   306→  // any non-terminated state → terminated
+   307→  {
+   308→    from: [
+   309→      'pending_activation',
+   310→      'active',
+   311→      'paused',
+   312→      'suspended',
+   313→      'expiring',
+   314→      'renewing',
+   315→    ],
+   316→    event: 'terminate',
+   317→    to: 'terminated',
+   318→  },
+   319→]
+   320→
+   321→export const partnershipMachine = defineStateMachine<
+   322→  PartnershipState,
+   323→  PartnershipEvent,
+   324→  PartnershipTransitionCtx
+   325→>({
+   326→  name: 'Partnership',
+   327→  initial: 'pending_activation',
+   328→  transitions: partnershipTransitions,
+   329→})
+   330→
+   331→async function emitPartnershipEvent(
+   332→  tx: PrismaTransaction,
+   333→  event: PartnershipEvent,
+   334→  p: {
+   335→    id: string
+   336→    profileId: string
+   337→    ownerId: string
+   338→    holderId: string
+   339→    state: string
+   340→    duration: string
+   341→    slots: number
+   342→    pricePerCycle: number
+   343→    startDate: Date
+   344→    endDate: Date
+   345→  },
+   346→  ctx: PartnershipTransitionCtx,
+   347→): Promise<void> {
+   348→  const base = {
+   349→    aggregateType: 'Partnership' as const,
+   350→    aggregateId: p.id,
+   351→    actorId: ctx.actorId ?? null,
+   352→    partnershipId: p.id,
+   353→    metadata: ctx.correlationId ? { correlationId: ctx.correlationId } : null,
+   354→  }
+   355→  if (event === 'activate') {
+   356→    await eventBus.append(tx, {
+   357→      ...base,
+   358→      eventType: 'PartnershipActivated',
+   359→      payload: {
+   360→        partnershipId: p.id,
+   361→        ownerId: p.ownerId,
+   362→        holderId: p.holderId,
+   363→        profileId: p.profileId,
+   364→        duration: p.duration,
+   365→        slots: p.slots,
+   366→        pricePerCycle: p.pricePerCycle,
+   367→        startDate: p.startDate.toISOString(),
+   368→        endDate: p.endDate.toISOString(),
+   369→      },
+   370→    })
+   371→  } else if (event === 'pause') {
+   372→    await eventBus.append(tx, {
+   373→      ...base,
+   374→      eventType: 'PartnershipPaused',
+   375→      payload: { partnershipId: p.id, reason: ctx.reason },
+   376→    })
+   377→  } else if (event === 'suspend') {
+   378→    await eventBus.append(tx, {
+   379→      ...base,
+   380→      eventType: 'PartnershipSuspended',
+   381→      payload: { partnershipId: p.id, reason: ctx.reason },
+   382→    })
+   383→  } else if (event === 'terminate') {
+   384→    await eventBus.append(tx, {
+   385→      ...base,
+   386→      eventType: 'PartnershipTerminated',
+   387→      payload: { partnershipId: p.id, reason: ctx.reason },
+   388→    })
+   389→  } else if (event === 'renew') {
+   390→    await eventBus.append(tx, {
+   391→      ...base,
+   392→      eventType: 'PartnershipRenewing',
+   393→      payload: {
+   394→        partnershipId: p.id,
+   395→        newEndDate:
+   396→          ctx.newEndDate instanceof Date
+   397→            ? ctx.newEndDate.toISOString()
+   398→            : (ctx.newEndDate ?? p.endDate.toISOString()),
+   399→      },
+   400→    })
+   401→  } else if (event === 'renew_complete') {
+   402→    await eventBus.append(tx, {
+   403→      ...base,
+   404→      eventType: 'SubscriptionRenewed',
+   405→      payload: {
+   406→        partnershipId: p.id,
+   407→        newEndDate: p.endDate.toISOString(),
+   408→      },
+   409→    })
+   410→  }
+   411→}
+   412→
+   413→export async function advancePartnership(
+   414→  tx: MaybeTx,
+   415→  id: string,
+   416→  event: PartnershipEvent,
+   417→  ctx: Omit<PartnershipTransitionCtx, 'tx'> & { tx?: PrismaTransaction } = {},
+   418→): Promise<{
+   419→  id: string
+   420→  state: string
+   421→  [k: string]: unknown
+   422→}> {
+   423→  return runInTx(tx, async (tx2) => {
+   424→    const fullCtx: PartnershipTransitionCtx = { tx: tx2, ...ctx }
+   425→    const p = await tx2.partnership.findUnique({ where: { id } })
+   426→    if (!p) throw new NotFoundError('Partnership', id)
+   427→    const result = await partnershipMachine.transition(
+   428→      p.state as PartnershipState,
+   429→      event,
+   430→      fullCtx,
+   431→    )
+   432→    if (!result.changed) return p
+   433→    const data: Record<string, unknown> = { state: result.next }
+   434→    if (event === 'suspend' || event === 'terminate') {
+   435→      data.active = false
+   436→    }
+   437→    if (event === 'resume' || event === 'activate' || event === 'renew_complete') {
+   438→      data.active = true
+   439→    }
+   440→    if ((event === 'renew' || event === 'renew_complete') && ctx.newEndDate) {
+   441→      data.endDate =
+   442→        ctx.newEndDate instanceof Date ? ctx.newEndDate : new Date(ctx.newEndDate)
+   443→    }
+   444→    const updated = await tx2.partnership.update({ where: { id }, data })
+   445→    await emitPartnershipEvent(tx2, event, updated, fullCtx)
+   446→    return updated
+   447→  })
+   448→}
+   449→
+   450→// ═════════════════════════════════════════════════════════════════════════════
+   451→// VERIFICATION REQUEST
+   452→// ═════════════════════════════════════════════════════════════════════════════
+   453→
+   454→export type VerificationState =
+   455→  | 'requested'
+   456→  | 'scheduled'
+   457→  | 'in_progress'
+   458→  | 'submitted'
+   459→  | 'verified'
+   460→  | 'expired'
+   461→  | 'rejected'
+   462→  | 'cancelled'
+   463→
+   464→export type VerificationEvent =
+   465→  | 'schedule'
+   466→  | 'start'
+   467→  | 'submit'
+   468→  | 'verify'
+   469→  | 'reject'
+   470→  | 'expire'
+   471→  | 'cancel'
+   472→
+   473→export interface VerificationTransitionCtx {
+   474→  tx: PrismaTransaction
+   475→  actorId?: string
+   476→  correlationId?: string
+   477→  /** Scheduling */
+   478→  appointmentId?: string
+   479→  scheduledAt?: Date | string
+   480→  /** Verification result (required on `verify`). */
+   481→  value?: string
+   482→  passed?: boolean
+   483→  rawScore?: number
+   484→  notes?: string
+   485→  issuedBy?: string
+   486→  provider?: string
+   487→  expiresAt?: Date | string
+   488→  reason?: string
+   489→}
+   490→
+   491→/**
+   492→ * Full ctx handed to the verification machine — the entity fields
+   493→ * (requestId / userId / category) are injected by `advanceVerification` from
+   494→ * the loaded VerificationRequest row so guards and onEnter can use them.
+   495→ */
+   496→export type VerificationMachineCtx = VerificationTransitionCtx & {
+   497→  requestId: string
+   498→  userId: string
+   499→  category: string
+   500→}
+   501→
+   502→const verificationTransitions: Transition<
+   503→  VerificationState,
+   504→  VerificationEvent,
+   505→  VerificationMachineCtx
+   506→>[] = [
+   507→  { from: ['requested'], event: 'schedule', to: 'scheduled' },
+   508→  { from: ['scheduled'], event: 'start', to: 'in_progress' },
+   509→  { from: ['in_progress'], event: 'submit', to: 'submitted' },
+   510→  {
+   511→    from: ['submitted'],
+   512→    event: 'verify',
+   513→    to: 'verified',
+   514→    guard: (ctx) => {
+   515→      if (!ctx.value) return 'value is required to verify'
+   516→      if (typeof ctx.passed !== 'boolean') return 'passed (boolean) is required to verify'
+   517→      if (!ctx.issuedBy) return 'issuedBy is required to verify'
+   518→      return true
+   519→    },
+   520→    onEnter: async (ctx) => {
+   521→      // Create VerificationResult + VerificationBadge (status=verified).
+   522→      await ctx.tx.verificationResult.create({
+   523→        data: {
+   524→          requestId: ctx.requestId,
+   525→          value: ctx.value!,
+   526→          rawScore: ctx.rawScore ?? null,
+   527→          passed: ctx.passed!,
+   528→          notes: ctx.notes ?? null,
+   529→          issuedBy: ctx.issuedBy!,
+   530→        },
+   531→      })
+   532→      const expiresAt =
+   533→        ctx.expiresAt instanceof Date
+   534→          ? ctx.expiresAt
+   535→          : ctx.expiresAt
+   536→            ? new Date(ctx.expiresAt)
+   537→            : null
+   538→      await ctx.tx.verificationBadge.upsert({
+   539→        where: {
+   540→          userId_category: {
+   541→            userId: ctx.userId,
+   542→            category: ctx.category,
+   543→          },
+   544→        },
+   545→        create: {
+   546→          userId: ctx.userId,
+   547→          requestId: ctx.requestId,
+   548→          category: ctx.category,
+   549→          status: 'verified',
+   550→          value: ctx.value!,
+   551→          provider: ctx.provider ?? null,
+   552→          issuedAt: new Date(),
+   553→          expiresAt,
+   554→        },
+   555→        update: {
+   556→          requestId: ctx.requestId,
+   557→          status: 'verified',
+   558→          value: ctx.value!,
+   559→          provider: ctx.provider ?? null,
+   560→          issuedAt: new Date(),
+   561→          expiresAt,
+   562→        },
+   563→      })
+   564→    },
+   565→  },
+   566→  { from: ['submitted'], event: 'reject', to: 'rejected' },
+   567→  {
+   568→    from: ['requested', 'scheduled', 'in_progress', 'submitted'],
+   569→    event: 'cancel',
+   570→    to: 'cancelled',
+   571→  },
+   572→  {
+   573→    from: ['requested', 'scheduled', 'in_progress', 'submitted'],
+   574→    event: 'expire',
+   575→    to: 'expired',
+   576→  },
+   577→]
+   578→
+   579→export const verificationMachine = defineStateMachine<
+   580→  VerificationState,
+   581→  VerificationEvent,
+   582→  VerificationMachineCtx
+   583→>({
+   584→  name: 'VerificationRequest',
+   585→  initial: 'requested',
+   586→  transitions: verificationTransitions,
+   587→})
+   588→
+   589→async function emitVerificationEvent(
+   590→  tx: PrismaTransaction,
+   591→  event: VerificationEvent,
+   592→  v: {
+   593→    id: string
+   594→    userId: string
+   595→    category: string
+   596→    state: string
+   597→  },
+   598→  ctx: VerificationTransitionCtx,
+   599→): Promise<void> {
+   600→  const base = {
+   601→    aggregateType: 'Verification' as const,
+   602→    aggregateId: v.id,
+   603→    actorId: ctx.actorId ?? null,
+   604→    metadata: ctx.correlationId ? { correlationId: ctx.correlationId } : null,
+   605→  }
+   606→  if (event === 'schedule') {
+   607→    await eventBus.append(tx, {
+   608→      ...base,
+   609→      eventType: 'VerificationAppointmentScheduled',
+   610→      payload: {
+   611→        requestId: v.id,
+   612→        userId: v.userId,
+   613→        category: v.category,
+   614→        appointmentId: ctx.appointmentId ?? '',
+   615→        scheduledAt:
+   616→          ctx.scheduledAt instanceof Date
+   617→            ? ctx.scheduledAt.toISOString()
+   618→            : (ctx.scheduledAt ?? new Date().toISOString()),
+   619→      },
+   620→    })
+   621→  } else if (event === 'verify') {
+   622→    await eventBus.append(tx, {
+   623→      ...base,
+   624→      eventType: 'VerificationCompleted',
+   625→      payload: {
+   626→        requestId: v.id,
+   627→        userId: v.userId,
+   628→        category: v.category,
+   629→        value: ctx.value ?? '',
+   630→        passed: ctx.passed ?? false,
+   631→      },
+   632→    })
+   633→  } else if (event === 'expire') {
+   634→    await eventBus.append(tx, {
+   635→      ...base,
+   636→      eventType: 'VerificationExpired',
+   637→      payload: {
+   638→        requestId: v.id,
+   639→        userId: v.userId,
+   640→        category: v.category,
+   641→      },
+   642→    })
+   643→  }
+   644→}
+   645→
+   646→export async function advanceVerification(
+   647→  tx: MaybeTx,
+   648→  id: string,
+   649→  event: VerificationEvent,
+   650→  ctx: Omit<VerificationTransitionCtx, 'tx'> & { tx?: PrismaTransaction } = {},
+   651→): Promise<{
+   652→  id: string
+   653→  state: string
+   654→  [k: string]: unknown
+   655→}> {
+   656→  return runInTx(tx, async (tx2) => {
+   657→    const v = await tx2.verificationRequest.findUnique({ where: { id } })
+   658→    if (!v) throw new NotFoundError('VerificationRequest', id)
+   659→    const fullCtx: VerificationMachineCtx = {
+   660→      tx: tx2,
+   661→      requestId: v.id,
+   662→      userId: v.userId,
+   663→      category: v.category,
+   664→      ...ctx,
+   665→    }
+   666→    const result = await verificationMachine.transition(
+   667→      v.state as VerificationState,
+   668→      event,
+   669→      fullCtx,
+   670→    )
+   671→    if (!result.changed) return v
+   672→    const data: Record<string, unknown> = { state: result.next }
+   673→    if (event === 'schedule') {
+   674→      if (ctx.appointmentId) data.appointmentId = ctx.appointmentId
+   675→      if (ctx.provider) data.provider = ctx.provider
+   676→    }
+   677→    if (event === 'verify' && ctx.expiresAt) {
+   678→      data.expiresAt =
+   679→        ctx.expiresAt instanceof Date ? ctx.expiresAt : new Date(ctx.expiresAt)
+   680→    }
+   681→    const updated = await tx2.verificationRequest.update({
+   682→      where: { id },
+   683→      data,
+   684→    })
+   685→    await emitVerificationEvent(tx2, event, updated, fullCtx)
+   686→    return updated
+   687→  })
+   688→}
+   689→
+   690→// ═════════════════════════════════════════════════════════════════════════════
+   691→// MEETING
+   692→// ═════════════════════════════════════════════════════════════════════════════
+   693→
+   694→export type MeetingState =
+   695→  | 'pending'
+   696→  | 'handshaking'
+   697→  | 'measuring'
+   698→  | 'verified'
+   699→  | 'failed'
+   700→  | 'expired'
+   701→  | 'syncing'
+   702→  | 'synced'
+   703→
+   704→export type MeetingEvent =
+   705→  | 'handshake'
+   706→  | 'measure'
+   707→  | 'verify'
+   708→  | 'fail'
+   709→  | 'expire'
+   710→  | 'sync_start'
+   711→  | 'sync_complete'
+   712→
+   713→export interface MeetingTransitionCtx {
+   714→  tx: PrismaTransaction
+   715→  actorId?: string
+   716→  correlationId?: string
+   717→  /** Proof fields — set on `verify`. */
+   718→  distanceM?: number
+   719→  durationSec?: number
+   720→  proofHash?: string
+   721→  signature?: string
+   722→  challenge?: string
+   723→  response?: string
+   724→  deviceIdInitiator?: string
+   725→  deviceIdReceiver?: string
+   726→  gpsInitiator?: unknown
+   727→  gpsReceiver?: unknown
+   728→  bleRssi?: number
+   729→  failureReason?: string
+   730→}
+   731→
+   732→const meetingTransitions: Transition<
+   733→  MeetingState,
+   734→  MeetingEvent,
+   735→  MeetingTransitionCtx & { meetingId: string }
+   736→>[] = [
+   737→  { from: ['pending'], event: 'handshake', to: 'handshaking' },
+   738→  { from: ['handshaking'], event: 'measure', to: 'measuring' },
+   739→  {
+   740→    from: ['measuring'],
+   741→    event: 'verify',
+   742→    to: 'verified',
+   743→    guard: (ctx) => {
+   744→      if (!ctx.proofHash) return 'proofHash is required to verify a meeting'
+   745→      if (!ctx.signature) return 'signature is required to verify a meeting'
+   746→      return true
+   747→    },
+   748→    onEnter: async (ctx) => {
+   749→      await ctx.tx.meetingAuditLog.create({
+   750→        data: {
+   751→          meetingId: ctx.meetingId,
+   752→          event: 'verified',
+   753→          detail: JSON.stringify({
+   754→            distanceM: ctx.distanceM ?? null,
+   755→            durationSec: ctx.durationSec ?? null,
+   756→            proofHash: ctx.proofHash ?? null,
+   757→            bleRssi: ctx.bleRssi ?? null,
+   758→          }),
+   759→        },
+   760→      })
+   761→    },
+   762→  },
+   763→  {
+   764→    from: ['handshaking', 'measuring'],
+   765→    event: 'fail',
+   766→    to: 'failed',
+   767→  },
+   768→  {
+   769→    from: ['pending', 'handshaking', 'measuring'],
+   770→    event: 'expire',
+   771→    to: 'expired',
+   772→  },
+   773→  { from: ['verified'], event: 'sync_start', to: 'syncing' },
+   774→  { from: ['syncing'], event: 'sync_complete', to: 'synced' },
+   775→]
+   776→
+   777→export const meetingMachine = defineStateMachine<
+   778→  MeetingState,
+   779→  MeetingEvent,
+   780→  MeetingTransitionCtx & { meetingId: string }
+   781→>({
+   782→  name: 'Meeting',
+   783→  initial: 'pending',
+   784→  transitions: meetingTransitions,
+   785→})
+   786→
+   787→async function emitMeetingEvent(
+   788→  tx: PrismaTransaction,
+   789→  event: MeetingEvent,
+   790→  m: {
+   791→    id: string
+   792→    partnershipId: string | null
+   793→    initiatorId: string
+   794→    receiverId: string
+   795→    state: string
+   796→    distanceM: number | null
+   797→    durationSec: number | null
+   798→    proofHash: string | null
+   799→  },
+   800→  ctx: MeetingTransitionCtx,
+   801→): Promise<void> {
+   802→  const base = {
+   803→    aggregateType: 'Meeting' as const,
+   804→    aggregateId: m.id,
+   805→    actorId: ctx.actorId ?? null,
+   806→    partnershipId: m.partnershipId ?? null,
+   807→    metadata: ctx.correlationId ? { correlationId: ctx.correlationId } : null,
+   808→  }
+   809→  if (event === 'verify') {
+   810→    await eventBus.append(tx, {
+   811→      ...base,
+   812→      eventType: 'MeetingVerified',
+   813→      payload: {
+   814→        meetingId: m.id,
+   815→        partnershipId: m.partnershipId ?? '',
+   816→        initiatorId: m.initiatorId,
+   817→        receiverId: m.receiverId,
+   818→        distanceM: m.distanceM ?? 0,
+   819→        durationSec: m.durationSec ?? 0,
+   820→        proofHash: m.proofHash ?? '',
+   821→      },
+   822→    })
+   823→  } else if (event === 'fail') {
+   824→    await eventBus.append(tx, {
+   825→      ...base,
+   826→      eventType: 'MeetingFailed',
+   827→      payload: {
+   828→        meetingId: m.id,
+   829→        reason: ctx.failureReason ?? 'verification_failed',
+   830→      },
+   831→    })
+   832→  }
+   833→}
+   834→
+   835→export async function advanceMeeting(
+   836→  tx: MaybeTx,
+   837→  id: string,
+   838→  event: MeetingEvent,
+   839→  ctx: Omit<MeetingTransitionCtx, 'tx'> & { tx?: PrismaTransaction } = {},
+   840→): Promise<{
+   841→  id: string
+   842→  state: string
+   843→  [k: string]: unknown
+   844→}> {
+   845→  return runInTx(tx, async (tx2) => {
+   846→    const m = await tx2.meeting.findUnique({ where: { id } })
+   847→    if (!m) throw new NotFoundError('Meeting', id)
+   848→    const fullCtx: MeetingTransitionCtx & { meetingId: string } = {
+   849→      tx: tx2,
+   850→      meetingId: m.id,
+   851→      ...ctx,
+   852→    }
+   853→    const result = await meetingMachine.transition(
+   854→      m.state as MeetingState,
+   855→      event,
+   856→      fullCtx,
+   857→    )
+   858→    if (!result.changed) return m
+   859→    const data: Record<string, unknown> = { state: result.next }
+   860→    if (event === 'verify') {
+   861→      if (ctx.proofHash) data.proofHash = ctx.proofHash
+   862→      if (ctx.signature) data.signature = ctx.signature
+   863→      if (ctx.challenge) data.challenge = ctx.challenge
+   864→      if (ctx.response) data.response = ctx.response
+   865→      if (ctx.distanceM != null) data.distanceM = ctx.distanceM
+   866→      if (ctx.durationSec != null) data.durationSec = ctx.durationSec
+   867→      if (ctx.deviceIdInitiator) data.deviceIdInitiator = ctx.deviceIdInitiator
+   868→      if (ctx.deviceIdReceiver) data.deviceIdReceiver = ctx.deviceIdReceiver
+   869→      if (ctx.gpsInitiator != null) data.gpsInitiator = ctx.gpsInitiator as object
+   870→      if (ctx.gpsReceiver != null) data.gpsReceiver = ctx.gpsReceiver as object
+   871→      if (ctx.bleRssi != null) data.bleRssi = ctx.bleRssi
+   872→      data.verifiedAt = new Date()
+   873→    }
+   874→    if (event === 'fail' && ctx.failureReason) {
+   875→      data.failureReason = ctx.failureReason
+   876→    }
+   877→    if (event === 'sync_complete') {
+   878→      data.syncedAt = new Date()
+   879→    }
+   880→    const updated = await tx2.meeting.update({ where: { id }, data })
+   881→    await emitMeetingEvent(tx2, event, updated, fullCtx)
+   882→    return updated
+   883→  })
+   884→}
+   885→
+   886→// ═════════════════════════════════════════════════════════════════════════════
+   887→// SWAP
+   888→// ═════════════════════════════════════════════════════════════════════════════
+   889→
+   890→export type SwapState =
+   891→  | 'pending'
+   892→  | 'accepted'
+   893→  | 'rejected'
+   894→  | 'expired'
+   895→  | 'cancelled'
+   896→  | 'effective'
+   897→
+   898→export type SwapEvent =
+   899→  | 'accept'
+   900→  | 'reject'
+   901→  | 'expire'
+   902→  | 'cancel'
+   903→  | 'effectuate'
+   904→
+   905→export interface SwapTransitionCtx {
+   906→  tx: PrismaTransaction
+   907→  actorId?: string
+   908→  correlationId?: string
+   909→  /** Set on `accept` — when the swap becomes effective. */
+   910→  effectiveAt?: Date | string
+   911→  reason?: string
+   912→}
+   913→
+   914→const swapTransitions: Transition<SwapState, SwapEvent, SwapTransitionCtx>[] = [
+   915→  { from: ['pending'], event: 'accept', to: 'accepted' },
+   916→  { from: ['pending'], event: 'reject', to: 'rejected' },
+   917→  { from: ['pending'], event: 'cancel', to: 'cancelled' },
+   918→  { from: ['pending'], event: 'expire', to: 'expired' },
+   919→  {
+   920→    from: ['accepted'],
+   921→    event: 'effectuate',
+   922→    to: 'effective',
+   923→    guard: (ctx) => {
+   924→      // Allow effectuation only when effectiveAt has passed (or now).
+   925→      if (!ctx.effectiveAt) {
+   926→        return 'effectiveAt is required to effectuate a swap'
+   927→      }
+   928→      const eff =
+   929→        ctx.effectiveAt instanceof Date
+   930→          ? ctx.effectiveAt
+   931→          : new Date(ctx.effectiveAt)
+   932→      if (eff.getTime() > Date.now()) {
+   933→        return 'swap cannot be effectuated before effectiveAt'
+   934→      }
+   935→      return true
+   936→    },
+   937→  },
+   938→  { from: ['accepted'], event: 'cancel', to: 'cancelled' },
+   939→]
+   940→
+   941→export const swapMachine = defineStateMachine<
+   942→  SwapState,
+   943→  SwapEvent,
+   944→  SwapTransitionCtx
+   945→>({
+   946→  name: 'Swap',
+   947→  initial: 'pending',
+   948→  transitions: swapTransitions,
+   949→})
+   950→
+   951→async function emitSwapEvent(
+   952→  tx: PrismaTransaction,
+   953→  event: SwapEvent,
+   954→  s: {
+   955→    id: string
+   956→    market: string
+   957→    mode: string
+   958→    requesterId: string
+   959→    offererId: string
+   960→    offerProfileId: string | null
+   961→    requestProfileId: string | null
+   962→    partnershipId: string | null
+   963→    state: string
+   964→    effectiveAt: Date | null
+   965→  },
+   966→  ctx: SwapTransitionCtx,
+   967→): Promise<void> {
+   968→  const base = {
+   969→    aggregateType: 'Swap' as const,
+   970→    aggregateId: s.id,
+   971→    actorId: ctx.actorId ?? null,
+   972→    partnershipId: s.partnershipId ?? null,
+   973→    metadata: ctx.correlationId ? { correlationId: ctx.correlationId } : null,
+   974→  }
+   975→  if (event === 'accept') {
+   976→    await eventBus.append(tx, {
+   977→      ...base,
+   978→      eventType: 'SwapAccepted',
+   979→      payload: {
+   980→        swapId: s.id,
+   981→        by: ctx.actorId ?? s.offererId,
+   982→        effectiveAt: s.effectiveAt
+   983→          ? s.effectiveAt.toISOString()
+   984→          : new Date().toISOString(),
+   985→      },
+   986→    })
+   987→  } else if (event === 'reject') {
+   988→    await eventBus.append(tx, {
+   989→      ...base,
+   990→      eventType: 'SwapRejected',
+   991→      payload: {
+   992→        swapId: s.id,
+   993→        by: ctx.actorId ?? s.offererId,
+   994→        reason: ctx.reason,
+   995→      },
+   996→    })
+   997→  } else if (event === 'effectuate') {
+   998→    await eventBus.append(tx, {
+   999→      ...base,
+  1000→      eventType: 'SwapEffective',
+  1001→      payload: {
+  1002→        swapId: s.id,
+  1003→        partnershipId: s.partnershipId ?? undefined,
+  1004→      },
+  1005→    })
+  1006→  }
+  1007→}
+  1008→
+  1009→export async function advanceSwap(
+  1010→  tx: MaybeTx,
+  1011→  id: string,
+  1012→  event: SwapEvent,
+  1013→  ctx: Omit<SwapTransitionCtx, 'tx'> & { tx?: PrismaTransaction } = {},
+  1014→): Promise<{
+  1015→  id: string
+  1016→  state: string
+  1017→  [k: string]: unknown
+  1018→}> {
+  1019→  return runInTx(tx, async (tx2) => {
+  1020→    const s = await tx2.swap.findUnique({ where: { id } })
+  1021→    if (!s) throw new NotFoundError('Swap', id)
+  1022→    const fullCtx: SwapTransitionCtx = { tx: tx2, ...ctx }
+  1023→    const result = await swapMachine.transition(
+  1024→      s.state as SwapState,
+  1025→      event,
+  1026→      fullCtx,
+  1027→    )
+  1028→    if (!result.changed) return s
+  1029→    const data: Record<string, unknown> = { state: result.next }
+  1030→    if (event === 'accept' && ctx.effectiveAt) {
+  1031→      data.effectiveAt =
+  1032→        ctx.effectiveAt instanceof Date
+  1033→          ? ctx.effectiveAt
+  1034→          : new Date(ctx.effectiveAt)
+  1035→    }
+  1036→    const updated = await tx2.swap.update({ where: { id }, data })
+  1037→    await emitSwapEvent(tx2, event, updated, fullCtx)
+  1038→    return updated
+  1039→  })
+  1040→}
+  1041→
+  1042→// ═════════════════════════════════════════════════════════════════════════════
+  1043→// LOTTERY
+  1044→// ═════════════════════════════════════════════════════════════════════════════
+  1045→
+  1046→export type LotteryState = 'open' | 'drawing' | 'completed' | 'cancelled'
+  1047→
+  1048→export type LotteryEvent = 'draw' | 'complete' | 'cancel'
+  1049→
+  1050→export interface LotteryTransitionCtx {
+  1051→  tx: PrismaTransaction
+  1052→  actorId?: string
+  1053→  correlationId?: string
+  1054→  /** Winner user id — required on `complete`. */
+  1055→  winnerId?: string
+  1056→  sagaId?: string
+  1057→}
+  1058→
+  1059→const lotteryTransitions: Transition<
+  1060→  LotteryState,
+  1061→  LotteryEvent,
+  1062→  LotteryTransitionCtx
+  1063→>[] = [
+  1064→  { from: ['open'], event: 'draw', to: 'drawing' },
+  1065→  {
+  1066→    from: ['drawing'],
+  1067→    event: 'complete',
+  1068→    to: 'completed',
+  1069→    guard: (ctx) =>
+  1070→      !!ctx.winnerId || 'winnerId is required to complete a lottery',
+  1071→  },
+  1072→  { from: ['open', 'drawing'], event: 'cancel', to: 'cancelled' },
+  1073→]
+  1074→
+  1075→export const lotteryMachine = defineStateMachine<
+  1076→  LotteryState,
+  1077→  LotteryEvent,
+  1078→  LotteryTransitionCtx
+  1079→>({
+  1080→  name: 'Lottery',
+  1081→  initial: 'open',
+  1082→  transitions: lotteryTransitions,
+  1083→})
+  1084→
+  1085→async function emitLotteryEvent(
+  1086→  tx: PrismaTransaction,
+  1087→  event: LotteryEvent,
+  1088→  l: {
+  1089→    id: string
+  1090→    creatorId: string
+  1091→    title: string
+  1092→    ticketPrice: number
+  1093→    maxTickets: number
+  1094→    ticketsSold: number
+  1095→    targetDuration: string
+  1096→    targetSlots: number
+  1097→    winnerId: string | null
+  1098→  },
+  1099→  ctx: LotteryTransitionCtx,
+  1100→): Promise<void> {
+  1101→  if (event === 'complete') {
+  1102→    await eventBus.append(tx, {
+  1103→      eventType: 'LotteryCompleted',
+  1104→      aggregateType: 'Lottery',
+  1105→      aggregateId: l.id,
+  1106→      actorId: ctx.actorId ?? null,
+  1107→      metadata: ctx.correlationId ? { correlationId: ctx.correlationId } : null,
+  1108→      payload: {
+  1109→        lotteryId: l.id,
+  1110→        winnerId: l.winnerId ?? ctx.winnerId ?? '',
+  1111→        totalPool: l.ticketPrice * l.ticketsSold,
+  1112→        ticketsSold: l.ticketsSold,
+  1113→      },
+  1114→    })
+  1115→  }
+  1116→}
+  1117→
+  1118→export async function advanceLottery(
+  1119→  tx: MaybeTx,
+  1120→  id: string,
+  1121→  event: LotteryEvent,
+  1122→  ctx: Omit<LotteryTransitionCtx, 'tx'> & { tx?: PrismaTransaction } = {},
+  1123→): Promise<{
+  1124→  id: string
+  1125→  state: string
+  1126→  [k: string]: unknown
+  1127→}> {
+  1128→  return runInTx(tx, async (tx2) => {
+  1129→    const l = await tx2.lottery.findUnique({ where: { id } })
+  1130→    if (!l) throw new NotFoundError('Lottery', id)
+  1131→    const fullCtx: LotteryTransitionCtx = { tx: tx2, ...ctx }
+  1132→    const result = await lotteryMachine.transition(
+  1133→      l.state as LotteryState,
+  1134→      event,
+  1135→      fullCtx,
+  1136→    )
+  1137→    if (!result.changed) return l
+  1138→    const data: Record<string, unknown> = { state: result.next }
+  1139→    if (event === 'complete' && ctx.winnerId) {
+  1140→      data.winnerId = ctx.winnerId
+  1141→    }
+  1142→    if (ctx.sagaId) {
+  1143→      data.sagaId = ctx.sagaId
+  1144→    }
+  1145→    const updated = await tx2.lottery.update({ where: { id }, data })
+  1146→    await emitLotteryEvent(tx2, event, updated, fullCtx)
+  1147→    return updated
+  1148→  })
+  1149→}
+  1150→
+  1151→// ═════════════════════════════════════════════════════════════════════════════
+  1152→// MONTHLY CYCLE
+  1153→// ═════════════════════════════════════════════════════════════════════════════
+  1154→
+  1155→export type MonthlyCycleState =
+  1156→  | 'scheduled'
+  1157→  | 'invoiced'
+  1158→  | 'paid'
+  1159→  | 'verifying'
+  1160→  | 'completed'
+  1161→  | 'failed'
+  1162→  | 'skipped'
+  1163→
+  1164→export type MonthlyCycleEvent =
+  1165→  | 'invoice'
+  1166→  | 'pay'
+  1167→  | 'begin_verify'
+  1168→  | 'complete'
+  1169→  | 'fail'
+  1170→  | 'skip'
+  1171→
+  1172→export interface MonthlyCycleTransitionCtx {
+  1173→  tx: PrismaTransaction
+  1174→  actorId?: string
+  1175→  correlationId?: string
+  1176→  paymentIntentId?: string
+  1177→  payoutReleased?: number
+  1178→  payoutLocked?: number
+  1179→  ratingAverage?: number
+  1180→  reason?: string
+  1181→}
+  1182→
+  1183→const monthlyCycleTransitions: Transition<
+  1184→  MonthlyCycleState,
+  1185→  MonthlyCycleEvent,
+  1186→  MonthlyCycleTransitionCtx
+  1187→>[] = [
+  1188→  { from: ['scheduled'], event: 'invoice', to: 'invoiced' },
+  1189→  { from: ['invoiced'], event: 'pay', to: 'paid' },
+  1190→  { from: ['paid'], event: 'begin_verify', to: 'verifying' },
+  1191→  { from: ['verifying'], event: 'complete', to: 'completed' },
+  1192→  { from: ['verifying', 'invoiced', 'paid'], event: 'fail', to: 'failed' },
+  1193→  { from: ['scheduled'], event: 'skip', to: 'skipped' },
+  1194→]
+  1195→
+  1196→export const monthlyCycleMachine = defineStateMachine<
+  1197→  MonthlyCycleState,
+  1198→  MonthlyCycleEvent,
+  1199→  MonthlyCycleTransitionCtx
+  1200→>({
+  1201→  name: 'MonthlyCycle',
+  1202→  initial: 'scheduled',
+  1203→  transitions: monthlyCycleTransitions,
+  1204→})
+  1205→
+  1206→async function emitMonthlyCycleEvent(
+  1207→  tx: PrismaTransaction,
+  1208→  event: MonthlyCycleEvent,
+  1209→  c: {
+  1210→    id: string
+  1211→    partnershipId: string
+  1212→    cycleNumber: number
+  1213→    periodEnd: Date
+  1214→    grossAmount: number
+  1215→    payoutReleased: number
+  1216→    payoutLocked: number
+  1217→    paymentIntentId: string | null
+  1218→    state: string
+  1219→  },
+  1220→  ctx: MonthlyCycleTransitionCtx,
+  1221→): Promise<void> {
+  1222→  const base = {
+  1223→    aggregateType: 'MonthlyCycle' as const,
+  1224→    aggregateId: c.id,
+  1225→    actorId: ctx.actorId ?? null,
+  1226→    partnershipId: c.partnershipId,
+  1227→    metadata: ctx.correlationId ? { correlationId: ctx.correlationId } : null,
+  1228→  }
+  1229→  if (event === 'pay') {
+  1230→    await eventBus.append(tx, {
+  1231→      ...base,
+  1232→      eventType: 'MonthlyPaymentCreated',
+  1233→      payload: {
+  1234→        partnershipId: c.partnershipId,
+  1235→        cycleId: c.id,
+  1236→        paymentIntentId: ctx.paymentIntentId ?? c.paymentIntentId ?? '',
+  1237→        amount: c.grossAmount,
+  1238→      },
+  1239→    })
+  1240→  } else if (event === 'complete') {
+  1241→    await eventBus.append(tx, {
+  1242→      ...base,
+  1243→      eventType: 'MonthlyPaymentCompleted',
+  1244→      payload: {
+  1245→        partnershipId: c.partnershipId,
+  1246→        cycleId: c.id,
+  1247→        paymentIntentId: ctx.paymentIntentId ?? c.paymentIntentId ?? '',
+  1248→        payoutReleased: ctx.payoutReleased ?? c.payoutReleased,
+  1249→        payoutLocked: ctx.payoutLocked ?? c.payoutLocked,
+  1250→      },
+  1251→    })
+  1252→  }
+  1253→}
+  1254→
+  1255→export async function advanceMonthlyCycle(
+  1256→  tx: MaybeTx,
+  1257→  id: string,
+  1258→  event: MonthlyCycleEvent,
+  1259→  ctx: Omit<MonthlyCycleTransitionCtx, 'tx'> & { tx?: PrismaTransaction } = {},
+  1260→): Promise<{
+  1261→  id: string
+  1262→  state: string
+  1263→  [k: string]: unknown
+  1264→}> {
+  1265→  return runInTx(tx, async (tx2) => {
+  1266→    const c = await tx2.monthlyCycle.findUnique({ where: { id } })
+  1267→    if (!c) throw new NotFoundError('MonthlyCycle', id)
+  1268→    const fullCtx: MonthlyCycleTransitionCtx = { tx: tx2, ...ctx }
+  1269→    const result = await monthlyCycleMachine.transition(
+  1270→      c.state as MonthlyCycleState,
+  1271→      event,
+  1272→      fullCtx,
+  1273→    )
+  1274→    if (!result.changed) return c
+  1275→    const data: Record<string, unknown> = { state: result.next }
+  1276→    if (event === 'pay' && ctx.paymentIntentId) {
+  1277→      data.paymentIntentId = ctx.paymentIntentId
+  1278→    }
+  1279→    if (event === 'complete') {
+  1280→      data.processedAt = new Date()
+  1281→      if (ctx.payoutReleased != null) data.payoutReleased = ctx.payoutReleased
+  1282→      if (ctx.payoutLocked != null) data.payoutLocked = ctx.payoutLocked
+  1283→      if (ctx.ratingAverage != null) data.ratingAverage = ctx.ratingAverage
+  1284→    }
+  1285→    if (event === 'fail' && ctx.reason) {
+  1286→      // No dedicated reason column — store in paymentIntentId? No. Skip.
+  1287→    }
+  1288→    const updated = await tx2.monthlyCycle.update({ where: { id }, data })
+  1289→    await emitMonthlyCycleEvent(tx2, event, updated, fullCtx)
+  1290→    return updated
+  1291→  })
+  1292→}
+  1293→

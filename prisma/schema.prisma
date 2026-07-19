@@ -1,5 +1,5 @@
-// Coterie — Exclusive Paid Partnerships
-// Prisma schema (SQLite)
+// Coterie — Exclusive Paid Partnerships (production schema)
+// Prisma schema (SQLite). Every financial operation is auditable & event-driven.
 
 generator client {
   provider = "prisma-client-js"
@@ -10,9 +10,26 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// AUTH, ROLES & PERMISSIONS
+// ─────────────────────────────────────────────────────────────────────────────
+
+enum Role {
+  GUEST
+  USER
+  VERIFIED_USER
+  MODERATOR
+  VERIFICATION_AGENT
+  FINANCE
+  SUPPORT
+  ADMIN
+  SUPER_ADMIN
+}
+
 model User {
   id            String   @id @default(cuid())
   email         String   @unique
+  emailVerified DateTime?
   name          String
   handle        String   @unique
   bio           String?
@@ -22,35 +39,140 @@ model User {
   lat           Float?
   lng           Float?
   interests     String   @default("[]") // JSON array
-  walletAddress String?
-  twinBalance   Float    @default(0) // fiat equivalent
+  passwordHash  String? // null for magic-link / OAuth-only accounts
+  role          Role     @default(USER)
+  status        String   @default("active") // active | suspended | locked | deleted
+  mfaEnabled    Boolean  @default(false)
+  mfaSecret     String?
+  twinBalance   Float    @default(0) // denormalized from Wallet for fast reads
   tokenCurrency String   @default("tUSD")
   isOnboarded   Boolean  @default(false)
+  walletAddress String?
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
+  lastLoginAt   DateTime?
 
+  accounts        Account[]
+  sessions        Session[]
+  devices         Device[]
+  // partnership domain
   profilesOwned      Profile[]      @relation("OwnedProfiles")
   applicationsMade   Application[]  @relation("ApplicantApplications")
   partnershipsOwned  Partnership[]  @relation("OwnerPartnerships")
   partnershipsHeld   Partnership[]  @relation("HolderPartnerships")
-  transactions       Transaction[]
-  verifications      Verification[]
+  // wallet
+  wallets            Wallet[]
+  transactions       WalletTransaction[]
+  paymentIntents     PaymentIntent[]     @relation("IntentUser")
+  // verification
+  verifications      VerificationBadge[]
+  verificationRequests VerificationRequest[]
+  verificationAppointments VerificationAppointment[] @relation("AgentAppointments")
+  // ratings
   ratingsGiven       Rating[]       @relation("RaterRatings")
   ratingsReceived    Rating[]       @relation("RateeRatings")
+  // meetings
   meetingsInitiated  Meeting[]      @relation("InitiatorMeetings")
   meetingsReceived   Meeting[]      @relation("ReceiverMeetings")
+  // swaps
   swapsRequested     Swap[]         @relation("SwapRequester")
   swapsOffered       Swap[]         @relation("SwapOfferer")
+  // lotteries
   lotteriesCreated   Lottery[]      @relation("LotteryCreator")
   tickets            LotteryTicket[]
+  // comms
   messagesSent       Message[]
   conversationsA     Conversation[] @relation("ConvUserA")
   conversationsB     Conversation[] @relation("ConvUserB")
+  notifications      Notification[]
+  notificationPrefs  NotificationPreference?
+  // audit & events
+  auditLogs          AuditLog[]
+  outboxEvents       OutboxEvent[]   @relation("OutboxActor")
+  auditRelations     AuditLogRelation[]
 }
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  user              User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  provider          String   // credentials | google | apple | github | magic
+  providerAccountId String
+  refresh_token     String?
+  access_token      String?
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@unique([provider, providerAccountId])
+  @@index([userId])
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expires      DateTime
+  ip           String?
+  userAgent    String?
+  deviceId     String?
+  createdAt    DateTime @default(now())
+  revokedAt    DateTime?
+
+  @@index([userId])
+}
+
+model Device {
+  id           String   @id @default(cuid())
+  userId       String
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  fingerprint  String
+  label        String?  // e.g. "iPhone 14"
+  platform     String?  // ios | android | web | macos | windows
+  lastSeenAt   DateTime @default(now())
+  trusted      Boolean  @default(false)
+  createdAt    DateTime @default(now())
+
+  @@unique([userId, fingerprint])
+  @@index([userId])
+}
+
+model VerificationToken {
+  identifier String
+  token      String   @unique
+  expires    DateTime
+  purpose    String   // signup | reset | magic | email_verify | mfa
+  createdAt  DateTime @default(now())
+
+  @@index([identifier])
+}
+
+model Permission {
+  id          String  @id @default(cuid())
+  key         String  @unique // e.g. "application.accept", "admin.config.edit"
+  description String
+  roles       RolePermission[]
+}
+
+model RolePermission {
+  roleId     Role
+  permissionId String
+  permission   Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, permissionId])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PROFILE & PARTNERSHIP DOMAIN
+// ─────────────────────────────────────────────────────────────────────────────
 
 model Profile {
   id              String   @id @default(cuid())
-  ownerId         String
+  ownerId         String   @unique
   owner           User     @relation("OwnedProfiles", fields: [ownerId], references: [id])
   tagline         String
   description     String
@@ -61,7 +183,7 @@ model Profile {
   yearlyPrice     Float
   maxPartners     Int      @default(20)
   activePartners  Int      @default(0)
-  minDuration     String   @default("monthly") // monthly | yearly
+  minDuration     String   @default("monthly")
   hagglingEnabled Boolean  @default(true)
   exclusivityOpen Boolean  @default(true)
   ratingAvg       Float    @default(0)
@@ -77,22 +199,61 @@ model Profile {
   lotteries    Lottery[]
 }
 
+// Application is a first-class aggregate with a state machine.
+// Draft → Submitted → Negotiating → (Accepted | Rejected | Expired | Cancelled)
 model Application {
   id             String   @id @default(cuid())
   profileId      String
   profile        Profile  @relation(fields: [profileId], references: [id])
   applicantId    String
   applicant      User     @relation("ApplicantApplications", fields: [applicantId], references: [id])
-  duration       String   @default("monthly") // monthly | yearly
+  state          String   @default("draft") // draft|submitted|negotiating|accepted|rejected|expired|cancelled
+  duration       String   @default("monthly")
   slotsRequested Int      @default(1)
   exclusiveAll   Boolean  @default(false)
   offeredPrice   Float?
   message        String?
-  status         String   @default("pending") // pending | accepted | rejected | countered
   awardedSlots   Int?
-  counterPrice   Float?
+  // negotiation
+  offers         Offer[]
+  counters       CounterOffer[]
+  // lifecycle
+  submittedAt    DateTime?
+  decidedAt      DateTime?
+  expiresAt      DateTime?
+  cancellationReason String?
+  // audit
+  idempotencyKey String?  @unique
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
+
+  partnership    Partnership?
+  outboxEvents   OutboxEvent[] @relation("OutboxApplication")
+  auditRelations AuditLogRelation[]
+
+  @@index([profileId, state])
+  @@index([applicantId])
+}
+
+model Offer {
+  id            String   @id @default(cuid())
+  applicationId String
+  application   Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  amount        Float
+  note          String?
+  by            String   // applicant | owner
+  createdAt     DateTime @default(now())
+}
+
+model CounterOffer {
+  id            String   @id @default(cuid())
+  applicationId String
+  application   Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  amount        Float
+  awardedSlots  Int?
+  note          String?
+  by            String
+  createdAt     DateTime @default(now())
 }
 
 model Partnership {
@@ -103,9 +264,12 @@ model Partnership {
   owner         User     @relation("OwnerPartnerships", fields: [ownerId], references: [id])
   holderId      String
   holder        User     @relation("HolderPartnerships", fields: [holderId], references: [id])
+  applicationId String?  @unique
+  application   Application? @relation(fields: [applicationId], references: [id])
+  state         String   @default("active") // pending_activation|active|paused|suspended|expiring|expired|terminated|renewing
   duration      String   @default("monthly")
   slots         Int      @default(1)
-  pricePaid     Float
+  pricePerCycle Float
   startDate     DateTime @default(now())
   endDate       DateTime
   active        Boolean  @default(true)
@@ -113,12 +277,112 @@ model Partnership {
   ratingGiven   Int?
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
+
+  cycles       MonthlyCycle[]
+  schedules    PaymentSchedule[]
+  meetings     Meeting[]
+  swaps        Swap[]     @relation("SwapPartnership")
+  outboxEvents OutboxEvent[] @relation("OutboxPartnership")
+  auditRelations AuditLogRelation[]
+
+  @@index([holderId, active])
+  @@index([ownerId, active])
 }
 
-model Transaction {
+// A subscription engine: each partnership has scheduled monthly cycles.
+model MonthlyCycle {
+  id            String   @id @default(cuid())
+  partnershipId String
+  partnership   Partnership @relation(fields: [partnershipId], references: [id], onDelete: Cascade)
+  cycleNumber   Int
+  periodStart   DateTime
+  periodEnd     DateTime
+  state         String   @default("scheduled") // scheduled|invoiced|paid|verifying|completed|failed|skipped
+  paymentIntentId String?
+  // revenue distribution snapshot for this cycle
+  grossAmount   Float
+  platformFee   Float
+  upkeepAmount  Float
+  reserveAmount Float
+  escrowAmount  Float
+  payoutReleased Float  @default(0)
+  payoutLocked  Float   @default(0)
+  ratingAverage Float?
+  meetingRequired Boolean @default(true)
+  meetingVerifiedAt DateTime?
+  processedAt   DateTime?
+  createdAt     DateTime @default(now())
+
+  @@unique([partnershipId, cycleNumber])
+  @@index([state, periodEnd])
+}
+
+model PaymentSchedule {
+  id            String   @id @default(cuid())
+  partnershipId String
+  partnership   Partnership @relation(fields: [partnershipId], references: [id], onDelete: Cascade)
+  scheduledFor  DateTime
+  amount        Float
+  currency      String   @default("tUSD")
+  status        String   @default("scheduled") // scheduled|processing|completed|failed
+  paymentIntentId String?
+  createdAt     DateTime @default(now())
+
+  @@index([status, scheduledFor])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// WALLET & PAYMENTS (abstracted blockchain payment provider)
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Wallet {
+  id              String   @id @default(cuid())
+  userId          String
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  currency        String   @default("tUSD") // tGHS | tUSD | tNGN | tEUR | ...
+  balance         Float    @default(0)
+  lockedBalance   Float    @default(0) // escrow / reserve held
+  providerWalletId String? // id at the payment provider
+  providerAddress String?  // public address (e.g. Stellar public key)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  transactions   WalletTransaction[]
+  ledgerEntries  LedgerEntry[]
+  deposits       DepositIntent[]
+  withdrawals    WithdrawalIntent[]
+  transfersFrom  TransferIntent[] @relation("TransferFrom")
+  transfersTo    TransferIntent[] @relation("TransferTo")
+
+  @@unique([userId, currency])
+  @@index([userId])
+}
+
+// Ledger entry — immutable, double-entry style. Every movement is auditable.
+model LedgerEntry {
+  id            String   @id @default(cuid())
+  walletId      String
+  wallet        Wallet   @relation(fields: [walletId], references: [id], onDelete: Cascade)
+  entryType     String   // debit | credit
+  amount        Float
+  currency      String
+  refType       String   // deposit | withdrawal | subscription | upkeep | payout | fee | reserve | escrow | refund | adjustment
+  refId         String?
+  intentId      String?
+  balanceAfter  Float
+  memo          String?
+  createdAt     DateTime @default(now())
+
+  @@index([walletId, createdAt])
+  @@index([refType, refId])
+}
+
+model WalletTransaction {
   id          String   @id @default(cuid())
   userId      String
   user        User     @relation(fields: [userId], references: [id])
+  walletId    String?
+  wallet      Wallet?  @relation(fields: [walletId], references: [id])
   type        String   // deposit | withdraw | subscription | upkeep | payout | fee | reserve | escrow | refund
   amount      Float
   currency    String   @default("tUSD")
@@ -126,21 +390,279 @@ model Transaction {
   description String?
   intentId    String?
   blockchainHash String?
+  ledgerEntryId String?
   createdAt   DateTime @default(now())
+
+  @@index([userId, createdAt])
+  @@index([intentId])
 }
 
-model Verification {
+// Intent-based atomic payments. Every financial flow goes through an intent.
+model PaymentIntent {
+  id            String   @id @default(cuid())
+  userId        String
+  user          User     @relation("IntentUser", fields: [userId], references: [id])
+  intentType    String   // deposit | withdrawal | subscription | payout | refund
+  status        String   @default("draft") // draft|reserved|validated|transferring|confirmed|finalized|failed|rolled_back
+  amount        Float
+  currency      String   @default("tUSD")
+  fiatMethod    String?  // stripe | paypal | flutterwave | paystack | momo | bank
+  idempotencyKey String  @unique
+  sagaId        String?
+  // provider refs
+  providerTransactionId String?
+  providerTransferId    String?
+  blockchainHash        String?
+  // sub-intents
+  depositId     String?
+  withdrawalId  String?
+  transferId    String?
+  deposit       DepositIntent?   @relation("IntentDeposit")
+  withdrawal    WithdrawalIntent? @relation("IntentWithdrawal")
+  transfer      TransferIntent?  @relation("IntentTransfer")
+  // audit
+  failureReason String?
+  metadata      String?  // JSON
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([userId, status])
+  @@index([intentType, status])
+  @@index([sagaId])
+}
+
+model DepositIntent {
+  id            String   @id @default(cuid())
+  paymentIntentId String @unique
+  paymentIntent PaymentIntent @relation("IntentDeposit", fields: [paymentIntentId], references: [id])
+  walletId      String
+  wallet        Wallet   @relation(fields: [walletId], references: [id])
+  fiatAmount    Float
+  fiatCurrency  String
+  fiatMethod    String
+  providerChargeId String?
+  tokensMinted  Float?
+  status        String   @default("pending")
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+}
+
+model WithdrawalIntent {
+  id            String   @id @default(cuid())
+  paymentIntentId String @unique
+  paymentIntent PaymentIntent @relation("IntentWithdrawal", fields: [paymentIntentId], references: [id])
+  walletId      String
+  wallet        Wallet   @relation(fields: [walletId], references: [id])
+  tokenAmount   Float
+  fiatCurrency  String
+  fiatMethod    String
+  tokensBurned  Float?
+  providerPayoutId String?
+  status        String   @default("pending")
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+}
+
+model TransferIntent {
+  id            String   @id @default(cuid())
+  paymentIntentId String @unique
+  paymentIntent PaymentIntent @relation("IntentTransfer", fields: [paymentIntentId], references: [id])
+  fromWalletId  String
+  toWalletId    String
+  fromWallet    Wallet   @relation("TransferFrom", fields: [fromWalletId], references: [id])
+  toWallet      Wallet   @relation("TransferTo", fields: [toWalletId], references: [id])
+  amount        Float
+  currency      String
+  purpose       String   // subscription | upkeep | payout | escrow | fee
+  providerTransferId String?
+  status        String   @default("pending")
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+}
+
+// Webhook events from the payment provider — idempotently processed.
+model WebhookEvent {
+  id            String   @id @default(cuid())
+  provider      String   @default("mock")
+  eventType     String
+  externalId    String   @unique // provider's event id
+  payload       String   // raw JSON
+  signature     String?
+  verified      Boolean  @default(false)
+  processed     Boolean  @default(false)
+  processedAt   DateTime?
+  processingError String?
+  receivedAt    DateTime @default(now())
+
+  @@index([provider, processed])
+  @@index([eventType])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// EVENT-DRIVEN ARCHITECTURE — Outbox + Domain Events
+// ─────────────────────────────────────────────────────────────────────────────
+
+model OutboxEvent {
+  id            String   @id @default(cuid())
+  eventType     String   // ApplicationSubmitted | ApplicationAccepted | PartnershipActivated | MonthlyPaymentCreated | MeetingVerified | RatingSubmitted | LotteryCompleted | SwapAccepted | SubscriptionRenewed | FundsLocked | FundsReleased | DepositCompleted | WithdrawalCompleted | WebhookProcessed | ...
+  aggregateType String   // Application | Partnership | Wallet | Meeting | Rating | Lottery | Swap
+  aggregateId   String
+  actorId       String?
+  actor         User?    @relation("OutboxActor", fields: [actorId], references: [id])
+  payload       String   // JSON event payload
+  metadata      String?  // JSON: correlationId, causationId, ip, userAgent, requestId
+  state         String   @default("pending") // pending | dispatched | failed | dead_letter
+  attempts      Int      @default(0)
+  lastError     String?
+  dispatchedAt  DateTime?
+  createdAt     DateTime @default(now())
+
+  // relations to aggregates for traceability
+  applicationId String?
+  application   Application? @relation("OutboxApplication", fields: [applicationId], references: [id])
+  partnershipId String?
+  partnership   Partnership? @relation("OutboxPartnership", fields: [partnershipId], references: [id])
+
+  @@index([state, createdAt])
+  @@index([aggregateType, aggregateId])
+  @@index([eventType])
+}
+
+model Saga {
+  id            String   @id @default(cuid())
+  sagaType      String   // ActivatePartnership | ProcessMonthlyPayment | ProcessDeposit | ProcessWithdrawal | CompleteLottery | AcceptSwap
+  correlationId String
+  state         String   @default("running") // running | completed | compensating | failed
+  currentStep   String?
+  steps         String   @default("[]") // JSON array of {step, status, startedAt, finishedAt, error}
+  compensationLog String? @default("[]") // JSON
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([sagaType, state])
+}
+
+model IdempotencyKey {
+  id            String   @id @default(cuid())
+  key           String   @unique
+  operation     String
+  requestHash   String?
+  response      String?  // JSON cached response
+  status        String   @default("in_progress") // in_progress | completed | failed
+  actorId       String?
+  createdAt     DateTime @default(now())
+  completedAt   DateTime?
+
+  @@index([operation, key])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// VERIFICATION SERVICES
+// ─────────────────────────────────────────────────────────────────────────────
+
+model VerificationRequest {
+  id            String   @id @default(cuid())
+  userId        String
+  user          User     @relation(fields: [userId], references: [id])
+  category      String   // std | height | weight | photography | video | appearance
+  state         String   @default("requested") // requested|scheduled|in_progress|submitted|verified|expired|rejected|cancelled
+  provider      String?  // lab name / studio / coterie-agent
+  agentId       String?
+  cost          Float
+  appointmentId String?
+  appointments  VerificationAppointment[] @relation("RequestAppointments")
+  evidence      VerificationEvidence[]
+  result        VerificationResult?
+  badge         VerificationBadge?
+  expiresAt     DateTime?
+  idempotencyKey String? @unique
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([userId, state])
+  @@index([category, state])
+}
+
+model VerificationAppointment {
+  id            String   @id @default(cuid())
+  requestId     String
+  request       VerificationRequest @relation("RequestAppointments", fields: [requestId], references: [id], onDelete: Cascade)
+  agentId       String?
+  agent         User?    @relation("AgentAppointments", fields: [agentId], references: [id])
+  scheduledAt   DateTime
+  location      String?
+  status        String   @default("scheduled") // scheduled|completed|no_show|cancelled|rescheduled
+  notes         String?
+  createdAt     DateTime @default(now())
+
+  @@index([agentId, scheduledAt])
+}
+
+model VerificationEvidence {
+  id            String   @id @default(cuid())
+  requestId     String
+  request       VerificationRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  kind          String   // lab_report | photo | video | measurement | signature
+  storageRef    String   // encrypted blob ref (never inline)
+  hash          String   // content hash for tamper detection
+  uploadedBy    String
+  privateAccess Boolean  @default(true) // medical reports always private
+  createdAt     DateTime @default(now())
+}
+
+model VerificationResult {
+  id            String   @id @default(cuid())
+  requestId     String   @unique
+  request       VerificationRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  value         String   // "Clear" | "182cm" | "8.7/10" | ...
+  rawScore      Float?
+  passed        Boolean
+  notes         String?
+  issuedBy      String
+  issuedAt      DateTime @default(now())
+}
+
+model VerificationBadge {
   id        String   @id @default(cuid())
   userId    String
-  user      User     @relation(fields: [userId], references: [id])
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  requestId String?  @unique
+  request   VerificationRequest? @relation(fields: [requestId], references: [id])
   category  String   // std | height | weight | photography | video | appearance
   status    String   @default("pending") // pending | verified | expired | rejected
-  value     String?  // e.g. "175cm", "Score 8.4"
+  value     String?
   provider  String?
   issuedAt  DateTime?
   expiresAt DateTime?
   createdAt DateTime @default(now())
+
+  @@unique([userId, category])
+  @@index([userId])
 }
+
+model VerificationProvider {
+  id          String   @id @default(cuid())
+  name        String   @unique
+  category    String
+  apiKeyRef   String?  // reference to secrets manager
+  webhookUrl  String?
+  active      Boolean  @default(true)
+  createdAt   DateTime @default(now())
+}
+
+model VerificationAgent {
+  id        String   @id @default(cuid())
+  userId    String   @unique
+  regions   String   @default("[]")
+  categories String  @default("[]")
+  active    Boolean  @default(true)
+  ratingAvg Float    @default(5)
+  createdAt DateTime @default(now())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// RATING ENGINE
+// ─────────────────────────────────────────────────────────────────────────────
 
 model Rating {
   id         String   @id @default(cuid())
@@ -152,34 +674,94 @@ model Rating {
   ratee      User     @relation("RateeRatings", fields: [rateeId], references: [id])
   role       String   // subscriber | owner
   month      String   // YYYY-MM
+  // subscriber dimensions
   politeness Int?
   honesty    Int?
   reliability Int?
   commitments Int?
+  // owner dimensions
   authenticity Int?
   communication Int?
   appointments Int?
   matching    Int?
   average    Float
+  weights    String?  // JSON of weights used at computation time
   comment    String?
+  idempotencyKey String? @unique
   createdAt  DateTime @default(now())
+
+  @@index([rateeId, role])
+  @@index([profileId, month])
 }
+
+model RatingConfig {
+  id            String  @id @default("singleton")
+  // subscriber weights (sum to 1.0)
+  wPoliteness   Float   @default(0.3)
+  wHonesty      Float   @default(0.3)
+  wReliability  Float   @default(0.2)
+  wCommitments  Float   @default(0.2)
+  // owner weights
+  wAuthenticity Float   @default(0.3)
+  wCommunication Float  @default(0.25)
+  wAppointments Float   @default(0.25)
+  wMatching     Float   @default(0.2)
+  // recommendation blend weight for ratings
+  recWeightRating Float @default(0.18)
+  updatedAt     DateTime @updatedAt
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// MEETING VERIFICATION (real architecture, platform adapters)
+// ─────────────────────────────────────────────────────────────────────────────
 
 model Meeting {
   id           String   @id @default(cuid())
   partnershipId String?
+  partnership  Partnership? @relation(fields: [partnershipId], references: [id])
+  cycleId      String?
   initiatorId  String
   initiator    User     @relation("InitiatorMeetings", fields: [initiatorId], references: [id])
   receiverId   String
   receiver     User     @relation("ReceiverMeetings", fields: [receiverId], references: [id])
-  status       String   @default("pending") // pending | in_progress | verified | failed | synced
+  state        String   @default("pending") // pending|handshaking|measuring|verified|failed|expired|syncing|synced
+  // proof fields
   distanceM    Float?
   durationSec  Int?
-  signature    String?
+  challenge    String?  // encrypted challenge
+  response     String?  // encrypted response
+  signature    String?  // cryptographic signature of the proof
+  proofHash    String?  // tamper-evident hash
+  deviceIdInitiator String?
+  deviceIdReceiver  String?
+  gpsInitiator Json?
+  gpsReceiver  Json?
+  bleRssi      Int?
+  fraudFlags   String   @default("[]") // JSON array
   verifiedAt   DateTime?
+  expiresAt    DateTime? // proofs expire
   syncedAt     DateTime?
+  failureReason String?
   createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@index([partnershipId])
+  @@index([state, createdAt])
 }
+
+model MeetingAuditLog {
+  id         String   @id @default(cuid())
+  meetingId  String
+  event      String   // created | handshake | proximity_ok | proximity_lost | duration_ok | signed | verified | sync_started | sync_completed | fraud_detected | expired
+  detail     String?  // JSON
+  createdAt  DateTime @default(now())
+
+  @@index([meetingId, createdAt])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SWAPS & LOTTERIES
+// ─────────────────────────────────────────────────────────────────────────────
 
 model Swap {
   id           String   @id @default(cuid())
@@ -191,9 +773,15 @@ model Swap {
   offerer      User     @relation("SwapOfferer", fields: [offererId], references: [id])
   offerProfileId String?
   requestProfileId String?
-  status       String   @default("pending") // pending | accepted | rejected
+  partnershipId String?
+  partnership  Partnership? @relation("SwapPartnership", fields: [partnershipId], references: [id])
+  state        String   @default("pending") // pending|accepted|rejected|expired|cancelled|effective
   effectiveAt  DateTime?
+  idempotencyKey String? @unique
   createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@index([state, market])
 }
 
 model Lottery {
@@ -209,22 +797,35 @@ model Lottery {
   ticketsSold   Int      @default(0)
   targetDuration String  @default("yearly")
   targetSlots   Int      @default(5)
-  status        String   @default("open") // open | drawing | completed
+  state         String   @default("open") // open|drawing|completed|cancelled
   drawAt        DateTime
   winnerId      String?
+  sagaId        String?
+  idempotencyKey String? @unique
   createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
   tickets       LotteryTicket[]
+  @@index([state, drawAt])
 }
 
 model LotteryTicket {
   id        String   @id @default(cuid())
   lotteryId String
-  lottery   Lottery  @relation(fields: [lotteryId], references: [id])
+  lottery   Lottery  @relation(fields: [lotteryId], references: [id], onDelete: Cascade)
   userId    String
   user      User     @relation(fields: [userId], references: [id])
   quantity  Int      @default(1)
+  paymentIntentId String?
   createdAt DateTime @default(now())
+
+  @@index([lotteryId])
+  @@index([userId])
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// COMMUNICATION
+// ─────────────────────────────────────────────────────────────────────────────
 
 model Conversation {
   id        String   @id @default(cuid())
@@ -233,6 +834,7 @@ model Conversation {
   userBId   String
   userB     User     @relation("ConvUserB", fields: [userBId], references: [id])
   partnershipId String?
+  encrypted Boolean  @default(true)
   createdAt DateTime @default(now())
   messages  Message[]
 }
@@ -240,12 +842,138 @@ model Conversation {
 model Message {
   id             String   @id @default(cuid())
   conversationId String
-  conversation   Conversation @relation(fields: [conversationId], references: [id])
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
   senderId       String
   sender         User     @relation(fields: [senderId], references: [id])
   body           String
-  kind           String   @default("text") // text | photo | video | voice | video_call
+  kind           String   @default("text") // text | photo | video | voice | video_call | system
+  storageRef     String?  // for media
+  // receipts & engagement
+  deliveredAt    DateTime?
+  readAt         DateTime?
+  editedAt       DateTime?
+  deletedAt      DateTime?
+  reactions      String   @default("{}") // JSON {userId: emoji}
+  reported       Boolean  @default(false)
+  // encryption
+  ciphertextRef  String?  // encrypted blob ref
+  keyId          String?  // rotation key id
   createdAt      DateTime @default(now())
+
+  @@index([conversationId, createdAt])
+}
+
+model TypingIndicator {
+  id             String   @id @default(cuid())
+  conversationId String
+  userId         String
+  active         Boolean  @default(false)
+  updatedAt      DateTime @updatedAt
+
+  @@unique([conversationId, userId])
+}
+
+model MessageReport {
+  id          String   @id @default(cuid())
+  messageId   String
+  reporterId  String
+  reason      String
+  detail      String?
+  state       String   @default("open") // open|reviewing|actioned|dismissed
+  createdAt   DateTime @default(now())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// NOTIFICATIONS
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Notification {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  channel   String   // in_app | push | email | sms | webhook
+  type      String   // application_accepted | meeting_verified | payout_released | ...
+  title     String
+  body      String
+  data      String?  // JSON
+  readAt    DateTime?
+  sentAt    DateTime?
+  state     String   @default("pending") // pending|sent|delivered|failed
+  createdAt DateTime @default(now())
+
+  @@index([userId, readAt])
+  @@index([state])
+}
+
+model NotificationPreference {
+  id        String   @id @default(cuid())
+  userId    String   @unique
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  inApp     Boolean  @default(true)
+  push      Boolean  @default(true)
+  email     Boolean  @default(true)
+  sms       Boolean  @default(false)
+  webhook   Boolean  @default(false)
+  webhookUrl String?
+  // category-level overrides (JSON)
+  categories String  @default("{}")
+  updatedAt DateTime @updatedAt
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ADMIN: AUDIT LOGS, FEATURE FLAGS, CONFIG
+// ─────────────────────────────────────────────────────────────────────────────
+
+model AuditLog {
+  id            String   @id @default(cuid())
+  actorId       String?
+  actor         User?    @relation(fields: [actorId], references: [id])
+  action        String   // user.suspend | application.accept | config.edit | wallet.withdraw.approve ...
+  entityType    String
+  entityId      String
+  before        String?  // JSON
+  after         String?  // JSON
+  ip            String?
+  userAgent     String?
+  requestId     String?
+  correlationId String?
+  outcome       String   @default("success") // success | failure | denied
+  reason        String?
+  createdAt     DateTime @default(now())
+
+  relations     AuditLogRelation[]
+
+  @@index([entityType, entityId])
+  @@index([actorId, createdAt])
+  @@index([action, createdAt])
+}
+
+// Polymorphic-ish relation table linking audit logs to many aggregates.
+model AuditLogRelation {
+  id          String   @id @default(cuid())
+  auditLogId  String
+  auditLog    AuditLog @relation(fields: [auditLogId], references: [id], onDelete: Cascade)
+  entityType  String
+  entityId    String
+  userId      String?
+  user        User?    @relation(fields: [userId], references: [id])
+  applicationId String?
+  application   Application? @relation(fields: [applicationId], references: [id])
+  partnershipId String?
+  partnership   Partnership? @relation(fields: [partnershipId], references: [id])
+
+  @@index([entityType, entityId])
+  @@index([auditLogId])
+}
+
+model FeatureFlag {
+  id          String   @id @default(cuid())
+  key         String   @unique
+  description String?
+  enabled     Boolean  @default(false)
+  rolloutPct  Int      @default(0)
+  config      String?  // JSON
+  updatedAt   DateTime @updatedAt
 }
 
 model AppConfig {
@@ -258,5 +986,30 @@ model AppConfig {
   escrowPct             Float    @default(15)
   ratingPayoutMap       String   @default("[{\"rating\":1,\"payout\":40},{\"rating\":2,\"payout\":50},{\"rating\":3,\"payout\":60},{\"rating\":4,\"payout\":70},{\"rating\":5,\"payout\":80}]")
   blockchain            String   @default("Stellar")
+  paymentProvider       String   @default("mock")
+  meetingMinDistanceM   Float    @default(1.0)
+  meetingMinDurationSec Int      @default(180)
+  meetingProofTtlHours  Int      @default(24)
+  recWeights            String   @default("{\"distance\":0.32,\"verification\":0.2,\"rating\":0.18,\"interests\":0.12,\"response\":0.1,\"activity\":0.08}")
   updatedAt             DateTime @updatedAt
+}
+
+model RecommendationSnapshot {
+  id          String   @id @default(cuid())
+  userId      String   @unique
+  snapshot    String   // JSON array of ranked profile ids + scores + reasons
+  engine      String   @default("weighted-v1")
+  computedAt  DateTime @default(now())
+}
+
+model ApiKey {
+  id         String   @id @default(cuid())
+  label      String
+  keyHash    String   @unique
+  scopes     String   @default("[]")
+  createdBy  String?
+  lastUsedAt DateTime?
+  expiresAt  DateTime?
+  revokedAt  DateTime?
+  createdAt  DateTime @default(now())
 }

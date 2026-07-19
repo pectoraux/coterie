@@ -1,0 +1,1596 @@
+     1→/**
+     2→ * Subscription Engine — the domain engine that owns the partnership lifecycle
+     3→ * and the monthly billing cycle.
+     4→ *
+     5→ * Responsibilities:
+     6→ *  - `createSchedule` — generate `MonthlyCycle` + `PaymentSchedule` rows for the
+     7→ *    full duration of a partnership, computing the revenue distribution
+     8→ *    (platformFee / upkeep / reserve / escrow) from `AppConfig` percentages.
+     9→ *  - `activatePartnership` — the saga entry point: accepts an Application,
+    10→ *    creates the Partnership, creates the schedule, and immediately processes
+    11→ *    cycle #1 (invoice → wallet transfer holder→owner → split into
+    12→ *    platform/upkeep/reserve/escrow).
+    13→ *  - `processCycle` — process a scheduled cycle: invoice → charge holder wallet
+    14→ *    → split → lock reserve+escrow+upkeep on owner. On insufficient funds,
+    15→ *    mark the cycle `failed` and suspend the partnership.
+    16→ *  - `renew` — extend the partnership and append new cycles.
+    17→ *  - `terminate` — end the partnership and release remaining escrow.
+    18→ *  - `applyMonthlyPayout` — release the rating-based portion of upkeep from
+    19→ *    locked → withdrawable (called by the MeetingVerified / RatingSubmitted
+    20→ *    handler).
+    21→ *  - `upgrade` / `downgrade` — adjust slots (effective on the next cycle).
+    22→ *  - `getSchedule` — read the cycle breakdown.
+    23→ *
+    24→ * Conventions:
+    25→ *  - Every mutation is wrapped in `db.$transaction`.
+    26→ *  - All money movement goes through `walletService` (never touches `Wallet`
+    27→ *    rows directly).
+    28→ *  - Outbox events are appended inside the same transaction as the state
+    29→ *    change (transactional outbox pattern).
+    30→ *  - Audit logs are written for every significant action.
+    31→ *  - Idempotent where applicable (application idempotencyKey, cycle state
+    32→ *    guards, wallet-service idempotency keys).
+    33→ *
+    34→ * NOTE on atomicity: the wallet-service methods (`transfer`, `lockFunds`,
+    35→ * `releaseFunds`) each open their own `db.$transaction` internally — they
+    36→ * cannot be nested inside another transaction. Therefore `processCycle` is
+    37→ * structured as: (1) atomic invoice transition → (2) wallet operations
+    38→ * (each idempotent via derived keys) → (3) atomic completion transition. A
+    39→ * failure between steps is recoverable because the wallet operations are
+    40→ * idempotent — a retry of `processCycle` will skip the invoiced cycle's
+    41→ * re-invoicing and replay the idempotent wallet ops.
+    42→ */
+    43→
+    44→import { db } from '@/lib/db'
+    45→import type { PrismaTransaction } from '@/lib/events/bus'
+    46→import { eventBus } from '@/lib/events/bus'
+    47→import { walletService } from '@/lib/payment/wallet-service'
+    48→import { InsufficientFundsError } from '@/lib/payment/errors'
+    49→import { auditLog } from '@/lib/audit'
+    50→
+    51→// ─────────────────────────────────────────────────────────────────────────────
+    52→// Typed errors
+    53→// ─────────────────────────────────────────────────────────────────────────────
+    54→
+    55→export interface SubscriptionErrorOptions {
+    56→  code?: string
+    57→  statusCode?: number
+    58→  details?: Record<string, unknown>
+    59→  cause?: unknown
+    60→}
+    61→
+    62→/** Base class for every subscription-engine failure. */
+    63→export class SubscriptionError extends Error {
+    64→  readonly code: string
+    65→  readonly statusCode: number
+    66→  readonly details?: Record<string, unknown>
+    67→  readonly cause?: unknown
+    68→
+    69→  constructor(message: string, opts?: SubscriptionErrorOptions) {
+    70→    super(message)
+    71→    this.name = 'SubscriptionError'
+    72→    this.code = opts?.code ?? 'SUBSCRIPTION_ERROR'
+    73→    this.statusCode = opts?.statusCode ?? 500
+    74→    this.details = opts?.details
+    75→    this.cause = opts?.cause
+    76→    Object.setPrototypeOf(this, new.target.prototype)
+    77→  }
+    78→}
+    79→
+    80→/**
+    81→ * Thrown when a partnership cannot be renewed because the holder's wallet
+    82→ * cannot cover the next cycle's gross amount.
+    83→ */
+    84→export class InsufficientFundsForRenewalError extends SubscriptionError {
+    85→  constructor(message: string, details?: Record<string, unknown>) {
+    86→    super(message, {
+    87→      code: 'INSUFFICIENT_FUNDS_FOR_RENEWAL',
+    88→      statusCode: 422,
+    89→      details,
+    90→    })
+    91→    this.name = 'InsufficientFundsForRenewalError'
+    92→  }
+    93→}
+    94→
+    95→// ─────────────────────────────────────────────────────────────────────────────
+    96→// Constants & helpers
+    97→// ─────────────────────────────────────────────────────────────────────────────
+    98→
+    99→/** Fixed id for the platform treasury user (lazily created). */
+   100→const TREASURY_USER_ID = 'treasury_system'
+   101→const TREASURY_EMAIL = 'treasury@coterie.app'
+   102→const TREASURY_HANDLE = 'treasury'
+   103→
+   104→const CURRENCY = 'tUSD'
+   105→
+   106→interface RatingPayoutRow {
+   107→  rating: number
+   108→  payout: number // percentage 0-100
+   109→}
+   110→
+   111→function addMonths(d: Date, n: number): Date {
+   112→  const x = new Date(d)
+   113→  x.setMonth(x.getMonth() + n)
+   114→  return x
+   115→}
+   116→
+   117→function monthsBetween(start: Date, end: Date): number {
+   118→  const months =
+   119→    (end.getFullYear() - start.getFullYear()) * 12 +
+   120→    (end.getMonth() - start.getMonth())
+   121→  return Math.max(1, months)
+   122→}
+   123→
+   124→function currentMonthString(d: Date = new Date()): string {
+   125→  const y = d.getFullYear()
+   126→  const m = String(d.getMonth() + 1).padStart(2, '0')
+   127→  return `${y}-${m}`
+   128→}
+   129→
+   130→function parseRatingPayoutMap(s: string | null | undefined): RatingPayoutRow[] {
+   131→  if (!s) return []
+   132→  try {
+   133→    const v = JSON.parse(s)
+   134→    if (!Array.isArray(v)) return []
+   135→    return v
+   136→      .filter(
+   137→        (r: any) => r && typeof r.rating === 'number' && typeof r.payout === 'number',
+   138→      )
+   139→      .map((r: any) => ({ rating: r.rating, payout: r.payout }))
+   140→      .sort((a: RatingPayoutRow, b: RatingPayoutRow) => a.rating - b.rating)
+   141→  } catch {
+   142→    return []
+   143→  }
+   144→}
+   145→
+   146→/**
+   147→ * Compute the payout percentage for a (possibly fractional) rating average,
+   148→ * using linear interpolation between the discrete tiers in the
+   149→ * `AppConfig.ratingPayoutMap`.
+   150→ *
+   151→ * Default tiers: 1⭐→40%, 2⭐→50%, 3⭐→60%, 4⭐→70%, 5⭐→80%.
+   152→ * For a 4.5 average, interpolates between 4 (70%) and 5 (80%) → 75%.
+   153→ */
+   154→function payoutPctForRating(map: RatingPayoutRow[], rating: number): number {
+   155→  if (map.length === 0) return 0
+   156→  const r = Math.max(0, Math.min(5, rating))
+   157→  // Below the lowest tier → floor.
+   158→  if (r <= map[0]!.rating) return map[0]!.payout
+   159→  // Above the highest tier → ceiling.
+   160→  if (r >= map[map.length - 1]!.rating) return map[map.length - 1]!.payout
+   161→  // Find the bracket [lo, hi] that contains r.
+   162→  for (let i = 0; i < map.length - 1; i++) {
+   163→    const lo = map[i]!
+   164→    const hi = map[i + 1]!
+   165→    if (r >= lo.rating && r <= hi.rating) {
+   166→      const t = (r - lo.rating) / (hi.rating - lo.rating)
+   167→      return lo.payout + t * (hi.payout - lo.payout)
+   168→    }
+   169→  }
+   170→  return map[map.length - 1]!.payout
+   171→}
+   172→
+   173→/**
+   174→ * Lazily create (or find) the platform treasury user. The treasury is the
+   175→ * sink for platform fees extracted from each cycle's gross.
+   176→ */
+   177→async function ensureTreasuryUser(): Promise<string> {
+   178→  const byId = await db.user.findUnique({ where: { id: TREASURY_USER_ID } })
+   179→  if (byId) return byId.id
+   180→  const byEmail = await db.user.findUnique({ where: { email: TREASURY_EMAIL } })
+   181→  if (byEmail) return byEmail.id
+   182→  try {
+   183→    await db.user.create({
+   184→      data: {
+   185→        id: TREASURY_USER_ID,
+   186→        email: TREASURY_EMAIL,
+   187→        name: 'Platform Treasury',
+   188→        handle: TREASURY_HANDLE,
+   189→        role: 'ADMIN',
+   190→      },
+   191→    })
+   192→    return TREASURY_USER_ID
+   193→  } catch {
+   194→    const again = await db.user.findUnique({ where: { email: TREASURY_EMAIL } })
+   195→    return again?.id ?? TREASURY_USER_ID
+   196→  }
+   197→}
+   198→
+   199→interface CycleDistribution {
+   200→  grossAmount: number
+   201→  platformFee: number
+   202→  upkeepAmount: number
+   203→  reserveAmount: number
+   204→  escrowAmount: number
+   205→}
+   206→
+   207→// ─────────────────────────────────────────────────────────────────────────────
+   208→// SubscriptionEngine
+   209→// ─────────────────────────────────────────────────────────────────────────────
+   210→
+   211→class SubscriptionEngine {
+   212→  // ─────────────────────────────────────────────────────────────────────────
+   213→  // createSchedule
+   214→  // ─────────────────────────────────────────────────────────────────────────
+   215→
+   216→  /**
+   217→   * Generate `MonthlyCycle` + `PaymentSchedule` rows for the full duration of
+   218→   * a partnership. Computes the per-cycle revenue distribution from
+   219→   * `AppConfig` percentages. Emits `MonthlyCycleCreated` per cycle.
+   220→   *
+   221→   * Idempotent: if cycles already exist for the partnership, returns them
+   222→   * without creating duplicates.
+   223→   */
+   224→  async createSchedule(
+   225→    partnershipId: string,
+   226→    tx?: PrismaTransaction,
+   227→  ): Promise<{
+   228→    cycles: Array<{
+   229→      id: string
+   230→      cycleNumber: number
+   231→      periodStart: Date
+   232→      periodEnd: Date
+   233→      grossAmount: number
+   234→      platformFee: number
+   235→      upkeepAmount: number
+   236→      reserveAmount: number
+   237→      escrowAmount: number
+   238→      state: string
+   239→    }>
+   240→  }> {
+   241→    const run = async (t: PrismaTransaction) => {
+   242→      const partnership = await t.partnership.findUnique({
+   243→        where: { id: partnershipId },
+   244→        include: { profile: true },
+   245→      })
+   246→      if (!partnership) {
+   247→        throw new SubscriptionError('Partnership not found.', {
+   248→          code: 'PARTNERSHIP_NOT_FOUND',
+   249→          statusCode: 404,
+   250→          details: { partnershipId },
+   251→        })
+   252→      }
+   253→
+   254→      // Idempotency: return existing cycles if already created.
+   255→      const existing = await t.monthlyCycle.findMany({
+   256→        where: { partnershipId },
+   257→        orderBy: { cycleNumber: 'asc' },
+   258→      })
+   259→      if (existing.length > 0) {
+   260→        return {
+   261→          cycles: existing.map((c) => ({
+   262→            id: c.id,
+   263→            cycleNumber: c.cycleNumber,
+   264→            periodStart: c.periodStart,
+   265→            periodEnd: c.periodEnd,
+   266→            grossAmount: c.grossAmount,
+   267→            platformFee: c.platformFee,
+   268→            upkeepAmount: c.upkeepAmount,
+   269→            reserveAmount: c.reserveAmount,
+   270→            escrowAmount: c.escrowAmount,
+   271→            state: c.state,
+   272→          })),
+   273→        }
+   274→      }
+   275→
+   276→      const config = await t.appConfig.findUnique({ where: { id: 'singleton' } })
+   277→      const platformFeePct = config?.platformFeePct ?? 10
+   278→      const upkeepPct = config?.upkeepPct ?? 60
+   279→      const reservePct = config?.reservePct ?? 15
+   280→      const escrowPct = config?.escrowPct ?? 15
+   281→
+   282→      const start = partnership.startDate
+   283→      const end = partnership.endDate
+   284→      const totalCycles =
+   285→        partnership.duration === 'yearly'
+   286→          ? 12
+   287→          : monthsBetween(start, end)
+   288→
+   289→      const slots = partnership.slots
+   290→      const monthlyGross =
+   291→        partnership.duration === 'yearly'
+   292→          ? ((partnership.profile?.yearlyPrice ?? 0) * slots) / 12
+   293→          : partnership.pricePerCycle * slots
+   294→
+   295→      const dist: CycleDistribution = {
+   296→        grossAmount: monthlyGross,
+   297→        platformFee: (monthlyGross * platformFeePct) / 100,
+   298→        upkeepAmount: (monthlyGross * upkeepPct) / 100,
+   299→        reserveAmount: (monthlyGross * reservePct) / 100,
+   300→        escrowAmount: (monthlyGross * escrowPct) / 100,
+   301→      }
+   302→
+   303→      const cycles: Array<{
+   304→        id: string
+   305→        cycleNumber: number
+   306→        periodStart: Date
+   307→        periodEnd: Date
+   308→        grossAmount: number
+   309→        platformFee: number
+   310→        upkeepAmount: number
+   311→        reserveAmount: number
+   312→        escrowAmount: number
+   313→        state: string
+   314→      }> = []
+   315→
+   316→      for (let i = 1; i <= totalCycles; i++) {
+   317→        const periodStart = addMonths(start, i - 1)
+   318→        const periodEnd = addMonths(start, i)
+   319→        const cycle = await t.monthlyCycle.create({
+   320→          data: {
+   321→            partnershipId,
+   322→            cycleNumber: i,
+   323→            periodStart,
+   324→            periodEnd,
+   325→            state: 'scheduled',
+   326→            grossAmount: dist.grossAmount,
+   327→            platformFee: dist.platformFee,
+   328→            upkeepAmount: dist.upkeepAmount,
+   329→            reserveAmount: dist.reserveAmount,
+   330→            escrowAmount: dist.escrowAmount,
+   331→            meetingRequired: true,
+   332→          },
+   333→        })
+   334→
+   335→        await t.paymentSchedule.create({
+   336→          data: {
+   337→            partnershipId,
+   338→            scheduledFor: periodStart,
+   339→            amount: dist.grossAmount,
+   340→            currency: CURRENCY,
+   341→            status: 'scheduled',
+   342→          },
+   343→        })
+   344→
+   345→        cycles.push({
+   346→          id: cycle.id,
+   347→          cycleNumber: i,
+   348→          periodStart,
+   349→          periodEnd,
+   350→          grossAmount: dist.grossAmount,
+   351→          platformFee: dist.platformFee,
+   352→          upkeepAmount: dist.upkeepAmount,
+   353→          reserveAmount: dist.reserveAmount,
+   354→          escrowAmount: dist.escrowAmount,
+   355→          state: cycle.state,
+   356→        })
+   357→
+   358→        await eventBus.append(t, {
+   359→          eventType: 'MonthlyCycleCreated',
+   360→          aggregateType: 'MonthlyCycle',
+   361→          aggregateId: cycle.id,
+   362→          actorId: null,
+   363→          payload: {
+   364→            partnershipId,
+   365→            cycleId: cycle.id,
+   366→            cycleNumber: i,
+   367→            periodEnd: periodEnd.toISOString(),
+   368→            grossAmount: dist.grossAmount,
+   369→          },
+   370→          partnershipId,
+   371→        })
+   372→      }
+   373→
+   374→      return { cycles }
+   375→    }
+   376→
+   377→    return tx ? run(tx) : db.$transaction(run)
+   378→  }
+   379→
+   380→  // ─────────────────────────────────────────────────────────────────────────
+   381→  // activatePartnership
+   382→  // ─────────────────────────────────────────────────────────────────────────
+   383→
+   384→  /**
+   385→   * The partnership-activation saga. Inside a transaction:
+   386→   *  - advance Application → `accepted`,
+   387→   *  - create the Partnership (`pending_activation` → `active`),
+   388→   *  - increment `profile.activePartners`,
+   389→   *  - create the full schedule (`createSchedule`),
+   390→   *  - emit `PartnershipActivated` + `MonthlyCycleCreated` per cycle.
+   391→   *
+   392→   * After the transaction commits, immediately process cycle #1 (invoice →
+   393→   * wallet transfer holder→owner → split into platform/upkeep/reserve/escrow).
+   394→   *
+   395→   * Idempotent on the application: if a partnership already exists for this
+   396→   * application, returns it with the first cycle (and re-processes cycle #1
+   397→   * if it hasn't been paid yet).
+   398→   */
+   399→  async activatePartnership(
+   400→    applicationId: string,
+   401→    actorId: string,
+   402→    tx?: PrismaTransaction,
+   403→  ): Promise<{
+   404→    partnership: {
+   405→      id: string
+   406→      ownerId: string
+   407→      holderId: string
+   408→      profileId: string
+   409→      state: string
+   410→      duration: string
+   411→      slots: number
+   412→      pricePerCycle: number
+   413→      startDate: Date
+   414→      endDate: Date
+   415→    }
+   416→    firstCycle: {
+   417→      id: string
+   418→      cycleNumber: number
+   419→      state: string
+   420→      grossAmount: number
+   421→    } | null
+   422→    /** Present only if cycle #1 processing failed (e.g. insufficient funds). */
+   423→    cycleError: { message: string; name: string } | null
+   424→  }> {
+   425→    // Step 1 — accept application + create partnership + schedule (atomic).
+   426→    const step1 = async (t: PrismaTransaction) => {
+   427→      // Idempotency: a partnership may already exist for this application.
+   428→      const existingPartnership = await t.partnership.findUnique({
+   429→        where: { applicationId },
+   430→      })
+   431→      if (existingPartnership) {
+   432→        const firstCycle = await t.monthlyCycle.findFirst({
+   433→          where: { partnershipId: existingPartnership.id },
+   434→          orderBy: { cycleNumber: 'asc' },
+   435→        })
+   436→        return {
+   437→          partnership: existingPartnership,
+   438→          firstCycle,
+   439→          alreadyExisted: true,
+   440→        }
+   441→      }
+   442→
+   443→      const app = await t.application.findUnique({
+   444→        where: { id: applicationId },
+   445→        include: { profile: true },
+   446→      })
+   447→      if (!app) {
+   448→        throw new SubscriptionError('Application not found.', {
+   449→          code: 'APPLICATION_NOT_FOUND',
+   450→          statusCode: 404,
+   451→          details: { applicationId },
+   452→        })
+   453→      }
+   454→      if (app.state === 'accepted' || app.state === 'rejected') {
+   455→        throw new SubscriptionError(
+   456→          `Application is already ${app.state}; cannot activate.`,
+   457→          {
+   458→            code: 'APPLICATION_ALREADY_DECIDED',
+   459→            statusCode: 409,
+   460→            details: { applicationId, state: app.state },
+   461→          },
+   462→        )
+   463→      }
+   464→
+   465→      // Advance application → accepted.
+   466→      await t.application.update({
+   467→        where: { id: applicationId },
+   468→        data: { state: 'accepted', decidedAt: new Date() },
+   469→      })
+   470→
+   471→      const slots = app.awardedSlots ?? app.slotsRequested ?? 1
+   472→      const pricePerCycle =
+   473→        app.offeredPrice ??
+   474→        (app.duration === 'yearly'
+   475→          ? app.profile?.yearlyPrice ?? 0
+   476→          : app.profile?.monthlyPrice ?? 0)
+   477→      const startDate = new Date()
+   478→      const months = app.duration === 'yearly' ? 12 : 1
+   479→      const endDate = addMonths(startDate, months)
+   480→
+   481→      // Create partnership in `pending_activation`, then transition to `active`.
+   482→      const created = await t.partnership.create({
+   483→        data: {
+   484→          profileId: app.profileId,
+   485→          ownerId: app.profile!.ownerId,
+   486→          holderId: app.applicantId,
+   487→          applicationId: app.id,
+   488→          state: 'pending_activation',
+   489→          duration: app.duration,
+   490→          slots,
+   491→          pricePerCycle,
+   492→          startDate,
+   493→          endDate,
+   494→          active: false,
+   495→        },
+   496→      })
+   497→
+   498→      const partnership = await t.partnership.update({
+   499→        where: { id: created.id },
+   500→        data: { state: 'active', active: true },
+   501→      })
+   502→
+   503→      // Increment profile.activePartners.
+   504→      await t.profile.update({
+   505→        where: { id: app.profileId },
+   506→        data: { activePartners: { increment: 1 } },
+   507→      })
+   508→
+   509→      // Create the full schedule.
+   510→      const schedule = await this.createSchedule(partnership.id, t)
+   511→
+   512→      // Emit PartnershipActivated.
+   513→      await eventBus.append(t, {
+   514→        eventType: 'PartnershipActivated',
+   515→        aggregateType: 'Partnership',
+   516→        aggregateId: partnership.id,
+   517→        actorId,
+   518→        payload: {
+   519→          partnershipId: partnership.id,
+   520→          ownerId: partnership.ownerId,
+   521→          holderId: partnership.holderId,
+   522→          profileId: partnership.profileId,
+   523→          duration: partnership.duration,
+   524→          slots: partnership.slots,
+   525→          pricePerCycle: partnership.pricePerCycle,
+   526→          startDate: partnership.startDate.toISOString(),
+   527→          endDate: partnership.endDate.toISOString(),
+   528→        },
+   529→        partnershipId: partnership.id,
+   530→        applicationId,
+   531→      })
+   532→
+   533→      await auditLog({
+   534→        action: 'partnership.activate',
+   535→        entityType: 'Partnership',
+   536→        entityId: partnership.id,
+   537→        actorId,
+   538→        after: {
+   539→          applicationId,
+   540→          partnershipId: partnership.id,
+   541→          state: 'active',
+   542→          slots,
+   543→          pricePerCycle,
+   544→          duration: partnership.duration,
+   545→        },
+   546→        tx: t,
+   547→      })
+   548→
+   549→      return {
+   550→        partnership,
+   551→        firstCycle: schedule.cycles[0] ?? null,
+   552→        alreadyExisted: false,
+   553→      }
+   554→    }
+   555→
+   556→    const result = tx ? await step1(tx) : await db.$transaction(step1)
+   557→
+   558→    // Step 2 — process cycle #1 (wallet operations, each in its own tx).
+   559→    // Only when not inside a caller-supplied transaction: the wallet-service
+   560→    // opens its own transactions and needs the cycle row to be committed &
+   561→    // visible.
+   562→    let cycle1Error: Error | null = null
+   563→    if (result.firstCycle && !tx) {
+   564→      try {
+   565→        await this.processCycle(result.firstCycle.id, actorId)
+   566→      } catch (err) {
+   567→        // Cycle #1 processing failure (e.g. insufficient funds) does not
+   568→        // unwind the partnership activation — the partnership exists, but
+   569→        // cycle #1 may be `failed` and the partnership may be `suspended`
+   570→        // (set by `processCycle`). We capture the error and re-fetch the
+   571→        // current state so the returned `{ partnership, firstCycle }` is
+   572→        // accurate; the caller can inspect `firstCycle.state` / re-throw.
+   573→        cycle1Error = err instanceof Error ? err : new Error(String(err))
+   574→      }
+   575→    }
+   576→
+   577→    // Re-fetch the current state (processCycle may have suspended the
+   578→    // partnership or marked the cycle failed).
+   579→    const current = await db.partnership.findUnique({
+   580→      where: { id: result.partnership.id },
+   581→    })
+   582→    const currentCycle = result.firstCycle
+   583→      ? await db.monthlyCycle.findUnique({
+   584→          where: { id: result.firstCycle.id },
+   585→          select: { id: true, cycleNumber: true, state: true, grossAmount: true },
+   586→        })
+   587→      : null
+   588→
+   589→    return {
+   590→      partnership: {
+   591→        id: (current ?? result.partnership).id,
+   592→        ownerId: (current ?? result.partnership).ownerId,
+   593→        holderId: (current ?? result.partnership).holderId,
+   594→        profileId: (current ?? result.partnership).profileId,
+   595→        state: current?.state ?? result.partnership.state,
+   596→        duration: (current ?? result.partnership).duration,
+   597→        slots: (current ?? result.partnership).slots,
+   598→        pricePerCycle: (current ?? result.partnership).pricePerCycle,
+   599→        startDate: (current ?? result.partnership).startDate,
+   600→        endDate: (current ?? result.partnership).endDate,
+   601→      },
+   602→      firstCycle: currentCycle
+   603→        ? {
+   604→            id: currentCycle.id,
+   605→            cycleNumber: currentCycle.cycleNumber,
+   606→            state: currentCycle.state,
+   607→            grossAmount: currentCycle.grossAmount,
+   608→          }
+   609→        : null,
+   610→      cycleError: cycle1Error
+   611→        ? {
+   612→            message: cycle1Error.message,
+   613→            name: cycle1Error.name,
+   614→          }
+   615→        : null,
+   616→    }
+   617→  }
+   618→
+   619→  // ─────────────────────────────────────────────────────────────────────────
+   620→  // processCycle
+   621→  // ─────────────────────────────────────────────────────────────────────────
+   622→
+   623→  /**
+   624→   * Process a scheduled cycle: invoice → charge holder wallet (transfer to
+   625→   * owner + platform fee to treasury + reserve/escrow/upkeep locked on owner)
+   626→   * → mark paid. If the holder has insufficient funds, mark the cycle
+   627→   * `failed`, emit `MonthlyPaymentFailed`, and suspend the partnership.
+   628→   *
+   629→   * Atomicity: the invoice transition and the completion transition are each
+   630→   * wrapped in `db.$transaction`; the wallet operations in between are each
+   631→   * idempotent (derived keys) and run in their own transactions. A failure
+   632→   * between steps is recoverable by re-invoking `processCycle`.
+   633→   */
+   634→  async processCycle(
+   635→    cycleId: string,
+   636→    actorId?: string,
+   637→  ): Promise<{
+   638→    cycleId: string
+   639→    state: string
+   640→    paymentIntentId?: string
+   641→  }> {
+   642→    // Step 1 — invoice transition (atomic).
+   643→    const invoiced = await db.$transaction(async (t) => {
+   644→      const cycle = await t.monthlyCycle.findUnique({
+   645→        where: { id: cycleId },
+   646→        include: { partnership: true },
+   647→      })
+   648→      if (!cycle || !cycle.partnership) {
+   649→        throw new SubscriptionError('Cycle not found.', {
+   650→          code: 'CYCLE_NOT_FOUND',
+   651→          statusCode: 404,
+   652→          details: { cycleId },
+   653→        })
+   654→      }
+   655→
+   656→      // Idempotency: already paid/completed → no-op.
+   657→      if (cycle.state === 'paid' || cycle.state === 'completed') {
+   658→        return { cycle, partnership: cycle.partnership, skip: true }
+   659→      }
+   660→      // If already invoiced, proceed to wallet ops (retry path).
+   661→      if (cycle.state !== 'invoiced') {
+   662→        await t.monthlyCycle.update({
+   663→          where: { id: cycleId },
+   664→          data: { state: 'invoiced' },
+   665→        })
+   666→        await eventBus.append(t, {
+   667→          eventType: 'MonthlyPaymentCreated',
+   668→          aggregateType: 'MonthlyPayment',
+   669→          aggregateId: cycleId,
+   670→          actorId: actorId ?? null,
+   671→          payload: {
+   672→            partnershipId: cycle.partnershipId,
+   673→            cycleId,
+   674→            paymentIntentId: '',
+   675→            amount: cycle.grossAmount,
+   676→          },
+   677→          partnershipId: cycle.partnershipId,
+   678→        })
+   679→      }
+   680→      return { cycle, partnership: cycle.partnership, skip: false }
+   681→    })
+   682→
+   683→    if (invoiced.skip) {
+   684→      return { cycleId, state: invoiced.cycle.state }
+   685→    }
+   686→
+   687→    const { cycle, partnership } = invoiced
+   688→
+   689→    // Step 2 — wallet operations (each idempotent, each its own tx).
+   690→    try {
+   691→      const treasuryId = await ensureTreasuryUser()
+   692→
+   693→      // (a) Transfer the full gross from holder → owner.
+   694→      const transferResult = await walletService.transfer(
+   695→        partnership.holderId,
+   696→        partnership.ownerId,
+   697→        cycle.grossAmount,
+   698→        CURRENCY,
+   699→        'subscription',
+   700→        `sub:${cycle.id}:transfer`,
+   701→        actorId,
+   702→      )
+   703→
+   704→      // (b) Move the platform fee from owner → treasury.
+   705→      if (cycle.platformFee > 0) {
+   706→        await walletService.transfer(
+   707→          partnership.ownerId,
+   708→          treasuryId,
+   709→          cycle.platformFee,
+   710→          CURRENCY,
+   711→          'fee',
+   712→          `sub:${cycle.id}:fee`,
+   713→          actorId,
+   714→        )
+   715→      }
+   716→
+   717→      // (c) Lock upkeep on owner (pending the monthly rating → released by
+   718→      //     `applyMonthlyPayout`). The task description mentions
+   719→      //     `walletService.creditUpkeep` for crediting upkeep to the owner;
+   720→      //     functionally `lockFunds` allocates the upkeep to the owner's
+   721→      //     wallet as locked, and `applyMonthlyPayout` will release the
+   722→      //     rated portion via `releaseFunds` (which moves locked → free,
+   723→      //     emitting `FundsReleased`). `creditUpkeep` mints new tokens
+   724→      //     (unbalanced for this flow) and is reserved for platform-held
+   725→      //     payouts in other flows.
+   726→      if (cycle.upkeepAmount > 0) {
+   727→        await walletService.lockFunds(
+   728→          partnership.ownerId,
+   729→          cycle.upkeepAmount,
+   730→          CURRENCY,
+   731→          'upkeep',
+   732→          cycle.id,
+   733→        )
+   734→      }
+   735→
+   736→      // (d) Lock reserve on owner.
+   737→      if (cycle.reserveAmount > 0) {
+   738→        await walletService.lockFunds(
+   739→          partnership.ownerId,
+   740→          cycle.reserveAmount,
+   741→          CURRENCY,
+   742→          'reserve',
+   743→          cycle.id,
+   744→        )
+   745→      }
+   746→
+   747→      // (e) Lock escrow on owner.
+   748→      if (cycle.escrowAmount > 0) {
+   749→        await walletService.lockFunds(
+   750→          partnership.ownerId,
+   751→          cycle.escrowAmount,
+   752→          CURRENCY,
+   753→          'escrow',
+   754→          cycle.id,
+   755→        )
+   756→      }
+   757→
+   758→      // Step 3 — completion transition (atomic).
+   759→      await db.$transaction(async (t) => {
+   760→        await t.monthlyCycle.update({
+   761→          where: { id: cycleId },
+   762→          data: {
+   763→            state: 'paid',
+   764→            processedAt: new Date(),
+   765→            paymentIntentId: transferResult.intentId,
+   766→            payoutReleased: 0,
+   767→            payoutLocked: cycle.upkeepAmount,
+   768→          },
+   769→        })
+   770→        await eventBus.append(t, {
+   771→          eventType: 'MonthlyPaymentCompleted',
+   772→          aggregateType: 'MonthlyPayment',
+   773→          aggregateId: cycleId,
+   774→          actorId: actorId ?? null,
+   775→          payload: {
+   776→            partnershipId: partnership.id,
+   777→            cycleId,
+   778→            paymentIntentId: transferResult.intentId,
+   779→            payoutReleased: 0,
+   780→            payoutLocked: cycle.upkeepAmount,
+   781→          },
+   782→          partnershipId: partnership.id,
+   783→        })
+   784→        await auditLog({
+   785→          action: 'subscription.cycle.processed',
+   786→          entityType: 'MonthlyCycle',
+   787→          entityId: cycleId,
+   788→          actorId: actorId ?? null,
+   789→          after: {
+   790→            state: 'paid',
+   791→            grossAmount: cycle.grossAmount,
+   792→            paymentIntentId: transferResult.intentId,
+   793→          },
+   794→          tx: t,
+   795→        })
+   796→      })
+   797→
+   798→      return { cycleId, state: 'paid', paymentIntentId: transferResult.intentId }
+   799→    } catch (err) {
+   800→      // Failure path — mark cycle failed + suspend partnership (atomic).
+   801→      if (err instanceof InsufficientFundsError) {
+   802→        await db.$transaction(async (t) => {
+   803→          await t.monthlyCycle.update({
+   804→            where: { id: cycleId },
+   805→            data: { state: 'failed', processedAt: new Date() },
+   806→          })
+   807→          await t.partnership.update({
+   808→            where: { id: partnership.id },
+   809→            data: { state: 'suspended', active: false },
+   810→          })
+   811→          await eventBus.append(t, {
+   812→            eventType: 'MonthlyPaymentFailed',
+   813→            aggregateType: 'MonthlyPayment',
+   814→            aggregateId: cycleId,
+   815→            actorId: actorId ?? null,
+   816→            payload: {
+   817→              partnershipId: partnership.id,
+   818→              cycleId,
+   819→              reason: 'insufficient_funds',
+   820→              error: err.message,
+   821→            },
+   822→            partnershipId: partnership.id,
+   823→          })
+   824→          await eventBus.append(t, {
+   825→            eventType: 'PartnershipSuspended',
+   826→            aggregateType: 'Partnership',
+   827→            aggregateId: partnership.id,
+   828→            actorId: actorId ?? null,
+   829→            payload: {
+   830→              partnershipId: partnership.id,
+   831→              reason: 'insufficient_funds_for_cycle',
+   832→            },
+   833→            partnershipId: partnership.id,
+   834→          })
+   835→          await auditLog({
+   836→            action: 'subscription.cycle.failed',
+   837→            entityType: 'MonthlyCycle',
+   838→            entityId: cycleId,
+   839→            actorId: actorId ?? null,
+   840→            outcome: 'failure',
+   841→            reason: `insufficient_funds: ${err.message}`,
+   842→            after: { state: 'failed', partnershipState: 'suspended' },
+   843→            tx: t,
+   844→          })
+   845→        })
+   846→        throw new SubscriptionError(
+   847→          `Cycle ${cycleId} failed: holder has insufficient funds.`,
+   848→          {
+   849→            code: 'CYCLE_INSUFFICIENT_FUNDS',
+   850→            statusCode: 422,
+   851→            details: { cycleId, partnershipId: partnership.id },
+   852→            cause: err,
+   853→          },
+   854→        )
+   855→      }
+   856→      // Non-insufficient-funds error — re-throw (cycle stays `invoiced`,
+   857→      // retryable).
+   858→      throw err instanceof SubscriptionError
+   859→        ? err
+   860→        : new SubscriptionError(
+   861→            `Cycle ${cycleId} processing failed: ${
+   862→              err instanceof Error ? err.message : String(err)
+   863→            }`,
+   864→            {
+   865→              code: 'CYCLE_PROCESSING_ERROR',
+   866→              statusCode: 500,
+   867→              details: { cycleId },
+   868→              cause: err,
+   869→            },
+   870→          )
+   871→    }
+   872→  }
+   873→
+   874→  // ─────────────────────────────────────────────────────────────────────────
+   875→  // renew
+   876→  // ─────────────────────────────────────────────────────────────────────────
+   877→
+   878→  /**
+   879→   * Renew a partnership: advance `renewing` → `active`, extend `endDate`,
+   880→   * append new `MonthlyCycle` rows continuing the cycle-number sequence, and
+   881→   * process the first new cycle. Emits `SubscriptionRenewed`.
+   882→   *
+   883→   * If the holder's wallet cannot cover the first new cycle's gross, throws
+   884→   * `InsufficientFundsForRenewalError` and leaves the partnership in its
+   885→   * current state (no extension).
+   886→   */
+   887→  async renew(
+   888→    partnershipId: string,
+   889→    actorId?: string,
+   890→  ): Promise<{
+   891→    partnershipId: string
+   892→    newEndDate: Date
+   893→    newCycles: Array<{ id: string; cycleNumber: number; state: string }>
+   894→  }> {
+   895→    // Pre-check: holder must have enough free balance for the next cycle.
+   896→    const partnership0 = await db.partnership.findUnique({
+   897→      where: { id: partnershipId },
+   898→      include: { profile: true, cycles: { orderBy: { cycleNumber: 'desc' }, take: 1 } },
+   899→    })
+   900→    if (!partnership0) {
+   901→      throw new SubscriptionError('Partnership not found.', {
+   902→        code: 'PARTNERSHIP_NOT_FOUND',
+   903→        statusCode: 404,
+   904→        details: { partnershipId },
+   905→      })
+   906→    }
+   907→    if (
+   908→      partnership0.state === 'terminated' ||
+   909→      partnership0.state === 'suspended'
+   910→    ) {
+   911→      throw new SubscriptionError(
+   912→        `Cannot renew a partnership in state '${partnership0.state}'.`,
+   913→        {
+   914→          code: 'PARTNERSHIP_NOT_RENEWABLE',
+   915→          statusCode: 409,
+   916→          details: { partnershipId, state: partnership0.state },
+   917→        },
+   918→      )
+   919→    }
+   920→
+   921→    const slots = partnership0.slots
+   922→    const monthlyGross =
+   923→      partnership0.duration === 'yearly'
+   924→        ? ((partnership0.profile?.yearlyPrice ?? 0) * slots) / 12
+   925→        : partnership0.pricePerCycle * slots
+   926→
+   927→    const balance = await walletService.getBalance(partnership0.holderId, CURRENCY)
+   928→    if (balance.balance < monthlyGross) {
+   929→      throw new InsufficientFundsForRenewalError(
+   930→        `Holder has insufficient free balance for renewal: have ${balance.balance} ${CURRENCY}, need ${monthlyGross}.`,
+   931→        {
+   932→          partnershipId,
+   933→          holderId: partnership0.holderId,
+   934→          available: balance.balance,
+   935→          required: monthlyGross,
+   936→        },
+   937→      )
+   938→    }
+   939→
+   940→    const extensionMonths = partnership0.duration === 'yearly' ? 12 : 1
+   941→    const newEndDate = addMonths(partnership0.endDate, extensionMonths)
+   942→    const lastCycleNumber = partnership0.cycles[0]?.cycleNumber ?? 0
+   943→    const startCycleNumber = lastCycleNumber + 1
+   944→
+   945→    // Atomic: transition state + extend endDate + append new cycles + emit.
+   946→    const result = await db.$transaction(async (t) => {
+   947→      // Mark renewing.
+   948→      await t.partnership.update({
+   949→        where: { id: partnershipId },
+   950→        data: { state: 'renewing' },
+   951→      })
+   952→
+   953→      const config = await t.appConfig.findUnique({ where: { id: 'singleton' } })
+   954→      const platformFeePct = config?.platformFeePct ?? 10
+   955→      const upkeepPct = config?.upkeepPct ?? 60
+   956→      const reservePct = config?.reservePct ?? 15
+   957→      const escrowPct = config?.escrowPct ?? 15
+   958→
+   959→      const dist: CycleDistribution = {
+   960→        grossAmount: monthlyGross,
+   961→        platformFee: (monthlyGross * platformFeePct) / 100,
+   962→        upkeepAmount: (monthlyGross * upkeepPct) / 100,
+   963→        reserveAmount: (monthlyGross * reservePct) / 100,
+   964→        escrowAmount: (monthlyGross * escrowPct) / 100,
+   965→      }
+   966→
+   967→      const newCycles: Array<{
+   968→        id: string
+   969→        cycleNumber: number
+   970→        state: string
+   971→      }> = []
+   972→
+   973→      const baseDate = partnership0.endDate
+   974→      for (let i = 0; i < extensionMonths; i++) {
+   975→        const cycleNumber = startCycleNumber + i
+   976→        const periodStart = addMonths(baseDate, i)
+   977→        const periodEnd = addMonths(baseDate, i + 1)
+   978→        const cycle = await t.monthlyCycle.create({
+   979→          data: {
+   980→            partnershipId,
+   981→            cycleNumber,
+   982→            periodStart,
+   983→            periodEnd,
+   984→            state: 'scheduled',
+   985→            grossAmount: dist.grossAmount,
+   986→            platformFee: dist.platformFee,
+   987→            upkeepAmount: dist.upkeepAmount,
+   988→            reserveAmount: dist.reserveAmount,
+   989→            escrowAmount: dist.escrowAmount,
+   990→            meetingRequired: true,
+   991→          },
+   992→        })
+   993→        await t.paymentSchedule.create({
+   994→          data: {
+   995→            partnershipId,
+   996→            scheduledFor: periodStart,
+   997→            amount: dist.grossAmount,
+   998→            currency: CURRENCY,
+   999→            status: 'scheduled',
+  1000→          },
+  1001→        })
+  1002→        newCycles.push({ id: cycle.id, cycleNumber, state: cycle.state })
+  1003→        await eventBus.append(t, {
+  1004→          eventType: 'MonthlyCycleCreated',
+  1005→          aggregateType: 'MonthlyCycle',
+  1006→          aggregateId: cycle.id,
+  1007→          actorId: actorId ?? null,
+  1008→          payload: {
+  1009→            partnershipId,
+  1010→            cycleId: cycle.id,
+  1011→            cycleNumber,
+  1012→            periodEnd: periodEnd.toISOString(),
+  1013→            grossAmount: dist.grossAmount,
+  1014→          },
+  1015→          partnershipId,
+  1016→        })
+  1017→      }
+  1018→
+  1019→      // Transition back to active + extend endDate.
+  1020→      const updated = await t.partnership.update({
+  1021→        where: { id: partnershipId },
+  1022→        data: { state: 'active', active: true, endDate: newEndDate },
+  1023→      })
+  1024→
+  1025→      await eventBus.append(t, {
+  1026→        eventType: 'SubscriptionRenewed',
+  1027→        aggregateType: 'Partnership',
+  1028→        aggregateId: partnershipId,
+  1029→        actorId: actorId ?? null,
+  1030→        payload: {
+  1031→          partnershipId,
+  1032→          newEndDate: newEndDate.toISOString(),
+  1033→        },
+  1034→        partnershipId,
+  1035→      })
+  1036→
+  1037→      await auditLog({
+  1038→        action: 'partnership.renew',
+  1039→        entityType: 'Partnership',
+  1040→        entityId: partnershipId,
+  1041→        actorId: actorId ?? null,
+  1042→        before: { endDate: partnership0.endDate.toISOString(), state: partnership0.state },
+  1043→        after: { endDate: newEndDate.toISOString(), state: 'active', newCycles: extensionMonths },
+  1044→        tx: t,
+  1045→      })
+  1046→
+  1047→      return { updated, newCycles }
+  1048→    })
+  1049→
+  1050→    // Process the first new cycle (outside the tx — wallet ops).
+  1051→    if (result.newCycles[0]) {
+  1052→      try {
+  1053→        await this.processCycle(result.newCycles[0].id, actorId)
+  1054→      } catch {
+  1055→        // The renewal itself succeeded; the first cycle's processing failure
+  1056→        // is non-fatal (the cycle is marked `failed` and the partnership may
+  1057→        // be suspended by `processCycle`).
+  1058→      }
+  1059→    }
+  1060→
+  1061→    return {
+  1062→      partnershipId,
+  1063→      newEndDate,
+  1064→      newCycles: result.newCycles,
+  1065→    }
+  1066→  }
+  1067→
+  1068→  // ─────────────────────────────────────────────────────────────────────────
+  1069→  // terminate
+  1070→  // ─────────────────────────────────────────────────────────────────────────
+  1071→
+  1072→  /**
+  1073→   * Terminate a partnership: advance → `terminated`, release remaining escrow
+  1074→   * (default policy: release to owner). Emits `PartnershipTerminated` and
+  1075→   * `FundsReleased`.
+  1076→   */
+  1077→  async terminate(
+  1078→    partnershipId: string,
+  1079→    actorId: string,
+  1080→    reason?: string,
+  1081→  ): Promise<{ partnershipId: string; state: string; released: number }> {
+  1082→    const partnership = await db.partnership.findUnique({
+  1083→      where: { id: partnershipId },
+  1084→    })
+  1085→    if (!partnership) {
+  1086→      throw new SubscriptionError('Partnership not found.', {
+  1087→        code: 'PARTNERSHIP_NOT_FOUND',
+  1088→        statusCode: 404,
+  1089→        details: { partnershipId },
+  1090→      })
+  1091→    }
+  1092→    if (partnership.state === 'terminated') {
+  1093→      return { partnershipId, state: 'terminated', released: 0 }
+  1094→    }
+  1095→
+  1096→    // Release remaining escrow for all paid cycles (default policy: to owner).
+  1097→    let totalReleased = 0
+  1098→    const paidCycles = await db.monthlyCycle.findMany({
+  1099→      where: { partnershipId, state: 'paid', escrowAmount: { gt: 0 } },
+  1100→    })
+  1101→    for (const cycle of paidCycles) {
+  1102→      try {
+  1103→        const res = await walletService.releaseFunds(
+  1104→          partnership.ownerId,
+  1105→          cycle.escrowAmount,
+  1106→          CURRENCY,
+  1107→          'escrow',
+  1108→          `terminate:${cycle.id}`,
+  1109→        )
+  1110→        totalReleased += cycle.escrowAmount
+  1111→        await db.$transaction(async (t) => {
+  1112→          await eventBus.append(t, {
+  1113→            eventType: 'FundsReleased',
+  1114→            aggregateType: 'Wallet',
+  1115→            aggregateId: res.walletId,
+  1116→            actorId,
+  1117→            payload: {
+  1118→              walletId: res.walletId,
+  1119→              amount: cycle.escrowAmount,
+  1120→              currency: CURRENCY,
+  1121→              purpose: 'escrow',
+  1122→              refId: `terminate:${cycle.id}`,
+  1123→            },
+  1124→            partnershipId,
+  1125→          })
+  1126→        })
+  1127→      } catch {
+  1128→        // Best-effort — escrow may have been partially released already.
+  1129→      }
+  1130→    }
+  1131→
+  1132→    // Atomic: terminate partnership + decrement profile.activePartners.
+  1133→    await db.$transaction(async (t) => {
+  1134→      await t.partnership.update({
+  1135→        where: { id: partnershipId },
+  1136→        data: { state: 'terminated', active: false },
+  1137→      })
+  1138→      await t.profile.update({
+  1139→        where: { id: partnership.profileId },
+  1140→        data: { activePartners: { decrement: 1 } },
+  1141→      })
+  1142→      await eventBus.append(t, {
+  1143→        eventType: 'PartnershipTerminated',
+  1144→        aggregateType: 'Partnership',
+  1145→        aggregateId: partnershipId,
+  1146→        actorId,
+  1147→        payload: { partnershipId, reason },
+  1148→        partnershipId,
+  1149→      })
+  1150→      await auditLog({
+  1151→        action: 'partnership.terminate',
+  1152→        entityType: 'Partnership',
+  1153→        entityId: partnershipId,
+  1154→        actorId,
+  1155→        before: { state: partnership.state },
+  1156→        after: { state: 'terminated', reason },
+  1157→        reason: reason ?? null,
+  1158→        tx: t,
+  1159→      })
+  1160→    })
+  1161→
+  1162→    return { partnershipId, state: 'terminated', released: totalReleased }
+  1163→  }
+  1164→
+  1165→  // ─────────────────────────────────────────────────────────────────────────
+  1166→  // applyMonthlyPayout
+  1167→  // ─────────────────────────────────────────────────────────────────────────
+  1168→
+  1169→  /**
+  1170→   * Release the rating-based portion of a cycle's upkeep from locked →
+  1171→   * withdrawable on the owner's wallet. Uses the cycle's `ratingAverage`
+  1172→   * (set by the MeetingVerified handler) + `AppConfig.ratingPayoutMap` to
+  1173→   * compute the payout %. The rest stays locked.
+  1174→   *
+  1175→   * Emits `FundsReleased` (via `walletService.releaseFunds`).
+  1176→   */
+  1177→  async applyMonthlyPayout(cycleId: string): Promise<{
+  1178→    cycleId: string
+  1179→    ratingAverage: number
+  1180→    payoutPercent: number
+  1181→    released: number
+  1182→    locked: number
+  1183→  }> {
+  1184→    const cycle = await db.monthlyCycle.findUnique({
+  1185→      where: { id: cycleId },
+  1186→      include: { partnership: true },
+  1187→    })
+  1188→    if (!cycle || !cycle.partnership) {
+  1189→      throw new SubscriptionError('Cycle not found.', {
+  1190→        code: 'CYCLE_NOT_FOUND',
+  1191→        statusCode: 404,
+  1192→        details: { cycleId },
+  1193→      })
+  1194→    }
+  1195→    if (cycle.upkeepAmount <= 0) {
+  1196→      return {
+  1197→        cycleId,
+  1198→        ratingAverage: cycle.ratingAverage ?? 0,
+  1199→        payoutPercent: 0,
+  1200→        released: 0,
+  1201→        locked: 0,
+  1202→      }
+  1203→    }
+  1204→
+  1205→    const config = await db.appConfig.findUnique({ where: { id: 'singleton' } })
+  1206→    const map = parseRatingPayoutMap(config?.ratingPayoutMap)
+  1207→    const rating = cycle.ratingAverage ?? 5 // default to 5⭐ if not yet rated
+  1208→    const payoutPct = payoutPctForRating(map, rating)
+  1209→    const releaseAmount = (cycle.upkeepAmount * payoutPct) / 100
+  1210→
+  1211→    if (releaseAmount <= 0) {
+  1212→      return {
+  1213→        cycleId,
+  1214→        ratingAverage: rating,
+  1215→        payoutPercent: payoutPct,
+  1216→        released: 0,
+  1217→        locked: cycle.upkeepAmount,
+  1218→      }
+  1219→    }
+  1220→
+  1221→    // Move `releaseAmount` from owner's locked → free. `releaseFunds` emits
+  1222→    // `FundsReleased` internally.
+  1223→    const releaseResult = await walletService.releaseFunds(
+  1224→      cycle.partnership.ownerId,
+  1225→      releaseAmount,
+  1226→      CURRENCY,
+  1227→      'upkeep',
+  1228→      cycle.id,
+  1229→    )
+  1230→
+  1231→    const newReleased = cycle.payoutReleased + releaseAmount
+  1232→    const newLocked = Math.max(0, cycle.upkeepAmount - newReleased)
+  1233→
+  1234→    await db.$transaction(async (t) => {
+  1235→      await t.monthlyCycle.update({
+  1236→        where: { id: cycleId },
+  1237→        data: {
+  1238→          payoutReleased: newReleased,
+  1239→          payoutLocked: newLocked,
+  1240→          ratingAverage: rating,
+  1241→        },
+  1242→      })
+  1243→      await auditLog({
+  1244→        action: 'subscription.payout.applied',
+  1245→        entityType: 'MonthlyCycle',
+  1246→        entityId: cycleId,
+  1247→        actorId: null,
+  1248→        after: {
+  1249→          ratingAverage: rating,
+  1250→          payoutPercent: payoutPct,
+  1251→          released: releaseAmount,
+  1252→          totalReleased: newReleased,
+  1253→          locked: newLocked,
+  1254→        },
+  1255→        tx: t,
+  1256→      })
+  1257→    })
+  1258→
+  1259→    return {
+  1260→      cycleId,
+  1261→      ratingAverage: rating,
+  1262→      payoutPercent: payoutPct,
+  1263→      released: releaseAmount,
+  1264→      locked: newLocked,
+  1265→    }
+  1266→  }
+  1267→
+  1268→  // ─────────────────────────────────────────────────────────────────────────
+  1269→  // upgrade / downgrade
+  1270→  // ─────────────────────────────────────────────────────────────────────────
+  1271→
+  1272→  /**
+  1273→   * Increase the partnership's slots. Takes effect on the next cycle (the
+  1274→   * current cycle's gross is already fixed on its `MonthlyCycle` row).
+  1275→   */
+  1276→  async upgrade(
+  1277→    partnershipId: string,
+  1278→    newSlots: number,
+  1279→    actorId: string,
+  1280→  ): Promise<{ partnershipId: string; slots: number }> {
+  1281→    if (!Number.isInteger(newSlots) || newSlots < 1) {
+  1282→      throw new SubscriptionError('Slots must be a positive integer.', {
+  1283→        code: 'INVALID_SLOTS',
+  1284→        statusCode: 400,
+  1285→        details: { newSlots },
+  1286→      })
+  1287→    }
+  1288→    const partnership = await db.partnership.findUnique({
+  1289→      where: { id: partnershipId },
+  1290→    })
+  1291→    if (!partnership) {
+  1292→      throw new SubscriptionError('Partnership not found.', {
+  1293→        code: 'PARTNERSHIP_NOT_FOUND',
+  1294→        statusCode: 404,
+  1295→        details: { partnershipId },
+  1296→      })
+  1297→    }
+  1298→    if (newSlots <= partnership.slots) {
+  1299→      throw new SubscriptionError(
+  1300→        'Use downgrade to reduce slots; upgrade requires newSlots > current.',
+  1301→        {
+  1302→          code: 'INVALID_SLOT_DELTA',
+  1303→          statusCode: 400,
+  1304→          details: { current: partnership.slots, requested: newSlots },
+  1305→        },
+  1306→      )
+  1307→    }
+  1308→    const updated = await db.partnership.update({
+  1309→      where: { id: partnershipId },
+  1310→      data: { slots: newSlots },
+  1311→    })
+  1312→    await auditLog({
+  1313→      action: 'partnership.upgrade',
+  1314→      entityType: 'Partnership',
+  1315→      entityId: partnershipId,
+  1316→      actorId,
+  1317→      before: { slots: partnership.slots },
+  1318→      after: { slots: newSlots },
+  1319→    })
+  1320→    return { partnershipId, slots: updated.slots }
+  1321→  }
+  1322→
+  1323→  /**
+  1324→   * Decrease the partnership's slots. Takes effect on the next cycle.
+  1325→   */
+  1326→  async downgrade(
+  1327→    partnershipId: string,
+  1328→    newSlots: number,
+  1329→    actorId: string,
+  1330→  ): Promise<{ partnershipId: string; slots: number }> {
+  1331→    if (!Number.isInteger(newSlots) || newSlots < 1) {
+  1332→      throw new SubscriptionError('Slots must be a positive integer.', {
+  1333→        code: 'INVALID_SLOTS',
+  1334→        statusCode: 400,
+  1335→        details: { newSlots },
+  1336→      })
+  1337→    }
+  1338→    const partnership = await db.partnership.findUnique({
+  1339→      where: { id: partnershipId },
+  1340→    })
+  1341→    if (!partnership) {
+  1342→      throw new SubscriptionError('Partnership not found.', {
+  1343→        code: 'PARTNERSHIP_NOT_FOUND',
+  1344→        statusCode: 404,
+  1345→        details: { partnershipId },
+  1346→      })
+  1347→    }
+  1348→    if (newSlots >= partnership.slots) {
+  1349→      throw new SubscriptionError(
+  1350→        'Use upgrade to increase slots; downgrade requires newSlots < current.',
+  1351→        {
+  1352→          code: 'INVALID_SLOT_DELTA',
+  1353→          statusCode: 400,
+  1354→          details: { current: partnership.slots, requested: newSlots },
+  1355→        },
+  1356→      )
+  1357→    }
+  1358→    const updated = await db.partnership.update({
+  1359→      where: { id: partnershipId },
+  1360→      data: { slots: newSlots },
+  1361→    })
+  1362→    await auditLog({
+  1363→      action: 'partnership.downgrade',
+  1364→      entityType: 'Partnership',
+  1365→      entityId: partnershipId,
+  1366→      actorId,
+  1367→      before: { slots: partnership.slots },
+  1368→      after: { slots: newSlots },
+  1369→    })
+  1370→    return { partnershipId, slots: updated.slots }
+  1371→  }
+  1372→
+  1373→  // ─────────────────────────────────────────────────────────────────────────
+  1374→  // getSchedule
+  1375→  // ─────────────────────────────────────────────────────────────────────────
+  1376→
+  1377→  /**
+  1378→   * List all cycles for a partnership with the revenue-distribution
+  1379→   * breakdown.
+  1380→   */
+  1381→  async getSchedule(partnershipId: string): Promise<{
+  1382→    partnershipId: string
+  1383→    cycles: Array<{
+  1384→      id: string
+  1385→      cycleNumber: number
+  1386→      periodStart: string
+  1387→      periodEnd: string
+  1388→      state: string
+  1389→      grossAmount: number
+  1390→      distribution: {
+  1391→        platformFee: number
+  1392→        upkeepAmount: number
+  1393→        reserveAmount: number
+  1394→        escrowAmount: number
+  1395→      }
+  1396→      payout: { released: number; locked: number }
+  1397→      ratingAverage: number | null
+  1398→      meetingVerified: boolean
+  1399→      processedAt: string | null
+  1400→      paymentIntentId: string | null
+  1401→    }>
+  1402→  }> {
+  1403→    const cycles = await db.monthlyCycle.findMany({
+  1404→      where: { partnershipId },
+  1405→      orderBy: { cycleNumber: 'asc' },
+  1406→    })
+  1407→    return {
+  1408→      partnershipId,
+  1409→      cycles: cycles.map((c) => ({
+  1410→        id: c.id,
+  1411→        cycleNumber: c.cycleNumber,
+  1412→        periodStart: c.periodStart.toISOString(),
+  1413→        periodEnd: c.periodEnd.toISOString(),
+  1414→        state: c.state,
+  1415→        grossAmount: c.grossAmount,
+  1416→        distribution: {
+  1417→          platformFee: c.platformFee,
+  1418→          upkeepAmount: c.upkeepAmount,
+  1419→          reserveAmount: c.reserveAmount,
+  1420→          escrowAmount: c.escrowAmount,
+  1421→        },
+  1422→        payout: { released: c.payoutReleased, locked: c.payoutLocked },
+  1423→        ratingAverage: c.ratingAverage,
+  1424→        meetingVerified: !!c.meetingVerifiedAt,
+  1425→        processedAt: c.processedAt ? c.processedAt.toISOString() : null,
+  1426→        paymentIntentId: c.paymentIntentId,
+  1427→      })),
+  1428→    }
+  1429→  }
+  1430→
+  1431→  // ─────────────────────────────────────────────────────────────────────────
+  1432→  // createFirstCycle — compat shim for the events/handlers.ts resolver.
+  1433→  // ─────────────────────────────────────────────────────────────────────────
+  1434→
+  1435→  /**
+  1436→   * Compatibility method: the events-handlers module probes for
+  1437→   * `subscriptionEngine.createFirstCycle(tx, partnership)` to create just the
+  1438→   * first cycle (used by the LotteryCompleted handler). This delegates to
+  1439→   * `createSchedule` and returns the first cycle.
+  1440→   */
+  1441→  async createFirstCycle(
+  1442→    tx: PrismaTransaction,
+  1443→    partnership: {
+  1444→      id: string
+  1445→      startDate: Date | string
+  1446→      duration: string
+  1447→      pricePerCycle: number
+  1448→    },
+  1449→  ): Promise<{
+  1450→    cycleId: string
+  1451→    cycleNumber: number
+  1452→    periodEnd: Date
+  1453→    grossAmount: number
+  1454→  }> {
+  1455→    const schedule = await this.createSchedule(partnership.id, tx)
+  1456→    const first = schedule.cycles[0]
+  1457→    if (!first) {
+  1458→      // Fallback: no cycles were created (e.g. partnership already had cycles
+  1459→      // but `createSchedule` returned the existing set — find the first).
+  1460→      const existing = await tx.monthlyCycle.findFirst({
+  1461→        where: { partnershipId: partnership.id },
+  1462→        orderBy: { cycleNumber: 'asc' },
+  1463→      })
+  1464→      if (!existing) {
+  1465→        throw new SubscriptionError('Failed to create first cycle.', {
+  1466→          code: 'NO_CYCLE_CREATED',
+  1467→          statusCode: 500,
+  1468→          details: { partnershipId: partnership.id },
+  1469→        })
+  1470→      }
+  1471→      return {
+  1472→        cycleId: existing.id,
+  1473→        cycleNumber: existing.cycleNumber,
+  1474→        periodEnd: existing.periodEnd,
+  1475→        grossAmount: existing.grossAmount,
+  1476→      }
+  1477→    }
+  1478→    return {
+  1479→      cycleId: first.id,
+  1480→      cycleNumber: first.cycleNumber,
+  1481→      periodEnd: first.periodEnd,
+  1482→      grossAmount: first.grossAmount,
+  1483→    }
+  1484→  }
+  1485→
+  1486→  /**
+  1487→   * Compatibility method: `createNextCycle(tx, partnershipId)` for the
+  1488→   * events-handlers module. Appends a single new cycle continuing the
+  1489→   * sequence.
+  1490→   */
+  1491→  async createNextCycle(
+  1492→    tx: PrismaTransaction,
+  1493→    partnershipId: string,
+  1494→  ): Promise<{
+  1495→    cycleId: string
+  1496→    cycleNumber: number
+  1497→    periodEnd: Date
+  1498→    grossAmount: number
+  1499→  } | null> {
+  1500→    const partnership = await tx.partnership.findUnique({
+  1501→      where: { id: partnershipId },
+  1502→      include: {
+  1503→        profile: true,
+  1504→        cycles: { orderBy: { cycleNumber: 'desc' }, take: 1 },
+  1505→      },
+  1506→    })
+  1507→    if (!partnership) return null
+  1508→
+  1509→    const lastCycle = partnership.cycles[0]
+  1510→    const nextCycleNumber = (lastCycle?.cycleNumber ?? 0) + 1
+  1511→    const baseDate = lastCycle?.periodEnd ?? partnership.startDate
+  1512→    const periodStart = new Date(baseDate)
+  1513→    const periodEnd = addMonths(baseDate, 1)
+  1514→
+  1515→    const config = await tx.appConfig.findUnique({ where: { id: 'singleton' } })
+  1516→    const platformFeePct = config?.platformFeePct ?? 10
+  1517→    const upkeepPct = config?.upkeepPct ?? 60
+  1518→    const reservePct = config?.reservePct ?? 15
+  1519→    const escrowPct = config?.escrowPct ?? 15
+  1520→
+  1521→    const slots = partnership.slots
+  1522→    const monthlyGross =
+  1523→      partnership.duration === 'yearly'
+  1524→        ? ((partnership.profile?.yearlyPrice ?? 0) * slots) / 12
+  1525→        : partnership.pricePerCycle * slots
+  1526→
+  1527→    const cycle = await tx.monthlyCycle.create({
+  1528→      data: {
+  1529→        partnershipId,
+  1530→        cycleNumber: nextCycleNumber,
+  1531→        periodStart,
+  1532→        periodEnd,
+  1533→        state: 'scheduled',
+  1534→        grossAmount: monthlyGross,
+  1535→        platformFee: (monthlyGross * platformFeePct) / 100,
+  1536→        upkeepAmount: (monthlyGross * upkeepPct) / 100,
+  1537→        reserveAmount: (monthlyGross * reservePct) / 100,
+  1538→        escrowAmount: (monthlyGross * escrowPct) / 100,
+  1539→        meetingRequired: true,
+  1540→      },
+  1541→    })
+  1542→
+  1543→    await eventBus.append(tx, {
+  1544→      eventType: 'MonthlyCycleCreated',
+  1545→      aggregateType: 'MonthlyCycle',
+  1546→      aggregateId: cycle.id,
+  1547→      actorId: null,
+  1548→      payload: {
+  1549→        partnershipId,
+  1550→        cycleId: cycle.id,
+  1551→        cycleNumber: nextCycleNumber,
+  1552→        periodEnd: periodEnd.toISOString(),
+  1553→        grossAmount: monthlyGross,
+  1554→      },
+  1555→      partnershipId,
+  1556→    })
+  1557→
+  1558→    return {
+  1559→      cycleId: cycle.id,
+  1560→      cycleNumber: nextCycleNumber,
+  1561→      periodEnd,
+  1562→      grossAmount: monthlyGross,
+  1563→    }
+  1564→  }
+  1565→
+  1566→  // ─────────────────────────────────────────────────────────────────────────
+  1567→  // getMonthlyAverage — compat shim for events/handlers.ts rating-engine probe.
+  1568→  // ─────────────────────────────────────────────────────────────────────────
+  1569→
+  1570→  /**
+  1571→   * Compatibility: the MeetingVerified handler probes for
+  1572→   * `ratingEngine.getMonthlyAverage(rateeId, role, month)`. We expose it here
+  1573→   * on the subscription engine as a thin pass-through that reads the Rating
+  1574→   * table directly. (The canonical implementation lives in rating-engine.ts.)
+  1575→   */
+  1576→  async getMonthlyAverage(
+  1577→    rateeId: string,
+  1578→    role: string,
+  1579→    month: string,
+  1580→  ): Promise<number | null> {
+  1581→    const ratings = await db.rating.findMany({
+  1582→      where: { rateeId, role, month },
+  1583→      select: { average: true },
+  1584→    })
+  1585→    if (ratings.length === 0) return null
+  1586→    return ratings.reduce((s, r) => s + (r.average ?? 0), 0) / ratings.length
+  1587→  }
+  1588→}
+  1589→
+  1590→/** Singleton — the ONLY subscription-engine entry point. */
+  1591→export const subscriptionEngine = new SubscriptionEngine()
+  1592→
+  1593→// Re-export the month helper for other engines / handlers.
+  1594→export { currentMonthString, parseRatingPayoutMap, payoutPctForRating }
+  1595→export type { RatingPayoutRow }
+  1596→

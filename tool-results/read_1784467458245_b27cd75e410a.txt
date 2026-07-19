@@ -1,0 +1,1081 @@
+     1→/**
+     2→ * Verification Service — owns the full verification lifecycle.
+     3→ *
+     4→ * Categories & costs (USD):
+     5→ *   std         45   (medical: STI panel — always private)
+     6→ *   height      15
+     7→ *   weight      15
+     8→ *   photography 120
+     9→ *   video       200  (badge expires after 1y)
+    10→ *   appearance  60
+    11→ *
+    12→ * State flow (driven by `advanceVerification` from state-machines.ts):
+    13→ *   requested → scheduled → in_progress → submitted → verified | rejected
+    14→ *   (any pre-terminal state) → cancelled | expired
+    15→ *
+    16→ * The `verify` transition's onEnter hook creates the `VerificationResult`
+    17→ * row AND upserts the `VerificationBadge` (status=verified) atomically inside
+    18→ * the caller's transaction. `requestVerification` and `completeVerification`
+    19→ * are idempotent.
+    20→ *
+    21→ * All mutations are wrapped in `db.$transaction`, emit outbox events via the
+    22→ * state-machine helpers, and write audit logs. Notifications are sent after
+    23→ * the transaction commits (best-effort, never block business logic).
+    24→ *
+    25→ * Server-only. No routes. No tests.
+    26→ */
+    27→
+    28→import { db } from '@/lib/db'
+    29→import { eventBus } from '@/lib/events/bus'
+    30→import type { PrismaTransaction } from '@/lib/events/bus'
+    31→import { auditLog } from '@/lib/audit'
+    32→import { contentHash, newIdempotencyKey } from '@/lib/crypto'
+    33→import {
+    34→  advanceVerification as advanceVerificationRequest,
+    35→  NotFoundError,
+    36→} from '@/lib/domain-engine/state-machines'
+    37→import { notify } from '@/lib/notifications'
+    38→
+    39→// ─────────────────────────────────────────────────────────────────────────────
+    40→// Types & constants
+    41→// ─────────────────────────────────────────────────────────────────────────────
+    42→
+    43→export type VerificationCategory =
+    44→  | 'std'
+    45→  | 'height'
+    46→  | 'weight'
+    47→  | 'photography'
+    48→  | 'video'
+    49→  | 'appearance'
+    50→
+    51→export const VERIFICATION_CATEGORY_COSTS: Record<VerificationCategory, number> = {
+    52→  std: 45,
+    53→  height: 15,
+    54→  weight: 15,
+    55→  photography: 120,
+    56→  video: 200,
+    57→  appearance: 60,
+    58→}
+    59→
+    60→/** Request lifetime — unworked requests expire after 90 days. */
+    61→export const VERIFICATION_REQUEST_TTL_DAYS = 90
+    62→/** Badge lifetimes by category (categories not listed never expire). */
+    63→export const VERIFICATION_BADGE_TTL_DAYS: Partial<Record<VerificationCategory, number>> = {
+    64→  std: 90,
+    65→  video: 365,
+    66→}
+    67→
+    68→/** States that block creating a new request for the same (user, category). */
+    69→export const ACTIVE_REQUEST_STATES = [
+    70→  'requested',
+    71→  'scheduled',
+    72→  'in_progress',
+    73→  'submitted',
+    74→] as const
+    75→
+    76→const DAY_MS = 24 * 60 * 60 * 1000
+    77→
+    78→function normalizeCategory(c: string): VerificationCategory | null {
+    79→  const lower = c.toLowerCase()
+    80→  if (lower in VERIFICATION_CATEGORY_COSTS) {
+    81→    return lower as VerificationCategory
+    82→  }
+    83→  return null
+    84→}
+    85→
+    86→function badgeExpiresAt(category: VerificationCategory): Date | null {
+    87→  const ttl = VERIFICATION_BADGE_TTL_DAYS[category]
+    88→  return ttl ? new Date(Date.now() + ttl * DAY_MS) : null
+    89→}
+    90→
+    91→// ─────────────────────────────────────────────────────────────────────────────
+    92→// VerificationError
+    93→// ─────────────────────────────────────────────────────────────────────────────
+    94→
+    95→export interface VerificationErrorOptions {
+    96→  code?: string
+    97→  statusCode?: number
+    98→  details?: Record<string, unknown>
+    99→}
+   100→
+   101→export class VerificationError extends Error {
+   102→  readonly code: string
+   103→  readonly statusCode: number
+   104→  readonly details?: Record<string, unknown>
+   105→
+   106→  constructor(message: string, opts?: VerificationErrorOptions) {
+   107→    super(message)
+   108→    this.name = 'VerificationError'
+   109→    this.code = opts?.code ?? 'VERIFICATION_ERROR'
+   110→    this.statusCode = opts?.statusCode ?? 500
+   111→    this.details = opts?.details
+   112→    Object.setPrototypeOf(this, new.target.prototype)
+   113→  }
+   114→}
+   115→
+   116→// ─────────────────────────────────────────────────────────────────────────────
+   117→// Service input / output shapes
+   118→// ─────────────────────────────────────────────────────────────────────────────
+   119→
+   120→export interface RequestVerificationResult {
+   121→  request: {
+   122→    id: string
+   123→    userId: string
+   124→    category: string
+   125→    state: string
+   126→    cost: number
+   127→    provider: string | null
+   128→    agentId: string | null
+   129→    appointmentId: string | null
+   130→    expiresAt: Date | null
+   131→    createdAt: Date
+   132→  }
+   133→  cost: number
+   134→}
+   135→
+   136→export interface ScheduleAppointmentInput {
+   137→  requestId: string
+   138→  agentId?: string | null
+   139→  scheduledAt: Date
+   140→  location?: string | null
+   141→  actorId?: string
+   142→}
+   143→
+   144→export interface SubmitEvidenceInput {
+   145→  requestId: string
+   146→  /** lab_report | photo | video | measurement | signature */
+   147→  kind: string
+   148→  /** Encrypted blob reference (never inline content). */
+   149→  storageRef: string
+   150→  uploadedBy: string
+   151→  /** Defaults to true for std category. */
+   152→  privateAccess?: boolean
+   153→}
+   154→
+   155→export interface CompleteVerificationInput {
+   156→  requestId: string
+   157→  value: string
+   158→  rawScore?: number
+   159→  passed: boolean
+   160→  notes?: string
+   161→  issuedBy: string
+   162→  /** Optional override for the badge provider string. */
+   163→  provider?: string
+   164→}
+   165→
+   166→export interface VerificationHistoryItem {
+   167→  requests: Array<{
+   168→    id: string
+   169→    category: string
+   170→    state: string
+   171→    cost: number
+   172→    provider: string | null
+   173→    agentId: string | null
+   174→    expiresAt: Date | null
+   175→    createdAt: Date
+   176→    updatedAt: Date
+   177→    evidence: Array<{
+   178→      id: string
+   179→      kind: string
+   180→      hash: string
+   181→      uploadedBy: string
+   182→      privateAccess: boolean
+   183→      createdAt: Date
+   184→    }>
+   185→    result: {
+   186→      value: string
+   187→      rawScore: number | null
+   188→      passed: boolean
+   189→      notes: string | null
+   190→      issuedBy: string
+   191→      issuedAt: Date
+   192→    } | null
+   193→  }>
+   194→  badges: Array<{
+   195→    id: string
+   196→    category: string
+   197→    status: string
+   198→    value: string | null
+   199→    provider: string | null
+   200→    issuedAt: Date | null
+   201→    expiresAt: Date | null
+   202→  }>
+   203→}
+   204→
+   205→// ─────────────────────────────────────────────────────────────────────────────
+   206→// VerificationService
+   207→// ─────────────────────────────────────────────────────────────────────────────
+   208→
+   209→class VerificationServiceImpl {
+   210→  // ── requestVerification ──────────────────────────────────────────────────
+   211→
+   212→  /**
+   213→   * Create a VerificationRequest (state='requested'). Cost is looked up from
+   214→   * the category→cost map; `expiresAt = now + 90d`. If an active (non-expired/
+   215→   * non-rejected) request already exists for this (user, category), throws
+   216→   * `VerificationError` with code `ACTIVE_REQUEST_EXISTS`. Idempotent on the
+   217→   * supplied `idempotencyKey` — re-submitting the same key returns the
+   218→   * existing request without creating a duplicate.
+   219→   *
+   220→   * Emits `VerificationRequested`.
+   221→   */
+   222→  async requestVerification(
+   223→    userId: string,
+   224→    category: string,
+   225→    idempotencyKey: string,
+   226→    actorId?: string,
+   227→  ): Promise<RequestVerificationResult> {
+   228→    if (!userId) {
+   229→      throw new VerificationError('userId is required', {
+   230→        code: 'INVALID_USER',
+   231→        statusCode: 400,
+   232→      })
+   233→    }
+   234→    if (!idempotencyKey) {
+   235→      throw new VerificationError('idempotencyKey is required', {
+   236→        code: 'INVALID_IDEMPOTENCY_KEY',
+   237→        statusCode: 400,
+   238→      })
+   239→    }
+   240→    const cat = normalizeCategory(category)
+   241→    if (!cat) {
+   242→      throw new VerificationError(
+   243→        `Unknown verification category: ${category}`,
+   244→        { code: 'INVALID_CATEGORY', statusCode: 400, details: { category } },
+   245→      )
+   246→    }
+   247→    const cost = VERIFICATION_CATEGORY_COSTS[cat]
+   248→    const expiresAt = new Date(Date.now() + VERIFICATION_REQUEST_TTL_DAYS * DAY_MS)
+   249→
+   250→    const result = await db.$transaction(async (t) => {
+   251→      // Idempotency: same key → return existing request.
+   252→      const existing = await t.verificationRequest.findUnique({
+   253→        where: { idempotencyKey },
+   254→      })
+   255→      if (existing) {
+   256→        return existing
+   257→      }
+   258→
+   259→      // Block duplicate active requests for the same (user, category).
+   260→      const active = await t.verificationRequest.findFirst({
+   261→        where: {
+   262→          userId,
+   263→          category: cat,
+   264→          state: { in: [...ACTIVE_REQUEST_STATES] },
+   265→        },
+   266→      })
+   267→      if (active) {
+   268→        throw new VerificationError(
+   269→          `An active ${cat} verification request already exists for this user`,
+   270→          {
+   271→            code: 'ACTIVE_REQUEST_EXISTS',
+   272→            statusCode: 409,
+   273→            details: { userId, category: cat, activeRequestId: active.id },
+   274→          },
+   275→        )
+   276→      }
+   277→
+   278→      const request = await t.verificationRequest.create({
+   279→        data: {
+   280→          userId,
+   281→          category: cat,
+   282→          state: 'requested',
+   283→          cost,
+   284→          expiresAt,
+   285→          idempotencyKey,
+   286→        },
+   287→      })
+   288→
+   289→      await eventBus.append(t, {
+   290→        eventType: 'VerificationRequested',
+   291→        aggregateType: 'Verification',
+   292→        aggregateId: request.id,
+   293→        actorId: actorId ?? null,
+   294→        payload: {
+   295→          requestId: request.id,
+   296→          userId,
+   297→          category: cat,
+   298→        },
+   299→      })
+   300→
+   301→      await auditLog({
+   302→        action: 'verification.request',
+   303→        entityType: 'VerificationRequest',
+   304→        entityId: request.id,
+   305→        actorId: actorId ?? userId,
+   306→        after: {
+   307→          userId,
+   308→          category: cat,
+   309→          cost,
+   310→          expiresAt: expiresAt.toISOString(),
+   311→        },
+   312→        tx: t,
+   313→      })
+   314→
+   315→      return request
+   316→    })
+   317→
+   318→    return {
+   319→      request: {
+   320→        id: result.id,
+   321→        userId: result.userId,
+   322→        category: result.category,
+   323→        state: result.state,
+   324→        cost: result.cost,
+   325→        provider: result.provider,
+   326→        agentId: result.agentId,
+   327→        appointmentId: result.appointmentId,
+   328→        expiresAt: result.expiresAt,
+   329→        createdAt: result.createdAt,
+   330→      },
+   331→      cost: result.cost,
+   332→    }
+   333→  }
+   334→
+   335→  // ── scheduleAppointment ──────────────────────────────────────────────────
+   336→
+   337→  /**
+   338→   * Create a `VerificationAppointment` (status='scheduled') and advance the
+   339→   * request `requested → scheduled`. If an `agentId` is provided, links it
+   340→   * to the appointment and the request. Emits
+   341→   * `VerificationAppointmentScheduled` (via the state machine) and notifies
+   342→   * the user + agent (post-commit, best-effort).
+   343→   */
+   344→  async scheduleAppointment(
+   345→    input: ScheduleAppointmentInput,
+   346→  ): Promise<{
+   347→    appointmentId: string
+   348→    requestId: string
+   349→    state: string
+   350→    userId: string
+   351→    agentId: string | null
+   352→    category: string
+   353→  }> {
+   354→    const { requestId, agentId, scheduledAt, location, actorId } = input
+   355→
+   356→    const result = await db.$transaction(async (t) => {
+   357→      const request = await t.verificationRequest.findUnique({
+   358→        where: { id: requestId },
+   359→      })
+   360→      if (!request) {
+   361→        throw new VerificationError('VerificationRequest not found', {
+   362→          code: 'NOT_FOUND',
+   363→          statusCode: 404,
+   364→          details: { requestId },
+   365→        })
+   366→      }
+   367→
+   368→      const appointment = await t.verificationAppointment.create({
+   369→        data: {
+   370→          requestId,
+   371→          agentId: agentId ?? null,
+   372→          scheduledAt,
+   373→          location: location ?? null,
+   374→          status: 'scheduled',
+   375→        },
+   376→      })
+   377→
+   378→      // Advance requested → scheduled (state machine emits
+   379→      // VerificationAppointmentScheduled).
+   380→      const updated = await advanceVerificationRequest(t, requestId, 'schedule', {
+   381→        actorId,
+   382→        appointmentId: appointment.id,
+   383→        scheduledAt,
+   384→        provider:
+   385→          agentId != null
+   386→            ? 'coterie-agent'
+   387→            : (request.provider ?? 'coterie-agent'),
+   388→      })
+   389→
+   390→      if (agentId) {
+   391→        await t.verificationRequest.update({
+   392→          where: { id: requestId },
+   393→          data: { agentId },
+   394→        })
+   395→      }
+   396→
+   397→      await auditLog({
+   398→        action: 'verification.appointment.scheduled',
+   399→        entityType: 'VerificationAppointment',
+   400→        entityId: appointment.id,
+   401→        actorId: actorId ?? null,
+   402→        after: {
+   403→          requestId,
+   404→          agentId: agentId ?? null,
+   405→          scheduledAt: scheduledAt.toISOString(),
+   406→          location: location ?? null,
+   407→        },
+   408→        tx: t,
+   409→      })
+   410→
+   411→      return {
+   412→        appointmentId: appointment.id,
+   413→        requestId: updated.id,
+   414→        state: updated.state,
+   415→        userId: request.userId,
+   416→        agentId: agentId ?? null,
+   417→        category: request.category,
+   418→      }
+   419→    })
+   420→
+   421→    // Post-commit notifications (best-effort, never throw).
+   422→    await notifyBestEffort(result.userId, {
+   423→      type: 'verification.appointment_scheduled',
+   424→      title: 'Verification appointment scheduled',
+   425→      body: `Your ${result.category} verification appointment has been scheduled.`,
+   426→      data: {
+   427→        requestId: result.requestId,
+   428→        appointmentId: result.appointmentId,
+   429→      },
+   430→    })
+   431→    if (result.agentId) {
+   432→      await notifyBestEffort(result.agentId, {
+   433→        type: 'verification.appointment.assigned',
+   434→        title: 'New verification appointment assigned',
+   435→        body: 'A verification appointment has been assigned to you.',
+   436→        data: {
+   437→          requestId: result.requestId,
+   438→          appointmentId: result.appointmentId,
+   439→        },
+   440→      })
+   441→    }
+   442→
+   443→    return result
+   444→  }
+   445→
+   446→  // ── assignAgent ──────────────────────────────────────────────────────────
+   447→
+   448→  /**
+   449→   * Admin / agent self-assign: sets `agentId` on the request and any
+   450→   * scheduled appointments that don't yet have one.
+   451→   */
+   452→  async assignAgent(
+   453→    requestId: string,
+   454→    agentId: string,
+   455→    actorId?: string,
+   456→  ): Promise<{ requestId: string; agentId: string }> {
+   457→    if (!agentId) {
+   458→      throw new VerificationError('agentId is required', {
+   459→        code: 'INVALID_AGENT',
+   460→        statusCode: 400,
+   461→      })
+   462→    }
+   463→    return db.$transaction(async (t) => {
+   464→      const request = await t.verificationRequest.findUnique({
+   465→        where: { id: requestId },
+   466→      })
+   467→      if (!request) {
+   468→        throw new VerificationError('VerificationRequest not found', {
+   469→          code: 'NOT_FOUND',
+   470→          statusCode: 404,
+   471→          details: { requestId },
+   472→        })
+   473→      }
+   474→      await t.verificationRequest.update({
+   475→        where: { id: requestId },
+   476→        data: { agentId },
+   477→      })
+   478→      // Attach to any scheduled appointments lacking an agent.
+   479→      await t.verificationAppointment.updateMany({
+   480→        where: { requestId, agentId: null },
+   481→        data: { agentId },
+   482→      })
+   483→      await auditLog({
+   484→        action: 'verification.agent.assigned',
+   485→        entityType: 'VerificationRequest',
+   486→        entityId: requestId,
+   487→        actorId: actorId ?? null,
+   488→        before: { agentId: request.agentId },
+   489→        after: { agentId },
+   490→        tx: t,
+   491→      })
+   492→      return { requestId, agentId }
+   493→    })
+   494→  }
+   495→
+   496→  // ── startVerification ────────────────────────────────────────────────────
+   497→
+   498→  /**
+   499→   * Advance the request `scheduled → in_progress`. The `agentId` must match
+   500→   * the agent stored on the request (or the request must not yet have an
+   501→   * agent assigned, in which case `agentId` is recorded).
+   502→   */
+   503→  async startVerification(
+   504→    requestId: string,
+   505→    agentId: string,
+   506→  ): Promise<{ requestId: string; state: string }> {
+   507→    return db.$transaction(async (t) => {
+   508→      const request = await t.verificationRequest.findUnique({
+   509→        where: { id: requestId },
+   510→      })
+   511→      if (!request) {
+   512→        throw new VerificationError('VerificationRequest not found', {
+   513→          code: 'NOT_FOUND',
+   514→          statusCode: 404,
+   515→          details: { requestId },
+   516→        })
+   517→      }
+   518→      if (request.agentId && request.agentId !== agentId) {
+   519→        throw new VerificationError(
+   520→          'Only the assigned agent may start this verification',
+   521→          {
+   522→            code: 'FORBIDDEN_AGENT',
+   523→            statusCode: 403,
+   524→            details: { requestId, agentId, assignedAgentId: request.agentId },
+   525→          },
+   526→        )
+   527→      }
+   528→      if (!request.agentId) {
+   529→        await t.verificationRequest.update({
+   530→          where: { id: requestId },
+   531→          data: { agentId },
+   532→        })
+   533→      }
+   534→      const updated = await advanceVerificationRequest(t, requestId, 'start', {
+   535→        actorId: agentId,
+   536→      })
+   537→      await auditLog({
+   538→        action: 'verification.started',
+   539→        entityType: 'VerificationRequest',
+   540→        entityId: requestId,
+   541→        actorId: agentId,
+   542→        after: { state: updated.state },
+   543→        tx: t,
+   544→      })
+   545→      return { requestId: updated.id, state: updated.state }
+   546→    })
+   547→  }
+   548→
+   549→  // ── submitEvidence ───────────────────────────────────────────────────────
+   550→
+   551→  /**
+   552→   * Create a `VerificationEvidence` row with `hash = contentHash(storageRef)`.
+   553→   * Medical reports (category='std') are always private (`privateAccess=true`)
+   554→   * regardless of the caller's request. Does not advance the request state —
+   555→   * evidence can be uploaded incrementally.
+   556→   */
+   557→  async submitEvidence(
+   558→    input: SubmitEvidenceInput,
+   559→  ): Promise<{ evidenceId: string; hash: string }> {
+   560→    const { requestId, kind, storageRef, uploadedBy, privateAccess } = input
+   561→    if (!storageRef) {
+   562→      throw new VerificationError('storageRef is required', {
+   563→        code: 'INVALID_EVIDENCE',
+   564→        statusCode: 400,
+   565→      })
+   566→    }
+   567→    const hash = contentHash(storageRef)
+   568→    return db.$transaction(async (t) => {
+   569→      const request = await t.verificationRequest.findUnique({
+   570→        where: { id: requestId },
+   571→      })
+   572→      if (!request) {
+   573→        throw new VerificationError('VerificationRequest not found', {
+   574→          code: 'NOT_FOUND',
+   575→          statusCode: 404,
+   576→          details: { requestId },
+   577→        })
+   578→      }
+   579→      const forcedPrivate =
+   580→        request.category === 'std' ? true : privateAccess ?? true
+   581→      const evidence = await t.verificationEvidence.create({
+   582→        data: {
+   583→          requestId,
+   584→          kind,
+   585→          storageRef,
+   586→          hash,
+   587→          uploadedBy,
+   588→          privateAccess: forcedPrivate,
+   589→        },
+   590→      })
+   591→      await auditLog({
+   592→        action: 'verification.evidence.uploaded',
+   593→        entityType: 'VerificationEvidence',
+   594→        entityId: evidence.id,
+   595→        actorId: uploadedBy,
+   596→        after: {
+   597→          requestId,
+   598→          kind,
+   599→          hash,
+   600→          privateAccess: forcedPrivate,
+   601→        },
+   602→        tx: t,
+   603→      })
+   604→      return { evidenceId: evidence.id, hash: evidence.hash }
+   605→    })
+   606→  }
+   607→
+   608→  // ── completeVerification ─────────────────────────────────────────────────
+   609→
+   610→  /**
+   611→   * Advance `in_progress → submitted → verified` (if `passed`) or
+   612→   * `→ rejected` (if `!passed`). The `verify` transition's onEnter hook
+   613→   * creates the `VerificationResult` row and upserts the `VerificationBadge`
+   614→   * (status='verified', with `expiresAt` set for std/video). Emits
+   615→   * `VerificationCompleted` (via the state machine). Notifies the user
+   616→   * (post-commit, best-effort). Writes an audit log row.
+   617→   */
+   618→  async completeVerification(
+   619→    input: CompleteVerificationInput,
+   620→  ): Promise<{
+   621→    requestId: string
+   622→    state: string
+   623→    resultId: string | null
+   624→    badgeId: string | null
+   625→  }> {
+   626→    const {
+   627→      requestId,
+   628→      value,
+   629→      rawScore,
+   630→      passed,
+   631→      notes,
+   632→      issuedBy,
+   633→      provider,
+   634→    } = input
+   635→
+   636→    if (!value) {
+   637→      throw new VerificationError('value is required', {
+   638→        code: 'INVALID_RESULT',
+   639→        statusCode: 400,
+   640→      })
+   641→    }
+   642→    if (typeof passed !== 'boolean') {
+   643→      throw new VerificationError('passed (boolean) is required', {
+   644→        code: 'INVALID_RESULT',
+   645→        statusCode: 400,
+   646→      })
+   647→    }
+   648→    if (!issuedBy) {
+   649→      throw new VerificationError('issuedBy is required', {
+   650→        code: 'INVALID_RESULT',
+   651→        statusCode: 400,
+   652→      })
+   653→    }
+   654→
+   655→    const result = await db.$transaction(async (t) => {
+   656→      const request = await t.verificationRequest.findUnique({
+   657→        where: { id: requestId },
+   658→      })
+   659→      if (!request) {
+   660→        throw new VerificationError('VerificationRequest not found', {
+   661→          code: 'NOT_FOUND',
+   662→          statusCode: 404,
+   663→          details: { requestId },
+   664→        })
+   665→      }
+   666→
+   667→      // If we're still in_progress, advance to 'submitted' first so the
+   668→      // state machine accepts the verify/reject event.
+   669→      let currentState = request.state
+   670→      if (currentState === 'in_progress') {
+   671→        const submitted = await advanceVerificationRequest(
+   672→          t,
+   673→          requestId,
+   674→          'submit',
+   675→          { actorId: issuedBy },
+   676→        )
+   677→        currentState = submitted.state
+   678→      }
+   679→
+   680→      if (currentState !== 'submitted') {
+   681→        throw new VerificationError(
+   682→          `Cannot complete verification from state '${currentState}' (expected 'submitted' or 'in_progress')`,
+   683→          {
+   684→            code: 'INVALID_STATE',
+   685→            statusCode: 409,
+   686→            details: { requestId, state: currentState },
+   687→          },
+   688→        )
+   689→      }
+   690→
+   691→      const cat = normalizeCategory(request.category) ?? 'appearance'
+   692→      const badgeExpiry = badgeExpiresAt(cat)
+   693→      const providerName = provider ?? request.provider ?? 'coterie-agent'
+   694→
+   695→      let updated
+   696→      let resultId: string | null = null
+   697→      let badgeId: string | null = null
+   698→
+   699→      if (passed) {
+   700→        updated = await advanceVerificationRequest(
+   701→          t,
+   702→          requestId,
+   703→          'verify',
+   704→          {
+   705→            actorId: issuedBy,
+   706→            value,
+   707→            rawScore,
+   708→            passed,
+   709→            notes,
+   710→            issuedBy,
+   711→            provider: providerName,
+   712→            expiresAt: badgeExpiry ?? undefined,
+   713→          },
+   714→        )
+   715→        // The onEnter hook created the result + badge; fetch their ids.
+   716→        const resultRow = await t.verificationResult.findUnique({
+   717→          where: { requestId },
+   718→          select: { id: true },
+   719→        })
+   720→        resultId = resultRow?.id ?? null
+   721→        const badgeRow = await t.verificationBadge.findUnique({
+   722→          where: { requestId },
+   723→          select: { id: true },
+   724→        })
+   725→        badgeId = badgeRow?.id ?? null
+   726→      } else {
+   727→        updated = await advanceVerificationRequest(
+   728→          t,
+   729→          requestId,
+   730→          'reject',
+   731→          { actorId: issuedBy },
+   732→        )
+   733→      }
+   734→
+   735→      await auditLog({
+   736→        action: passed
+   737→          ? 'verification.completed.verified'
+   738→          : 'verification.completed.rejected',
+   739→        entityType: 'VerificationRequest',
+   740→        entityId: requestId,
+   741→        actorId: issuedBy,
+   742→        before: { state: request.state },
+   743→        after: {
+   744→          state: updated.state,
+   745→          value,
+   746→          rawScore: rawScore ?? null,
+   747→          passed,
+   748→          notes: notes ?? null,
+   749→          provider: providerName,
+   750→          expiresAt: badgeExpiry?.toISOString() ?? null,
+   751→        },
+   752→        tx: t,
+   753→      })
+   754→
+   755→      return {
+   756→        requestId: updated.id,
+   757→        state: updated.state,
+   758→        resultId,
+   759→        badgeId,
+   760→        userId: request.userId,
+   761→        category: request.category,
+   762→      }
+   763→    })
+   764→
+   765→    // Post-commit notification (best-effort).
+   766→    await notifyBestEffort(result.userId, {
+   767→      type: passed
+   768→        ? 'verification.completed_verified'
+   769→        : 'verification.completed_rejected',
+   770→      title: passed
+   771→        ? 'Verification approved'
+   772→        : 'Verification not approved',
+   773→      body: passed
+   774→        ? `Your ${result.category} verification has been approved.`
+   775→        : `Your ${result.category} verification was not approved. Please contact support.`,
+   776→      data: {
+   777→        requestId: result.requestId,
+   778→        category: result.category,
+   779→        passed,
+   780→      },
+   781→    })
+   782→
+   783→    return {
+   784→      requestId: result.requestId,
+   785→      state: result.state,
+   786→      resultId: result.resultId,
+   787→      badgeId: result.badgeId,
+   788→    }
+   789→  }
+   790→
+   791→  // ── expireVerifications ──────────────────────────────────────────────────
+   792→
+   793→  /**
+   794→   * Cron entry point — expire verified badges whose `expiresAt` has passed.
+   795→   * For each expired badge:
+   796→   *   - sets badge.status = 'expired',
+   797→   *   - advances the linked request to 'expired' IF its state is one of the
+   798→   *     legal 'expire' source states (requested/scheduled/in_progress/
+   799→   *     submitted); otherwise the request is left in its terminal state and
+   800→   *     we just emit `VerificationExpired` manually,
+   801→   *   - writes an audit log row.
+   802→   *
+   803→   * Returns the count of badges expired.
+   804→   */
+   805→  async expireVerifications(): Promise<number> {
+   806→    const now = new Date()
+   807→    const expirable = await db.verificationBadge.findMany({
+   808→      where: {
+   809→        status: 'verified',
+   810→        expiresAt: { lt: now },
+   811→      },
+   812→      include: { request: true },
+   813→    })
+   814→
+   815→    let count = 0
+   816→    for (const badge of expirable) {
+   817→      await db.$transaction(async (t) => {
+   818→        await t.verificationBadge.update({
+   819→          where: { id: badge.id },
+   820→          data: { status: 'expired' },
+   821→        })
+   822→
+   823→        const req = badge.request
+   824→        const userId = badge.userId
+   825→        const category = badge.category
+   826→
+   827→        if (
+   828→          req &&
+   829→          ACTIVE_REQUEST_STATES.includes(req.state as (typeof ACTIVE_REQUEST_STATES)[number])
+   830→        ) {
+   831→          // State machine handles the VerificationExpired emit + state write.
+   832→          await advanceVerificationRequest(t, req.id, 'expire', {})
+   833→        } else if (req) {
+   834→          // Terminal state (verified/rejected/etc.) — emit manually.
+   835→          // Also flip the request state to 'expired' directly so the audit
+   836→          // trail reflects that the credential has expired.
+   837→          await t.verificationRequest.update({
+   838→            where: { id: req.id },
+   839→            data: { state: 'expired' },
+   840→          })
+   841→          await eventBus.append(t, {
+   842→            eventType: 'VerificationExpired',
+   843→            aggregateType: 'Verification',
+   844→            aggregateId: req.id,
+   845→            actorId: null,
+   846→            payload: { requestId: req.id, userId, category },
+   847→          })
+   848→        } else {
+   849→          // Badge with no linked request (legacy data) — just emit.
+   850→          await eventBus.append(t, {
+   851→            eventType: 'VerificationExpired',
+   852→            aggregateType: 'Verification',
+   853→            aggregateId: badge.id,
+   854→            actorId: null,
+   855→            payload: { requestId: '', userId, category },
+   856→          })
+   857→        }
+   858→
+   859→        await auditLog({
+   860→          action: 'verification.expired',
+   861→          entityType: 'VerificationBadge',
+   862→          entityId: badge.id,
+   863→          actorId: null,
+   864→          before: { status: 'verified', expiresAt: badge.expiresAt?.toISOString() ?? null },
+   865→          after: { status: 'expired', requestId: req?.id ?? null },
+   866→          tx: t,
+   867→        })
+   868→      })
+   869→      count++
+   870→    }
+   871→
+   872→    return count
+   873→  }
+   874→
+   875→  // ── reverify ─────────────────────────────────────────────────────────────
+   876→
+   877→  /**
+   878→   * If the user's badge for `category` is expired, kick off a fresh
+   879→   * `requestVerification`. If the badge is still verified (or no badge
+   880→   * exists), throws `VerificationError` (use `requestVerification` directly).
+   881→   */
+   882→  async reverify(
+   883→    userId: string,
+   884→    category: string,
+   885→    actorId?: string,
+   886→  ): Promise<RequestVerificationResult> {
+   887→    const cat = normalizeCategory(category)
+   888→    if (!cat) {
+   889→      throw new VerificationError(
+   890→        `Unknown verification category: ${category}`,
+   891→        { code: 'INVALID_CATEGORY', statusCode: 400, details: { category } },
+   892→      )
+   893→    }
+   894→    const badge = await db.verificationBadge.findUnique({
+   895→      where: { userId_category: { userId, category: cat } },
+   896→    })
+   897→    if (!badge || badge.status !== 'expired') {
+   898→      throw new VerificationError(
+   899→        `No expired ${cat} badge to reverify (current status: ${badge?.status ?? 'none'})`,
+   900→        {
+   901→          code: 'NOT_EXPIRED',
+   902→          statusCode: 409,
+   903→          details: { userId, category: cat, currentStatus: badge?.status ?? 'none' },
+   904→        },
+   905→      )
+   906→    }
+   907→    return this.requestVerification(
+   908→      userId,
+   909→      cat,
+   910→      newIdempotencyKey('reverify'),
+   911→      actorId ?? userId,
+   912→    )
+   913→  }
+   914→
+   915→  // ── listProviders ────────────────────────────────────────────────────────
+   916→
+   917→  /**
+   918→   * Admin helper — list active VerificationProviders, optionally filtered by
+   919→   * category.
+   920→   */
+   921→  async listProviders(category?: string) {
+   922→    return db.verificationProvider.findMany({
+   923→      where: {
+   924→        active: true,
+   925→        ...(category ? { category } : {}),
+   926→      },
+   927→      orderBy: { name: 'asc' },
+   928→    })
+   929→  }
+   930→
+   931→  // ── listAgents ───────────────────────────────────────────────────────────
+   932→
+   933→  /**
+   934→   * Admin helper — list active VerificationAgents (joined with their User
+   935→   * profile), optionally filtered by region. `regions` is a JSON array on the
+   936→   * agent row; we filter client-side because SQLite can't query into JSON.
+   937→   *
+   938→   * The `VerificationAgent` model doesn't have a `user` relation (only a
+   939→   * `userId` foreign key), so we fetch the matching User rows separately and
+   940→   * stitch them in.
+   941→   */
+   942→  async listAgents(region?: string) {
+   943→    const agents = await db.verificationAgent.findMany({
+   944→      where: { active: true },
+   945→      orderBy: { ratingAvg: 'desc' },
+   946→    })
+   947→    const userIds = agents.map((a) => a.userId)
+   948→    const users =
+   949→      userIds.length === 0
+   950→        ? []
+   951→        : await db.user.findMany({
+   952→            where: { id: { in: userIds } },
+   953→            select: {
+   954→              id: true,
+   955→              name: true,
+   956→              handle: true,
+   957→              avatarUrl: true,
+   958→              location: true,
+   959→            },
+   960→          })
+   961→    const userById = new Map(users.map((u) => [u.id, u]))
+   962→    const joined = agents.map((a) => ({
+   963→      ...a,
+   964→      user: userById.get(a.userId) ?? null,
+   965→    }))
+   966→    if (!region) return joined
+   967→    const lower = region.toLowerCase()
+   968→    return joined.filter((a) => {
+   969→      try {
+   970→        const regions = JSON.parse(a.regions || '[]') as string[]
+   971→        return regions.some((r) => r.toLowerCase().includes(lower))
+   972→      } catch {
+   973→        return false
+   974→      }
+   975→    })
+   976→  }
+   977→
+   978→  // ── getVerificationHistory ───────────────────────────────────────────────
+   979→
+   980→  /**
+   981→   * Read-only — all of a user's VerificationRequests (with their evidence
+   982→   * metadata + result) and VerificationBadges. NEVER returns evidence
+   983→   * content (`storageRef` is omitted from the response).
+   984→   */
+   985→  async getVerificationHistory(
+   986→    userId: string,
+   987→  ): Promise<VerificationHistoryItem> {
+   988→    const [requests, badges] = await Promise.all([
+   989→      db.verificationRequest.findMany({
+   990→        where: { userId },
+   991→        orderBy: { createdAt: 'desc' },
+   992→        include: {
+   993→          evidence: {
+   994→            select: {
+   995→              id: true,
+   996→              kind: true,
+   997→              hash: true,
+   998→              uploadedBy: true,
+   999→              privateAccess: true,
+  1000→              createdAt: true,
+  1001→            },
+  1002→            orderBy: { createdAt: 'asc' },
+  1003→          },
+  1004→          result: true,
+  1005→        },
+  1006→      }),
+  1007→      db.verificationBadge.findMany({
+  1008→        where: { userId },
+  1009→        orderBy: { createdAt: 'desc' },
+  1010→      }),
+  1011→    ])
+  1012→
+  1013→    return {
+  1014→      requests: requests.map((r) => ({
+  1015→        id: r.id,
+  1016→        category: r.category,
+  1017→        state: r.state,
+  1018→        cost: r.cost,
+  1019→        provider: r.provider,
+  1020→        agentId: r.agentId,
+  1021→        expiresAt: r.expiresAt,
+  1022→        createdAt: r.createdAt,
+  1023→        updatedAt: r.updatedAt,
+  1024→        evidence: r.evidence.map((e) => ({
+  1025→          id: e.id,
+  1026→          kind: e.kind,
+  1027→          hash: e.hash,
+  1028→          uploadedBy: e.uploadedBy,
+  1029→          privateAccess: e.privateAccess,
+  1030→          createdAt: e.createdAt,
+  1031→        })),
+  1032→        result: r.result
+  1033→          ? {
+  1034→              value: r.result.value,
+  1035→              rawScore: r.result.rawScore,
+  1036→              passed: r.result.passed,
+  1037→              notes: r.result.notes,
+  1038→              issuedBy: r.result.issuedBy,
+  1039→              issuedAt: r.result.issuedAt,
+  1040→            }
+  1041→          : null,
+  1042→      })),
+  1043→      badges: badges.map((b) => ({
+  1044→        id: b.id,
+  1045→        category: b.category,
+  1046→        status: b.status,
+  1047→        value: b.value,
+  1048→        provider: b.provider,
+  1049→        issuedAt: b.issuedAt,
+  1050→        expiresAt: b.expiresAt,
+  1051→      })),
+  1052→    }
+  1053→  }
+  1054→}
+  1055→
+  1056→// ─────────────────────────────────────────────────────────────────────────────
+  1057→// Helpers
+  1058→// ─────────────────────────────────────────────────────────────────────────────
+  1059→
+  1060→async function notifyBestEffort(
+  1061→  userId: string,
+  1062→  payload: Parameters<typeof notify>[1],
+  1063→): Promise<void> {
+  1064→  if (!userId) return
+  1065→  try {
+  1066→    await notify(userId, payload)
+  1067→  } catch {
+  1068→    /* best-effort — never block business logic */
+  1069→  }
+  1070→}
+  1071→
+  1072→// ─────────────────────────────────────────────────────────────────────────────
+  1073→// Exported singleton
+  1074→// ─────────────────────────────────────────────────────────────────────────────
+  1075→
+  1076→export const verificationService = new VerificationServiceImpl()
+  1077→
+  1078→// Re-export the NotFoundError so callers can catch state-machine 404s.
+  1079→export { NotFoundError }
+  1080→export type { PrismaTransaction }
+  1081→

@@ -1,84 +1,152 @@
 import { NextResponse } from 'next/server'
 import { db } from '@/lib/db'
-import { getCurrentUser } from '@/lib/domain'
-import type { Wallet } from '@/lib/types'
+import {
+  requireUser,
+  requirePermission,
+  AuthError,
+} from '@/lib/auth/session'
+import { walletService } from '@/lib/payment/wallet-service'
+import { newIdempotencyKey, newRequestId } from '@/lib/crypto'
 
 export const dynamic = 'force-dynamic'
 
 export async function GET() {
-  const me = await getCurrentUser()
-  const config = await db.appConfig.findUnique({ where: { id: 'singleton' } })
+  const requestId = newRequestId()
+  try {
+    const me = await requireUser()
+    const [config, balance, pendingAgg, walletRow] = await Promise.all([
+      db.appConfig.findUnique({ where: { id: 'singleton' } }),
+      walletService.getBalance(me.id, 'tUSD'),
+      db.walletTransaction.aggregate({
+        where: { userId: me.id, type: 'payout', status: 'pending' },
+        _sum: { amount: true },
+      }),
+      db.wallet.findUnique({
+        where: { userId_currency: { userId: me.id, currency: 'tUSD' } },
+      }),
+    ])
 
-  const pendingPayout = await db.transaction.aggregate({
-    where: { userId: me.id, type: 'payout', status: 'pending' },
-    _sum: { amount: true },
-  })
-  const lockedReserve = await db.transaction.aggregate({
-    where: { userId: me.id, type: 'escrow' },
-    _sum: { amount: true },
-  })
+    const user = await db.user.findUnique({ where: { id: me.id } })
+    // Keep the denormalized twinBalance in sync with the wallet.
+    if (user && Math.abs((user.twinBalance ?? 0) - balance.balance) > 0.001) {
+      await db.user.update({
+        where: { id: me.id },
+        data: { twinBalance: balance.balance },
+      })
+    }
 
-  const wallet: Wallet = {
-    balance: me.twinBalance,
-    currency: me.tokenCurrency,
-    walletAddress: me.walletAddress || '',
-    pendingPayout: pendingPayout._sum.amount || 0,
-    lockedReserve: (lockedReserve._sum.amount || 0) + 480, // demo: locked in escrow treasury
+    const wallet = {
+      balance: balance.balance,
+      currency: balance.currency,
+      walletAddress: user?.walletAddress || walletRow?.providerAddress || '',
+      pendingPayout: pendingAgg._sum.amount || 0,
+      lockedReserve: balance.lockedBalance,
+    }
+    return NextResponse.json({ wallet, config })
+  } catch (err) {
+    if (err instanceof AuthError) {
+      return NextResponse.json(
+        { error: err.message, requestId },
+        { status: err.statusCode },
+      )
+    }
+    console.error('[GET /api/wallet]', err)
+    return NextResponse.json(
+      { error: 'Internal error', requestId },
+      { status: 500 },
+    )
   }
-  return NextResponse.json({ wallet, config })
 }
 
-// Deposit or withdraw — simulates the atomic intent pipeline
+// Deposit or withdraw — drives the real wallet-service intent pipeline.
 export async function POST(req: Request) {
-  const me = await getCurrentUser()
-  const body = await req.json()
-  const { action, amount, method } = body // action: deposit | withdraw, method: stripe|paypal|flutterwave|paystack|momo|bank
+  const requestId = newRequestId()
+  try {
+    const body = await req.json()
+    const {
+      action,
+      amount,
+      method = 'stripe',
+    } = body as {
+      action: 'deposit' | 'withdraw'
+      amount: number
+      method?: string
+    }
 
-  if (!amount || amount <= 0)
-    return NextResponse.json({ error: 'Invalid amount' }, { status: 400 })
+    if (!amount || amount <= 0) {
+      return NextResponse.json(
+        { error: 'Invalid amount', requestId },
+        { status: 400 },
+      )
+    }
 
-  const intentId = 'int_' + Math.random().toString(36).slice(2, 10)
-  const steps = ['reserved', 'validated', 'transferring', 'confirmed', 'finalized']
+    const steps = ['reserved', 'validated', 'transferring', 'confirmed', 'finalized']
+    const idempotencyKey = newIdempotencyKey(`wallet_${action}`)
+    const me =
+      action === 'deposit'
+        ? await requirePermission('wallet.deposit')
+        : await requirePermission('wallet.withdraw')
 
-  if (action === 'deposit') {
-    // Mint twin tokens
-    await db.transaction.create({
-      data: {
-        userId: me.id,
-        type: 'deposit',
+    // Ensure the wallet is provisioned (creates a row + provider linkage).
+    await walletService.ensureWallet(me.id, 'tUSD')
+
+    if (action === 'deposit') {
+      const result = await walletService.deposit(
+        me.id,
         amount,
-        currency: me.tokenCurrency,
-        status: 'completed',
-        description: `${method || 'Deposit'} → treasury → mint ${me.tokenCurrency}`,
-        intentId,
-        blockchainHash: '0x' + Math.random().toString(16).slice(2, 34),
-      },
-    })
-    await db.user.update({
-      where: { id: me.id },
-      data: { twinBalance: { increment: amount } },
-    })
-    return NextResponse.json({ ok: true, intentId, steps, amount })
-  } else if (action === 'withdraw') {
-    if (amount > me.twinBalance)
-      return NextResponse.json({ error: 'Insufficient balance' }, { status: 400 })
-    await db.transaction.create({
-      data: {
-        userId: me.id,
-        type: 'withdraw',
-        amount: -amount,
-        currency: me.tokenCurrency,
-        status: 'completed',
-        description: `Burn ${me.tokenCurrency} → treasury releases fiat → ${method || 'bank'}`,
-        intentId,
-        blockchainHash: '0x' + Math.random().toString(16).slice(2, 34),
-      },
-    })
-    await db.user.update({
-      where: { id: me.id },
-      data: { twinBalance: { decrement: amount } },
-    })
-    return NextResponse.json({ ok: true, intentId, steps, amount })
+        'tUSD',
+        method,
+        idempotencyKey,
+        me.id,
+      )
+      // Sync denormalized twinBalance.
+      await db.user.update({
+        where: { id: me.id },
+        data: { twinBalance: result.balanceAfter },
+      })
+      return NextResponse.json({
+        ok: true,
+        intentId: result.intentId,
+        steps,
+        amount,
+      })
+    } else if (action === 'withdraw') {
+      const result = await walletService.withdraw(
+        me.id,
+        amount,
+        'tUSD',
+        method,
+        idempotencyKey,
+        me.id,
+      )
+      await db.user.update({
+        where: { id: me.id },
+        data: { twinBalance: result.balanceAfter },
+      })
+      return NextResponse.json({
+        ok: true,
+        intentId: result.intentId,
+        steps,
+        amount,
+      })
+    }
+    return NextResponse.json(
+      { error: 'Unknown action', requestId },
+      { status: 400 },
+    )
+  } catch (err) {
+    if (err instanceof AuthError) {
+      return NextResponse.json(
+        { error: err.message, requestId },
+        { status: err.statusCode },
+      )
+    }
+    // Surface payment errors (e.g. InsufficientFundsError) with their message.
+    const msg = err instanceof Error ? err.message : 'Internal error'
+    console.error('[POST /api/wallet]', err)
+    return NextResponse.json(
+      { error: msg, requestId },
+      { status: 500 },
+    )
   }
-  return NextResponse.json({ error: 'Unknown action' }, { status: 400 })
 }

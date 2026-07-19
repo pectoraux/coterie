@@ -1,0 +1,1188 @@
+     1→/**
+     2→ * Meeting Verification Service — the real meeting-verification architecture.
+     3→ *
+     4→ * ## Design
+     5→ *
+     6→ * Proximity / BLE / GPS measurements are inherently platform-specific (native
+     7→ * Android & iOS bridges). This module therefore does NOT contain any native
+     8→ * BLE logic in the business layer. Instead it defines:
+     9→ *
+    10→ *   - `ProximityAdapter` — the platform abstraction (start/stop scan, GPS,
+    11→ *     challenge exchange).
+    12→ *   - `WebProximityAdapter` — a browser/dev fallback that uses the Geolocation
+    13→ *     API and SIMULATES BLE discovery (no real BLE in a browser). Clearly
+    14→ *     documented as a dev fallback only.
+    15→ *   - `NativeProximityAdapterStub` — throws on every call. Placeholder that
+    16→ *     Android/iOS bridge implementations will replace.
+    17→ *
+    18→ * The `MeetingVerificationService` orchestrates the meeting lifecycle:
+    19→ *
+    20→ *   pending → handshaking → measuring → verified → syncing → synced
+    21→ *                                   ↘ failed
+    22→ *   (pending|handshaking|measuring) → expired
+    23→ *
+    24→ * State transitions are driven by `advanceMeeting` from `state-machines.ts`,
+    25→ * which atomically writes the new state, sets the proof fields, appends a
+    26→ * `MeetingAuditLog` row (on `verify`), and emits `MeetingVerified` /
+    27→ * `MeetingFailed` outbox events. `MeetingSynced` is intentionally NOT a
+    28→ * domain event — it is recorded only as a `MeetingAuditLog` row (per spec).
+    29→ *
+    30→ * Server-only. No routes. No tests.
+    31→ */
+    32→
+    33→import { db } from '@/lib/db'
+    34→import { eventBus } from '@/lib/events/bus'
+    35→import type { PrismaTransaction } from '@/lib/events/bus'
+    36→import { auditLog } from '@/lib/audit'
+    37→import {
+    38→  contentHash,
+    39→  safeEqual,
+    40→  signProof,
+    41→  shortHash,
+    42→  newIdempotencyKey,
+    43→} from '@/lib/crypto'
+    44→import {
+    45→  advanceMeeting,
+    46→  NotFoundError,
+    47→} from '@/lib/domain-engine/state-machines'
+    48→import { notify } from '@/lib/notifications'
+    49→
+    50→// ─────────────────────────────────────────────────────────────────────────────
+    51→// Runtime configuration
+    52→//
+    53→// The schema's `AppConfig` table doesn't yet carry meeting-specific fields,
+    54→// so these constants live here (env-overridable). Move them to the
+    55→// `appConfig` singleton row when the schema is extended.
+    56→// ─────────────────────────────────────────────────────────────────────────────
+    57→
+    58→export const AppConfig = {
+    59→  /** How long a pending meeting's challenge remains valid (hours). */
+    60→  meetingProofTtlHours: Number(process.env.MEETING_PROOF_TTL_HOURS ?? 24),
+    61→  /** Maximum allowed distance between initiator and receiver (meters). */
+    62→  meetingMinDistanceM: Number(process.env.MEETING_MIN_DISTANCE_M ?? 5),
+    63→  /** Minimum meeting duration (seconds) for a proof to be valid. */
+    64→  meetingMinDurationSec: Number(process.env.MEETING_MIN_DURATION_SEC ?? 60),
+    65→}
+    66→
+    67→/** HMAC secret used to sign / verify meeting proofs. */
+    68→const MEETING_PROOF_SECRET =
+    69→  process.env.MEETING_PROOF_SECRET || 'coterie-meeting-proof-default-secret'
+    70→
+    71→const HOUR_MS = 60 * 60 * 1000
+    72→const EARTH_RADIUS_M = 6371000
+    73→
+    74→// ─────────────────────────────────────────────────────────────────────────────
+    75→// Errors
+    76→// ─────────────────────────────────────────────────────────────────────────────
+    77→
+    78→export interface MeetingErrorOptions {
+    79→  code?: string
+    80→  statusCode?: number
+    81→  details?: Record<string, unknown>
+    82→}
+    83→
+    84→export class MeetingError extends Error {
+    85→  readonly code: string
+    86→  readonly statusCode: number
+    87→  readonly details?: Record<string, unknown>
+    88→
+    89→  constructor(message: string, opts?: MeetingErrorOptions) {
+    90→    super(message)
+    91→    this.name = 'MeetingError'
+    92→    this.code = opts?.code ?? 'MEETING_ERROR'
+    93→    this.statusCode = opts?.statusCode ?? 500
+    94→    this.details = opts?.details
+    95→    Object.setPrototypeOf(this, new.target.prototype)
+    96→  }
+    97→}
+    98→
+    99→// ─────────────────────────────────────────────────────────────────────────────
+   100→// ProximityAdapter — platform abstraction
+   101→// ─────────────────────────────────────────────────────────────────────────────
+   102→
+   103→export interface ProximityDevice {
+   104→  id: string
+   105→  rssi: number
+   106→}
+   107→
+   108→export interface GpsPosition {
+   109→  lat: number
+   110→  lng: number
+   111→  accuracy: number
+   112→  timestamp: number
+   113→}
+   114→
+   115→export interface ChallengeResponse {
+   116→  response: string
+   117→  signature: string
+   118→}
+   119→
+   120→/**
+   121→ * Platform abstraction for proximity verification. Native Android & iOS
+   122→ * clients provide their own implementation that bridges to CoreBluetooth /
+   123→ * BLE / Geolocation APIs. The service never reaches into native code
+   124→ * directly — it always calls through this interface.
+   125→ */
+   126→export interface ProximityAdapter {
+   127→  /** Begin scanning for nearby peer devices. */
+   128→  startScan(): Promise<void>
+   129→  /** Stop an in-progress scan. */
+   130→  stopScan(): Promise<void>
+   131→  /** Register a callback invoked for each discovered device. */
+   132→  onDeviceFound(cb: (device: ProximityDevice) => void): void
+   133→  /** Read the current GPS position from the platform. */
+   134→  getGpsPosition(): Promise<GpsPosition>
+   135→  /**
+   136→   * Send `challenge` to `peerDeviceId` over the established BLE link and
+   137→   * receive the peer's `response` + `signature`. The signature is produced
+   138→   * by the peer's secure enclave / KeyStore over `(challenge|response)`.
+   139→   */
+   140→  exchangeChallenge(peerDeviceId: string, challenge: string): Promise<ChallengeResponse>
+   141→  /** Release all platform resources (scan handles, GPS subscription, etc.). */
+   142→  stop(): Promise<void>
+   143→}
+   144→
+   145→// ─────────────────────────────────────────────────────────────────────────────
+   146→// WebProximityAdapter — browser / dev fallback
+   147→//
+   148→// **DEV FALLBACK ONLY.** Browsers cannot do BLE. This adapter:
+   149→//   - uses `navigator.geolocation` for `getGpsPosition()` (only available
+   150→//     in a secure browser context — server-side calls will throw),
+   151→//   - simulates BLE discovery by emitting fake devices on an interval,
+   152→//   - simulates `exchangeChallenge` by echoing a deterministic response
+   153→//     signed with the shared `MEETING_PROOF_SECRET` (so the proof pipeline
+   154→//     can be exercised end-to-end without native code).
+   155→// ─────────────────────────────────────────────────────────────────────────────
+   156→
+   157→export class WebProximityAdapter implements ProximityAdapter {
+   158→  private readonly callbacks = new Set<(device: ProximityDevice) => void>()
+   159→  private scanTimer: ReturnType<typeof setInterval> | null = null
+   160→  private scanned = 0
+   161→
+   162→  async startScan(): Promise<void> {
+   163→    if (this.scanTimer) return
+   164→    // Simulate BLE discovery: emit one fake device every ~2s.
+   165→    this.scanTimer = setInterval(() => {
+   166→      this.scanned++
+   167→      const device: ProximityDevice = {
+   168→        id: `web-sim-${this.scanned.toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+   169→        // RSSI in [-95, -35] dBm — typical close-range BLE readings.
+   170→        rssi: -95 + Math.floor(Math.random() * 60),
+   171→      }
+   172→      for (const cb of this.callbacks) cb(device)
+   173→    }, 2000)
+   174→  }
+   175→
+   176→  async stopScan(): Promise<void> {
+   177→    if (this.scanTimer) {
+   178→      clearInterval(this.scanTimer)
+   179→      this.scanTimer = null
+   180→    }
+   181→  }
+   182→
+   183→  onDeviceFound(cb: (device: ProximityDevice) => void): void {
+   184→    this.callbacks.add(cb)
+   185→  }
+   186→
+   187→  async getGpsPosition(): Promise<GpsPosition> {
+   188→    const nav = (
+   189→      globalThis as { navigator?: { geolocation?: Geolocation } }
+   190→    ).navigator
+   191→    if (!nav?.geolocation) {
+   192→      throw new MeetingError(
+   193→        'Geolocation API not available in this environment (use a native adapter).',
+   194→        {
+   195→          code: 'GEOLOCATION_UNAVAILABLE',
+   196→          statusCode: 400,
+   197→        },
+   198→      )
+   199→    }
+   200→    return new Promise<GpsPosition>((resolve, reject) => {
+   201→      nav.geolocation!.getCurrentPosition(
+   202→        (pos) =>
+   203→          resolve({
+   204→            lat: pos.coords.latitude,
+   205→            lng: pos.coords.longitude,
+   206→            accuracy: pos.coords.accuracy,
+   207→            timestamp: pos.timestamp,
+   208→          }),
+   209→        (err) =>
+   210→          reject(
+   211→            new MeetingError(`Geolocation error: ${err.message}`, {
+   212→              code: 'GEOLOCATION_ERROR',
+   213→              statusCode: 400,
+   214→            }),
+   215→          ),
+   216→        { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 },
+   217→      )
+   218→    })
+   219→  }
+   220→
+   221→  async exchangeChallenge(
+   222→    peerDeviceId: string,
+   223→    challenge: string,
+   224→  ): Promise<ChallengeResponse> {
+   225→    // Web fallback: derive a deterministic response and sign it with the
+   226→    // shared secret so the proof pipeline can validate end-to-end.
+   227→    const response = 'web-' + shortHash(challenge + '|' + peerDeviceId, 12)
+   228→    const signature = signProof(
+   229→      challenge + '|' + response,
+   230→      MEETING_PROOF_SECRET,
+   231→    )
+   232→    return { response, signature }
+   233→  }
+   234→
+   235→  async stop(): Promise<void> {
+   236→    await this.stopScan()
+   237→    this.callbacks.clear()
+   238→  }
+   239→}
+   240→
+   241→// ─────────────────────────────────────────────────────────────────────────────
+   242→// NativeProximityAdapterStub — placeholder for iOS/Android bridges
+   243→// ─────────────────────────────────────────────────────────────────────────────
+   244→
+   245→/**
+   246→ * Throws "Native adapter not implemented for this platform" on every call.
+   247→ * Ship this in any non-native build; replace with a real bridge adapter
+   248→ * (iOS CoreBluetooth / Android BLE) inside the native app shells.
+   249→ */
+   250→export class NativeProximityAdapterStub implements ProximityAdapter {
+   251→  private notImplemented(): never {
+   252→    throw new MeetingError(
+   253→      'Native adapter not implemented for this platform',
+   254→      {
+   255→        code: 'NATIVE_ADAPTER_NOT_IMPLEMENTED',
+   256→        statusCode: 501,
+   257→      },
+   258→    )
+   259→  }
+   260→
+   261→  async startScan(): Promise<void> {
+   262→    this.notImplemented()
+   263→  }
+   264→  async stopScan(): Promise<void> {
+   265→    this.notImplemented()
+   266→  }
+   267→  onDeviceFound(): void {
+   268→    this.notImplemented()
+   269→  }
+   270→  async getGpsPosition(): Promise<GpsPosition> {
+   271→    this.notImplemented()
+   272→  }
+   273→  async exchangeChallenge(): Promise<ChallengeResponse> {
+   274→    this.notImplemented()
+   275→  }
+   276→  async stop(): Promise<void> {
+   277→    this.notImplemented()
+   278→  }
+   279→}
+   280→
+   281→// ─────────────────────────────────────────────────────────────────────────────
+   282→// MeetingProof — the signed, tamper-evident proof record
+   283→// ─────────────────────────────────────────────────────────────────────────────
+   284→
+   285→export interface MeetingProof {
+   286→  meetingId: string
+   287→  initiatorId: string
+   288→  receiverId: string
+   289→  distanceM: number
+   290→  durationSec: number
+   291→  gpsInitiator: GpsPosition | null
+   292→  gpsReceiver: GpsPosition | null
+   293→  bleRssi: number | null
+   294→  challenge: string
+   295→  response: string
+   296→  signature: string
+   297→  proofHash: string
+   298→  createdAt: Date
+   299→  expiresAt: Date
+   300→}
+   301→
+   302→// ─────────────────────────────────────────────────────────────────────────────
+   303→// Helpers
+   304→// ─────────────────────────────────────────────────────────────────────────────
+   305→
+   306→/** Random challenge string (256 bits of entropy, hex). */
+   307→function generateChallenge(): string {
+   308→  // 32 bytes → 64 hex chars. Uses Web Crypto via Node's crypto through
+   309→  // `newIdempotencyKey`'s randomUUID (128 bits) doubled for a 256-bit token.
+   310→  return newIdempotencyKey('mvg').replace(/^mvg_/, '') + newIdempotencyKey('mvg').replace(/^mvg_/, '')
+   311→}
+   312→
+   313→/** Great-circle distance in meters between two GPS coords (haversine). */
+   314→function haversineM(
+   315→  a: { lat: number; lng: number },
+   316→  b: { lat: number; lng: number },
+   317→): number {
+   318→  const toRad = (d: number) => (d * Math.PI) / 180
+   319→  const dLat = toRad(b.lat - a.lat)
+   320→  const dLng = toRad(b.lng - a.lng)
+   321→  const s =
+   322→    Math.sin(dLat / 2) ** 2 +
+   323→    Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * Math.sin(dLng / 2) ** 2
+   324→  return 2 * EARTH_RADIUS_M * Math.asin(Math.sqrt(s))
+   325→}
+   326→
+   327→/** Stable payload string used to (re)compute `proofHash` + `signature`. */
+   328→function proofPayload(p: {
+   329→  meetingId: string
+   330→  initiatorId: string
+   331→  receiverId: string
+   332→  distanceM: number
+   333→  durationSec: number
+   334→  gpsInitiator: GpsPosition | null
+   335→  gpsReceiver: GpsPosition | null
+   336→  bleRssi: number | null
+   337→  challenge: string
+   338→  response: string
+   339→}): string {
+   340→  return JSON.stringify({
+   341→    meetingId: p.meetingId,
+   342→    initiatorId: p.initiatorId,
+   343→    receiverId: p.receiverId,
+   344→    distanceM: p.distanceM,
+   345→    durationSec: p.durationSec,
+   346→    gpsInitiator: p.gpsInitiator,
+   347→    gpsReceiver: p.gpsReceiver,
+   348→    bleRssi: p.bleRssi,
+   349→    challenge: p.challenge,
+   350→    response: p.response,
+   351→  })
+   352→}
+   353→
+   354→async function notifyBestEffort(
+   355→  userId: string,
+   356→  payload: Parameters<typeof notify>[1],
+   357→): Promise<void> {
+   358→  if (!userId) return
+   359→  try {
+   360→    await notify(userId, payload)
+   361→  } catch {
+   362→    /* best-effort */
+   363→  }
+   364→}
+   365→
+   366→// ─────────────────────────────────────────────────────────────────────────────
+   367→// MeetingVerificationService
+   368→// ─────────────────────────────────────────────────────────────────────────────
+   369→
+   370→export interface InitiateMeetingResult {
+   371→  meeting: {
+   372→    id: string
+   373→    partnershipId: string | null
+   374→    initiatorId: string
+   375→    receiverId: string
+   376→    state: string
+   377→    expiresAt: Date
+   378→    createdAt: Date
+   379→  }
+   380→  challenge: string
+   381→}
+   382→
+   383→export interface FraudDetectionResult {
+   384→  fraud: boolean
+   385→  flags: string[]
+   386→}
+   387→
+   388→class MeetingVerificationService {
+   389→  private adapter: ProximityAdapter
+   390→
+   391→  constructor(adapter: ProximityAdapter) {
+   392→    this.adapter = adapter
+   393→  }
+   394→
+   395→  /** Swap the active ProximityAdapter (e.g. native bridge is initialised). */
+   396→  setProximityAdapter(adapter: ProximityAdapter): void {
+   397→    this.adapter = adapter
+   398→  }
+   399→
+   400→  /** Read-only access to the current adapter (mainly for tests/inspection). */
+   401→  getProximityAdapter(): ProximityAdapter {
+   402→    return this.adapter
+   403→  }
+   404→
+   405→  // ── initiateMeeting ──────────────────────────────────────────────────────
+   406→
+   407→  /**
+   408→   * Create a Meeting (state='pending'), generate a fresh `challenge`, and
+   409→   * set `expiresAt = now + AppConfig.meetingProofTtlHours`. Returns the
+   410→   * meeting + the challenge for the client to feed into
+   411→   * `adapter.exchangeChallenge`.
+   412→   */
+   413→  async initiateMeeting(
+   414→    partnershipId: string | null,
+   415→    initiatorId: string,
+   416→    receiverId: string,
+   417→    actorId?: string,
+   418→  ): Promise<InitiateMeetingResult> {
+   419→    if (!initiatorId || !receiverId) {
+   420→      throw new MeetingError('initiatorId and receiverId are required', {
+   421→        code: 'INVALID_INPUT',
+   422→        statusCode: 400,
+   423→      })
+   424→    }
+   425→    if (initiatorId === receiverId) {
+   426→      throw new MeetingError(
+   427→        'initiatorId and receiverId must differ',
+   428→        { code: 'INVALID_INPUT', statusCode: 400 },
+   429→      )
+   430→    }
+   431→    const challenge = generateChallenge()
+   432→    const expiresAt = new Date(
+   433→      Date.now() + AppConfig.meetingProofTtlHours * HOUR_MS,
+   434→    )
+   435→
+   436→    const meeting = await db.$transaction(async (t) => {
+   437→      const m = await t.meeting.create({
+   438→        data: {
+   439→          partnershipId,
+   440→          initiatorId,
+   441→          receiverId,
+   442→          state: 'pending',
+   443→          challenge,
+   444→          expiresAt,
+   445→        },
+   446→      })
+   447→      await t.meetingAuditLog.create({
+   448→        data: {
+   449→          meetingId: m.id,
+   450→          event: 'created',
+   451→          detail: JSON.stringify({
+   452→            partnershipId,
+   453→            initiatorId,
+   454→            receiverId,
+   455→            expiresAt: expiresAt.toISOString(),
+   456→          }),
+   457→        },
+   458→      })
+   459→      await eventBus.append(t, {
+   460→        eventType: 'MeetingInitiated',
+   461→        aggregateType: 'Meeting',
+   462→        aggregateId: m.id,
+   463→        actorId: actorId ?? initiatorId,
+   464→        partnershipId: partnershipId ?? null,
+   465→        payload: {
+   466→          meetingId: m.id,
+   467→          partnershipId: partnershipId ?? '',
+   468→          initiatorId,
+   469→          receiverId,
+   470→          expiresAt: expiresAt.toISOString(),
+   471→        },
+   472→      })
+   473→      await auditLog({
+   474→        action: 'meeting.initiate',
+   475→        entityType: 'Meeting',
+   476→        entityId: m.id,
+   477→        actorId: actorId ?? initiatorId,
+   478→        after: {
+   479→          partnershipId,
+   480→          initiatorId,
+   481→          receiverId,
+   482→          expiresAt: expiresAt.toISOString(),
+   483→        },
+   484→        relations: partnershipId
+   485→          ? [{ entityType: 'Partnership', entityId: partnershipId }]
+   486→          : undefined,
+   487→        tx: t,
+   488→      })
+   489→      return m
+   490→    })
+   491→
+   492→    return {
+   493→      meeting: {
+   494→        id: meeting.id,
+   495→        partnershipId: meeting.partnershipId,
+   496→        initiatorId: meeting.initiatorId,
+   497→        receiverId: meeting.receiverId,
+   498→        state: meeting.state,
+   499→        expiresAt: meeting.expiresAt ?? expiresAt,
+   500→        createdAt: meeting.createdAt,
+   501→      },
+   502→      challenge,
+   503→    }
+   504→  }
+   505→
+   506→  // ── beginHandshake ───────────────────────────────────────────────────────
+   507→
+   508→  /**
+   509→   * Advance `pending → handshaking` and use the supplied adapter to exchange
+   510→   * the challenge with the peer device. Persists the response + signature on
+   511→   * the meeting and appends a `handshake` audit-log row.
+   512→   */
+   513→  async beginHandshake(
+   514→    meetingId: string,
+   515→    peerDeviceId: string,
+   516→    adapter: ProximityAdapter = this.adapter,
+   517→  ): Promise<{
+   518→    meetingId: string
+   519→    state: string
+   520→    response: string
+   521→    signature: string
+   522→  }> {
+   523→    return db.$transaction(async (t) => {
+   524→      const meeting = await t.meeting.findUnique({ where: { id: meetingId } })
+   525→      if (!meeting) {
+   526→        throw new MeetingError('Meeting not found', {
+   527→          code: 'NOT_FOUND',
+   528→          statusCode: 404,
+   529→          details: { meetingId },
+   530→        })
+   531→      }
+   532→      if (!meeting.challenge) {
+   533→        throw new MeetingError(
+   534→          'Meeting has no challenge — was it initiated correctly?',
+   535→          { code: 'NO_CHALLENGE', statusCode: 409, details: { meetingId } },
+   536→        )
+   537→      }
+   538→
+   539→      // Perform the platform-side challenge exchange OUTSIDE the DB tx
+   540→      // would be cleaner, but we want the audit row to reflect what actually
+   541→      // happened. The adapter is invoked synchronously here; if it fails, the
+   542→      // tx rolls back and the meeting stays in `pending`.
+   543→      let exchanged: ChallengeResponse
+   544→      try {
+   545→        exchanged = await adapter.exchangeChallenge(
+   546→          peerDeviceId,
+   547→          meeting.challenge,
+   548→        )
+   549→      } catch (err) {
+   550→        await t.meetingAuditLog.create({
+   551→          data: {
+   552→            meetingId,
+   553→            event: 'handshake',
+   554→            detail: JSON.stringify({
+   555→              peerDeviceId,
+   556→              error: err instanceof Error ? err.message : String(err),
+   557→              outcome: 'failed',
+   558→            }),
+   559→          },
+   560→        })
+   561→        throw new MeetingError(
+   562→          `Handshake failed: ${err instanceof Error ? err.message : String(err)}`,
+   563→          {
+   564→            code: 'HANDSHAKE_FAILED',
+   565→            statusCode: 502,
+   566→            details: { meetingId, peerDeviceId },
+   567→          },
+   568→        )
+   569→      }
+   570→
+   571→      const updated = await advanceMeeting(t, meetingId, 'handshake', {
+   572→        actorId: meeting.initiatorId,
+   573→        challenge: meeting.challenge,
+   574→        response: exchanged.response,
+   575→        signature: exchanged.signature,
+   576→      })
+   577→
+   578→      await t.meetingAuditLog.create({
+   579→        data: {
+   580→          meetingId,
+   581→          event: 'handshake',
+   582→          detail: JSON.stringify({
+   583→            peerDeviceId,
+   584→            response: exchanged.response,
+   585→            outcome: 'ok',
+   586→          }),
+   587→        },
+   588→      })
+   589→
+   590→      await auditLog({
+   591→        action: 'meeting.handshake',
+   592→        entityType: 'Meeting',
+   593→        entityId: meetingId,
+   594→        actorId: meeting.initiatorId,
+   595→        after: { state: updated.state, peerDeviceId },
+   596→        tx: t,
+   597→      })
+   598→
+   599→      return {
+   600→        meetingId: updated.id,
+   601→        state: updated.state,
+   602→        response: exchanged.response,
+   603→        signature: exchanged.signature,
+   604→      }
+   605→    })
+   606→  }
+   607→
+   608→  // ── beginMeasurement ─────────────────────────────────────────────────────
+   609→
+   610→  /** Advance `handshaking → measuring`. */
+   611→  async beginMeasurement(meetingId: string): Promise<{
+   612→    meetingId: string
+   613→    state: string
+   614→  }> {
+   615→    return db.$transaction(async (t) => {
+   616→      const updated = await advanceMeeting(t, meetingId, 'measure', {})
+   617→      await t.meetingAuditLog.create({
+   618→        data: {
+   619→          meetingId,
+   620→          event: 'proximity_ok',
+   621→          detail: JSON.stringify({ state: updated.state }),
+   622→        },
+   623→      })
+   624→      return { meetingId: updated.id, state: updated.state }
+   625→    })
+   626→  }
+   627→
+   628→  // ── submitProof ──────────────────────────────────────────────────────────
+   629→
+   630→  /**
+   631→   * Validate + persist a meeting proof. Validation rules:
+   632→   *   - `distanceM <= AppConfig.meetingMinDistanceM`
+   633→   *   - `durationSec >= AppConfig.meetingMinDurationSec`
+   634→   *   - signature valid (`signProof(payload, secret)` recompute + compare)
+   635→   *   - `proofHash` matches `contentHash(payload)`
+   636→   *
+   637→   * On success: advances `measuring → verified` (the state machine writes a
+   638→   * `MeetingAuditLog` row + sets all proof fields + emits `MeetingVerified`),
+   639→   * then `verified → syncing → synced` (background sync simulated).
+   640→   *
+   641→   * On failure: advances `measuring → failed` with `failureReason`, emits
+   642→   * `MeetingFailed`, and stores the fraud flags on the meeting.
+   643→   *
+   644→   * Idempotent — re-submitting an identical proof for an already-verified
+   645→   * meeting returns the existing state without re-running validation.
+   646→   */
+   647→  async submitProof(
+   648→    meetingId: string,
+   649→    proof: Partial<MeetingProof>,
+   650→    actorId?: string,
+   651→  ): Promise<{
+   652→    meetingId: string
+   653→    state: string
+   654→    fraudFlags: string[]
+   655→  }> {
+   656→    const meeting = await db.meeting.findUnique({ where: { id: meetingId } })
+   657→    if (!meeting) {
+   658→      throw new MeetingError('Meeting not found', {
+   659→        code: 'NOT_FOUND',
+   660→        statusCode: 404,
+   661→        details: { meetingId },
+   662→      })
+   663→    }
+   664→
+   665→    // Idempotent: already verified/synced.
+   666→    if (
+   667→      meeting.state === 'verified' ||
+   668→      meeting.state === 'syncing' ||
+   669→      meeting.state === 'synced'
+   670→    ) {
+   671→      return {
+   672→        meetingId: meeting.id,
+   673→        state: meeting.state,
+   674→        fraudFlags: parseFraudFlags(meeting.fraudFlags),
+   675→      }
+   676→    }
+   677→    // Idempotent: already failed.
+   678→    if (meeting.state === 'failed') {
+   679→      return {
+   680→        meetingId: meeting.id,
+   681→        state: meeting.state,
+   682→        fraudFlags: parseFraudFlags(meeting.fraudFlags),
+   683→      }
+   684→    }
+   685→
+   686→    const distanceM = proof.distanceM ?? 0
+   687→    const durationSec = proof.durationSec ?? 0
+   688→    const gpsInitiator = proof.gpsInitiator ?? null
+   689→    const gpsReceiver = proof.gpsReceiver ?? null
+   690→    const bleRssi = proof.bleRssi ?? null
+   691→    const challenge = proof.challenge ?? meeting.challenge ?? ''
+   692→    const response = proof.response ?? meeting.response ?? ''
+   693→    const signature = proof.signature ?? meeting.signature ?? ''
+   694→
+   695→    const payloadStr = proofPayload({
+   696→      meetingId,
+   697→      initiatorId: meeting.initiatorId,
+   698→      receiverId: meeting.receiverId,
+   699→      distanceM,
+   700→      durationSec,
+   701→      gpsInitiator,
+   702→      gpsReceiver,
+   703→      bleRssi,
+   704→      challenge,
+   705→      response,
+   706→    })
+   707→    const expectedHash = contentHash(payloadStr)
+   708→    const expectedSig = signProof(payloadStr, MEETING_PROOF_SECRET)
+   709→
+   710→    const flags: string[] = []
+   711→    if (distanceM > AppConfig.meetingMinDistanceM) {
+   712→      flags.push(`distance_exceeded:${distanceM}m>${AppConfig.meetingMinDistanceM}m`)
+   713→    }
+   714→    if (durationSec < AppConfig.meetingMinDurationSec) {
+   715→      flags.push(`duration_too_short:${durationSec}s<${AppConfig.meetingMinDurationSec}s`)
+   716→    }
+   717→    if (!proof.proofHash || !safeEqual(proof.proofHash, expectedHash)) {
+   718→      flags.push('proof_hash_mismatch')
+   719→    }
+   720→    if (!signature || !safeEqual(signature, expectedSig)) {
+   721→      flags.push('signature_invalid')
+   722→    }
+   723→    if (!challenge) {
+   724→      flags.push('missing_challenge')
+   725→    }
+   726→
+   727→    // ── Invalid proof path ─────────────────────────────────────────────────
+   728→    if (flags.length > 0) {
+   729→      return db.$transaction(async (t) => {
+   730→        // Move handshaking/measuring → failed.
+   731→        const updated = await advanceMeeting(t, meetingId, 'fail', {
+   732→          actorId,
+   733→          failureReason: flags.join(';'),
+   734→        })
+   735→        await t.meeting.update({
+   736→          where: { id: meetingId },
+   737→          data: {
+   738→            distanceM,
+   739→            durationSec,
+   740→            bleRssi,
+   741→            // Prisma's `Json?` field type rejects raw `null` — only set the
+   742→            // GPS fields when we actually have a position; otherwise leave
+   743→            // whatever was already stored untouched.
+   744→            ...(gpsInitiator ? { gpsInitiator: gpsInitiator as object } : {}),
+   745→            ...(gpsReceiver ? { gpsReceiver: gpsReceiver as object } : {}),
+   746→            fraudFlags: JSON.stringify(flags),
+   747→          },
+   748→        })
+   749→        await t.meetingAuditLog.create({
+   750→          data: {
+   751→            meetingId,
+   752→            event: 'fraud_detected',
+   753→            detail: JSON.stringify({ flags, distanceM, durationSec }),
+   754→          },
+   755→        })
+   756→        await auditLog({
+   757→          action: 'meeting.proof.rejected',
+   758→          entityType: 'Meeting',
+   759→          entityId: meetingId,
+   760→          actorId: actorId ?? null,
+   761→          after: { state: updated.state, flags },
+   762→          tx: t,
+   763→        })
+   764→        return {
+   765→          meetingId: updated.id,
+   766→          state: updated.state,
+   767→          fraudFlags: flags,
+   768→        }
+   769→      })
+   770→    }
+   771→
+   772→    // ── Valid proof path ───────────────────────────────────────────────────
+   773→    const result = await db.$transaction(async (t) => {
+   774→      // measuring → verified (state machine writes audit row + emits
+   775→      // MeetingVerified + sets proof fields).
+   776→      const verified = await advanceMeeting(t, meetingId, 'verify', {
+   777→        actorId,
+   778→        distanceM,
+   779→        durationSec,
+   780→        proofHash: expectedHash,
+   781→        signature,
+   782→        challenge,
+   783→        response,
+   784→        deviceIdInitiator: proof.meetingId ? meeting.initiatorId : undefined,
+   785→        deviceIdReceiver: meeting.receiverId,
+   786→        gpsInitiator: gpsInitiator as object | null,
+   787→        gpsReceiver: gpsReceiver as object | null,
+   788→        bleRssi: bleRssi ?? undefined,
+   789→      })
+   790→
+   791→      // Persist remaining proof fields not handled by advanceMeeting.
+   792→      await t.meeting.update({
+   793→        where: { id: meetingId },
+   794→        data: {
+   795→          fraudFlags: JSON.stringify([]),
+   796→          deviceIdInitiator: meeting.initiatorId,
+   797→          deviceIdReceiver: meeting.receiverId,
+   798→        },
+   799→      })
+   800→
+   801→      // Background sync: verified → syncing → synced (simulated).
+   802→      const syncing = await advanceMeeting(t, meetingId, 'sync_start', { actorId })
+   803→      await t.meetingAuditLog.create({
+   804→        data: {
+   805→          meetingId,
+   806→          event: 'sync_started',
+   807→          detail: JSON.stringify({ at: new Date().toISOString() }),
+   808→        },
+   809→      })
+   810→      const synced = await advanceMeeting(t, meetingId, 'sync_complete', { actorId })
+   811→      await t.meetingAuditLog.create({
+   812→        data: {
+   813→          meetingId,
+   814→          event: 'sync_completed',
+   815→          detail: JSON.stringify({ at: new Date().toISOString() }),
+   816→        },
+   817→      })
+   818→
+   819→      await auditLog({
+   820→        action: 'meeting.proof.verified',
+   821→        entityType: 'Meeting',
+   822→        entityId: meetingId,
+   823→        actorId: actorId ?? null,
+   824→        after: {
+   825→          state: synced.state,
+   826→          distanceM,
+   827→          durationSec,
+   828→          proofHash: expectedHash,
+   829→        },
+   830→        relations: meeting.partnershipId
+   831→          ? [{ entityType: 'Partnership', entityId: meeting.partnershipId }]
+   832→          : undefined,
+   833→        tx: t,
+   834→      })
+   835→
+   836→      return {
+   837→        meetingId: verified.id,
+   838→        state: synced.state,
+   839→        fraudFlags: [] as string[],
+   840→        initiatorId: meeting.initiatorId,
+   841→        receiverId: meeting.receiverId,
+   842→        partnershipId: meeting.partnershipId,
+   843→      }
+   844→    })
+   845→
+   846→    // Post-commit notifications (best-effort).
+   847→    await notifyBestEffort(result.initiatorId, {
+   848→      type: 'meeting.verified',
+   849→      title: 'Meeting verified',
+   850→      body: 'Your meeting proof has been verified and synced.',
+   851→      data: { meetingId: result.meetingId },
+   852→    })
+   853→    await notifyBestEffort(result.receiverId, {
+   854→      type: 'meeting.verified',
+   855→      title: 'Meeting verified',
+   856→      body: 'A meeting with your subscriber has been verified.',
+   857→      data: { meetingId: result.meetingId },
+   858→    })
+   859→
+   860→    return {
+   861→      meetingId: result.meetingId,
+   862→      state: result.state,
+   863→      fraudFlags: result.fraudFlags,
+   864→    }
+   865→  }
+   866→
+   867→  // ── detectFraud ──────────────────────────────────────────────────────────
+   868→
+   869→  /**
+   870→   * Run a battery of plausibility checks against the meeting's stored proof.
+   871→   * Returns `{ fraud, flags }`:
+   872→   *   - GPS coords plausible: initiator & receiver within ~5m of each other
+   873→   *     AND within 1km of the partnership's profile location (if any).
+   874→   *   - BLE rssi reasonable (>-100 dBm).
+   875→   *   - Duration continuous (durationSec >= minDurationSec).
+   876→   *   - No prior verified meeting for the same partnership+day.
+   877→   *   - Signature matches.
+   878→   */
+   879→  async detectFraud(meetingId: string): Promise<FraudDetectionResult> {
+   880→    const meeting = await db.meeting.findUnique({
+   881→      where: { id: meetingId },
+   882→    })
+   883→    if (!meeting) {
+   884→      throw new MeetingError('Meeting not found', {
+   885→        code: 'NOT_FOUND',
+   886→        statusCode: 404,
+   887→        details: { meetingId },
+   888→      })
+   889→    }
+   890→
+   891→    const flags: string[] = []
+   892→
+   893→    // GPS plausibility.
+   894→    let gpsInit: GpsPosition | null = null
+   895→    let gpsRecv: GpsPosition | null = null
+   896→    try {
+   897→      if (meeting.gpsInitiator && typeof meeting.gpsInitiator === 'object') {
+   898→        gpsInit = meeting.gpsInitiator as unknown as GpsPosition
+   899→      }
+   900→    } catch {
+   901→      /* ignore */
+   902→    }
+   903→    try {
+   904→      if (meeting.gpsReceiver && typeof meeting.gpsReceiver === 'object') {
+   905→        gpsRecv = meeting.gpsReceiver as unknown as GpsPosition
+   906→      }
+   907→    } catch {
+   908→      /* ignore */
+   909→    }
+   910→
+   911→    if (!gpsInit || !gpsRecv) {
+   912→      flags.push('gps_missing')
+   913→    } else {
+   914→      const pairDist = haversineM(gpsInit, gpsRecv)
+   915→      if (pairDist > 5) {
+   916→        flags.push(`gps_pair_too_far:${pairDist.toFixed(1)}m`)
+   917→      }
+   918→      if (meeting.partnershipId) {
+   919→        const profile = await db.partnership.findUnique({
+   920→          where: { id: meeting.partnershipId },
+   921→          select: { profile: { select: { lat: true, lng: true, city: true } } },
+   922→        })
+   923→        if (profile?.profile) {
+   924→          const p = profile.profile
+   925→          const distInit = haversineM(gpsInit, { lat: p.lat, lng: p.lng })
+   926→          const distRecv = haversineM(gpsRecv, { lat: p.lat, lng: p.lng })
+   927→          if (distInit > 1000) {
+   928→            flags.push(`gps_initiator_far_from_profile:${distInit.toFixed(0)}m`)
+   929→          }
+   930→          if (distRecv > 1000) {
+   931→            flags.push(`gps_receiver_far_from_profile:${distRecv.toFixed(0)}m`)
+   932→          }
+   933→        }
+   934→      }
+   935→    }
+   936→
+   937→    // BLE RSSI.
+   938→    if (meeting.bleRssi == null || meeting.bleRssi <= -100) {
+   939→      flags.push(`ble_rssi_unreasonable:${meeting.bleRssi ?? 'null'}`)
+   940→    }
+   941→
+   942→    // Duration.
+   943→    if (
+   944→      meeting.durationSec == null ||
+   945→      meeting.durationSec < AppConfig.meetingMinDurationSec
+   946→    ) {
+   947→      flags.push(
+   948→        `duration_too_short:${meeting.durationSec ?? 0}s<${AppConfig.meetingMinDurationSec}s`,
+   949→      )
+   950→    }
+   951→
+   952→    // Signature.
+   953→    if (meeting.challenge && meeting.response && meeting.signature) {
+   954→      const payloadStr = proofPayload({
+   955→        meetingId: meeting.id,
+   956→        initiatorId: meeting.initiatorId,
+   957→        receiverId: meeting.receiverId,
+   958→        distanceM: meeting.distanceM ?? 0,
+   959→        durationSec: meeting.durationSec ?? 0,
+   960→        gpsInitiator: gpsInit,
+   961→        gpsReceiver: gpsRecv,
+   962→        bleRssi: meeting.bleRssi,
+   963→        challenge: meeting.challenge,
+   964→        response: meeting.response,
+   965→      })
+   966→      const expectedSig = signProof(payloadStr, MEETING_PROOF_SECRET)
+   967→      if (!safeEqual(expectedSig, meeting.signature)) {
+   968→        flags.push('signature_mismatch')
+   969→      }
+   970→    } else {
+   971→      flags.push('signature_missing')
+   972→    }
+   973→
+   974→    // Duplicate verified meeting same partnership+day.
+   975→    if (meeting.partnershipId && meeting.verifiedAt) {
+   976→      const dayStart = new Date(meeting.verifiedAt)
+   977→      dayStart.setHours(0, 0, 0, 0)
+   978→      const dayEnd = new Date(dayStart)
+   979→      dayEnd.setDate(dayEnd.getDate() + 1)
+   980→      const dup = await db.meeting.findFirst({
+   981→        where: {
+   982→          partnershipId: meeting.partnershipId,
+   983→          state: 'verified',
+   984→          verifiedAt: { gte: dayStart, lt: dayEnd },
+   985→          NOT: { id: meeting.id },
+   986→        },
+   987→        select: { id: true },
+   988→      })
+   989→      if (dup) {
+   990→        flags.push(`duplicate_verified_meeting_same_day:${dup.id}`)
+   991→      }
+   992→    }
+   993→
+   994→    return { fraud: flags.length > 0, flags }
+   995→  }
+   996→
+   997→  // ── syncMeeting ──────────────────────────────────────────────────────────
+   998→
+   999→  /**
+  1000→   * Advance `syncing → synced` for an offline-collected proof that has since
+  1001→   * regained connectivity. Writes a `sync_completed` MeetingAuditLog row
+  1002→   * (NOT a domain event — per spec, sync is an internal audit concern).
+  1003→   */
+  1004→  async syncMeeting(meetingId: string): Promise<{
+  1005→    meetingId: string
+  1006→    state: string
+  1007→  }> {
+  1008→    return db.$transaction(async (t) => {
+  1009→      const meeting = await t.meeting.findUnique({ where: { id: meetingId } })
+  1010→      if (!meeting) {
+  1011→        throw new MeetingError('Meeting not found', {
+  1012→          code: 'NOT_FOUND',
+  1013→          statusCode: 404,
+  1014→          details: { meetingId },
+  1015→        })
+  1016→      }
+  1017→      // If we're not yet in 'syncing', advance there first.
+  1018→      let state = meeting.state
+  1019→      if (state === 'verified') {
+  1020→        const syncing = await advanceMeeting(t, meetingId, 'sync_start', {})
+  1021→        state = syncing.state
+  1022→        await t.meetingAuditLog.create({
+  1023→          data: {
+  1024→            meetingId,
+  1025→            event: 'sync_started',
+  1026→            detail: JSON.stringify({ at: new Date().toISOString() }),
+  1027→          },
+  1028→        })
+  1029→      }
+  1030→      if (state !== 'syncing') {
+  1031→        throw new MeetingError(
+  1032→          `Cannot sync meeting in state '${state}' (expected 'syncing' or 'verified')`,
+  1033→          {
+  1034→            code: 'INVALID_STATE',
+  1035→            statusCode: 409,
+  1036→            details: { meetingId, state },
+  1037→          },
+  1038→        )
+  1039→      }
+  1040→      const synced = await advanceMeeting(t, meetingId, 'sync_complete', {})
+  1041→      await t.meetingAuditLog.create({
+  1042→        data: {
+  1043→          meetingId,
+  1044→          event: 'sync_completed',
+  1045→          detail: JSON.stringify({ at: new Date().toISOString() }),
+  1046→        },
+  1047→      })
+  1048→      await auditLog({
+  1049→        action: 'meeting.synced',
+  1050→        entityType: 'Meeting',
+  1051→        entityId: meetingId,
+  1052→        after: { state: synced.state },
+  1053→        tx: t,
+  1054→      })
+  1055→      return { meetingId: synced.id, state: synced.state }
+  1056→    })
+  1057→  }
+  1058→
+  1059→  // ── expireMeetings ───────────────────────────────────────────────────────
+  1060→
+  1061→  /**
+  1062→   * Cron entry point — for any meeting in {pending, handshaking, measuring}
+  1063→   * whose `expiresAt` has passed, advance → 'expired'. Returns the count.
+  1064→   */
+  1065→  async expireMeetings(): Promise<number> {
+  1066→    const now = new Date()
+  1067→    const stale = await db.meeting.findMany({
+  1068→      where: {
+  1069→        state: { in: ['pending', 'handshaking', 'measuring'] },
+  1070→        expiresAt: { lt: now },
+  1071→      },
+  1072→      select: { id: true },
+  1073→    })
+  1074→
+  1075→    let count = 0
+  1076→    for (const { id } of stale) {
+  1077→      await db.$transaction(async (t) => {
+  1078→        await advanceMeeting(t, id, 'expire', {})
+  1079→        await t.meetingAuditLog.create({
+  1080→          data: {
+  1081→            meetingId: id,
+  1082→            event: 'expired',
+  1083→            detail: JSON.stringify({ at: now.toISOString() }),
+  1084→          },
+  1085→        })
+  1086→        await auditLog({
+  1087→          action: 'meeting.expired',
+  1088→          entityType: 'Meeting',
+  1089→          entityId: id,
+  1090→          after: { state: 'expired' },
+  1091→          tx: t,
+  1092→        })
+  1093→      })
+  1094→      count++
+  1095→    }
+  1096→    return count
+  1097→  }
+  1098→
+  1099→  // ── getAuditLog ──────────────────────────────────────────────────────────
+  1100→
+  1101→  async getAuditLog(meetingId: string) {
+  1102→    return db.meetingAuditLog.findMany({
+  1103→      where: { meetingId },
+  1104→      orderBy: { createdAt: 'asc' },
+  1105→    })
+  1106→  }
+  1107→
+  1108→  // ── getProof ─────────────────────────────────────────────────────────────
+  1109→
+  1110→  /**
+  1111→   * Returns the signed proof for the partnership's audit trail. Throws if the
+  1112→   * meeting is not verified (no proof exists yet).
+  1113→   */
+  1114→  async getProof(meetingId: string): Promise<MeetingProof> {
+  1115→    const meeting = await db.meeting.findUnique({
+  1116→      where: { id: meetingId },
+  1117→    })
+  1118→    if (!meeting) {
+  1119→      throw new MeetingError('Meeting not found', {
+  1120→        code: 'NOT_FOUND',
+  1121→        statusCode: 404,
+  1122→        details: { meetingId },
+  1123→      })
+  1124→    }
+  1125→    if (meeting.state !== 'verified' && meeting.state !== 'syncing' && meeting.state !== 'synced') {
+  1126→      throw new MeetingError(
+  1127→        `Meeting proof not available (state='${meeting.state}')`,
+  1128→        {
+  1129→          code: 'PROOF_NOT_AVAILABLE',
+  1130→          statusCode: 409,
+  1131→          details: { meetingId, state: meeting.state },
+  1132→        },
+  1133→      )
+  1134→    }
+  1135→    return {
+  1136→      meetingId: meeting.id,
+  1137→      initiatorId: meeting.initiatorId,
+  1138→      receiverId: meeting.receiverId,
+  1139→      distanceM: meeting.distanceM ?? 0,
+  1140→      durationSec: meeting.durationSec ?? 0,
+  1141→      gpsInitiator: (meeting.gpsInitiator as unknown as GpsPosition) ?? null,
+  1142→      gpsReceiver: (meeting.gpsReceiver as unknown as GpsPosition) ?? null,
+  1143→      bleRssi: meeting.bleRssi,
+  1144→      challenge: meeting.challenge ?? '',
+  1145→      response: meeting.response ?? '',
+  1146→      signature: meeting.signature ?? '',
+  1147→      proofHash: meeting.proofHash ?? '',
+  1148→      createdAt: meeting.createdAt,
+  1149→      expiresAt: meeting.expiresAt ?? meeting.createdAt,
+  1150→    }
+  1151→  }
+  1152→}
+  1153→
+  1154→// ─────────────────────────────────────────────────────────────────────────────
+  1155→// Helpers
+  1156→// ─────────────────────────────────────────────────────────────────────────────
+  1157→
+  1158→function parseFraudFlags(s: string | null | undefined): string[] {
+  1159→  if (!s) return []
+  1160→  try {
+  1161→    const parsed = JSON.parse(s)
+  1162→    return Array.isArray(parsed) ? parsed.map(String) : []
+  1163→  } catch {
+  1164→    return []
+  1165→  }
+  1166→}
+  1167→
+  1168→// ─────────────────────────────────────────────────────────────────────────────
+  1169→// Exported singleton
+  1170→//
+  1171→// Default adapter is the WebProximityAdapter — fine for server-side
+  1172→// orchestration and end-to-end testing. Native app shells swap it via
+  1173→// `meetingService.setProximityAdapter(new IosBleAdapter())` at boot.
+  1174→// ─────────────────────────────────────────────────────────────────────────────
+  1175→
+  1176→export const meetingService = new MeetingVerificationService(
+  1177→  new WebProximityAdapter(),
+  1178→)
+  1179→
+  1180→/** Allow callers to swap the adapter (e.g. native bridge init). */
+  1181→export function setProximityAdapter(adapter: ProximityAdapter): void {
+  1182→  meetingService.setProximityAdapter(adapter)
+  1183→}
+  1184→
+  1185→// Re-export the NotFoundError so callers can catch state-machine 404s.
+  1186→export { NotFoundError }
+  1187→export type { PrismaTransaction }
+  1188→

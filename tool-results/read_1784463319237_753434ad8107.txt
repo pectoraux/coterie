@@ -1,0 +1,1016 @@
+     1→// Coterie — Exclusive Paid Partnerships (production schema)
+     2→// Prisma schema (SQLite). Every financial operation is auditable & event-driven.
+     3→
+     4→generator client {
+     5→  provider = "prisma-client-js"
+     6→}
+     7→
+     8→datasource db {
+     9→  provider = "sqlite"
+    10→  url      = env("DATABASE_URL")
+    11→}
+    12→
+    13→// ─────────────────────────────────────────────────────────────────────────────
+    14→// AUTH, ROLES & PERMISSIONS
+    15→// ─────────────────────────────────────────────────────────────────────────────
+    16→
+    17→enum Role {
+    18→  GUEST
+    19→  USER
+    20→  VERIFIED_USER
+    21→  MODERATOR
+    22→  VERIFICATION_AGENT
+    23→  FINANCE
+    24→  SUPPORT
+    25→  ADMIN
+    26→  SUPER_ADMIN
+    27→}
+    28→
+    29→model User {
+    30→  id            String   @id @default(cuid())
+    31→  email         String   @unique
+    32→  emailVerified DateTime?
+    33→  name          String
+    34→  handle        String   @unique
+    35→  bio           String?
+    36→  avatarUrl     String?
+    37→  coverUrl      String?
+    38→  location      String?
+    39→  lat           Float?
+    40→  lng           Float?
+    41→  interests     String   @default("[]") // JSON array
+    42→  passwordHash  String? // null for magic-link / OAuth-only accounts
+    43→  role          Role     @default(USER)
+    44→  status        String   @default("active") // active | suspended | locked | deleted
+    45→  mfaEnabled    Boolean  @default(false)
+    46→  mfaSecret     String?
+    47→  twinBalance   Float    @default(0) // denormalized from Wallet for fast reads
+    48→  tokenCurrency String   @default("tUSD")
+    49→  isOnboarded   Boolean  @default(false)
+    50→  walletAddress String?
+    51→  createdAt     DateTime @default(now())
+    52→  updatedAt     DateTime @updatedAt
+    53→  lastLoginAt   DateTime?
+    54→
+    55→  accounts        Account[]
+    56→  sessions        Session[]
+    57→  devices         Device[]
+    58→  // partnership domain
+    59→  profilesOwned      Profile[]      @relation("OwnedProfiles")
+    60→  applicationsMade   Application[]  @relation("ApplicantApplications")
+    61→  partnershipsOwned  Partnership[]  @relation("OwnerPartnerships")
+    62→  partnershipsHeld   Partnership[]  @relation("HolderPartnerships")
+    63→  // wallet
+    64→  wallets            Wallet[]
+    65→  transactions       WalletTransaction[]
+    66→  paymentIntents     PaymentIntent[]     @relation("IntentUser")
+    67→  // verification
+    68→  verifications      VerificationBadge[]
+    69→  verificationRequests VerificationRequest[]
+    70→  verificationAppointments VerificationAppointment[] @relation("AgentAppointments")
+    71→  // ratings
+    72→  ratingsGiven       Rating[]       @relation("RaterRatings")
+    73→  ratingsReceived    Rating[]       @relation("RateeRatings")
+    74→  // meetings
+    75→  meetingsInitiated  Meeting[]      @relation("InitiatorMeetings")
+    76→  meetingsReceived   Meeting[]      @relation("ReceiverMeetings")
+    77→  // swaps
+    78→  swapsRequested     Swap[]         @relation("SwapRequester")
+    79→  swapsOffered       Swap[]         @relation("SwapOfferer")
+    80→  // lotteries
+    81→  lotteriesCreated   Lottery[]      @relation("LotteryCreator")
+    82→  tickets            LotteryTicket[]
+    83→  // comms
+    84→  messagesSent       Message[]
+    85→  conversationsA     Conversation[] @relation("ConvUserA")
+    86→  conversationsB     Conversation[] @relation("ConvUserB")
+    87→  notifications      Notification[]
+    88→  notificationPrefs  NotificationPreference?
+    89→  // audit & events
+    90→  auditLogs          AuditLog[]
+    91→  outboxEvents       OutboxEvent[]   @relation("OutboxActor")
+    92→  auditRelations     AuditLogRelation[]
+    93→}
+    94→
+    95→model Account {
+    96→  id                String  @id @default(cuid())
+    97→  userId            String
+    98→  user              User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+    99→  provider          String   // credentials | google | apple | github | magic
+   100→  providerAccountId String
+   101→  refresh_token     String?
+   102→  access_token      String?
+   103→  expires_at        Int?
+   104→  token_type        String?
+   105→  scope             String?
+   106→  id_token          String?
+   107→  createdAt         DateTime @default(now())
+   108→  updatedAt         DateTime @updatedAt
+   109→
+   110→  @@unique([provider, providerAccountId])
+   111→  @@index([userId])
+   112→}
+   113→
+   114→model Session {
+   115→  id           String   @id @default(cuid())
+   116→  sessionToken String   @unique
+   117→  userId       String
+   118→  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+   119→  expires      DateTime
+   120→  ip           String?
+   121→  userAgent    String?
+   122→  deviceId     String?
+   123→  createdAt    DateTime @default(now())
+   124→  revokedAt    DateTime?
+   125→
+   126→  @@index([userId])
+   127→}
+   128→
+   129→model Device {
+   130→  id           String   @id @default(cuid())
+   131→  userId       String
+   132→  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+   133→  fingerprint  String
+   134→  label        String?  // e.g. "iPhone 14"
+   135→  platform     String?  // ios | android | web | macos | windows
+   136→  lastSeenAt   DateTime @default(now())
+   137→  trusted      Boolean  @default(false)
+   138→  createdAt    DateTime @default(now())
+   139→
+   140→  @@unique([userId, fingerprint])
+   141→  @@index([userId])
+   142→}
+   143→
+   144→model VerificationToken {
+   145→  identifier String
+   146→  token      String   @unique
+   147→  expires    DateTime
+   148→  purpose    String   // signup | reset | magic | email_verify | mfa
+   149→  createdAt  DateTime @default(now())
+   150→
+   151→  @@index([identifier])
+   152→}
+   153→
+   154→model Permission {
+   155→  id          String  @id @default(cuid())
+   156→  key         String  @unique // e.g. "application.accept", "admin.config.edit"
+   157→  description String
+   158→  roles       RolePermission[]
+   159→}
+   160→
+   161→model RolePermission {
+   162→  roleId     Role
+   163→  permissionId String
+   164→  permission   Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+   165→
+   166→  @@id([roleId, permissionId])
+   167→}
+   168→
+   169→// ─────────────────────────────────────────────────────────────────────────────
+   170→// PROFILE & PARTNERSHIP DOMAIN
+   171→// ─────────────────────────────────────────────────────────────────────────────
+   172→
+   173→model Profile {
+   174→  id              String   @id @default(cuid())
+   175→  ownerId         String   @unique
+   176→  owner           User     @relation("OwnedProfiles", fields: [ownerId], references: [id])
+   177→  tagline         String
+   178→  description     String
+   179→  city            String
+   180→  lat             Float
+   181→  lng             Float
+   182→  monthlyPrice    Float
+   183→  yearlyPrice     Float
+   184→  maxPartners     Int      @default(20)
+   185→  activePartners  Int      @default(0)
+   186→  minDuration     String   @default("monthly")
+   187→  hagglingEnabled Boolean  @default(true)
+   188→  exclusivityOpen Boolean  @default(true)
+   189→  ratingAvg       Float    @default(0)
+   190→  ratingCount     Int      @default(0)
+   191→  responseRate    Float    @default(0.9)
+   192→  active          Boolean  @default(true)
+   193→  createdAt       DateTime @default(now())
+   194→  updatedAt       DateTime @updatedAt
+   195→
+   196→  applications Application[]
+   197→  partnerships Partnership[]
+   198→  ratings      Rating[]      @relation("ProfileRatings")
+   199→  lotteries    Lottery[]
+   200→}
+   201→
+   202→// Application is a first-class aggregate with a state machine.
+   203→// Draft → Submitted → Negotiating → (Accepted | Rejected | Expired | Cancelled)
+   204→model Application {
+   205→  id             String   @id @default(cuid())
+   206→  profileId      String
+   207→  profile        Profile  @relation(fields: [profileId], references: [id])
+   208→  applicantId    String
+   209→  applicant      User     @relation("ApplicantApplications", fields: [applicantId], references: [id])
+   210→  state          String   @default("draft") // draft|submitted|negotiating|accepted|rejected|expired|cancelled
+   211→  duration       String   @default("monthly")
+   212→  slotsRequested Int      @default(1)
+   213→  exclusiveAll   Boolean  @default(false)
+   214→  offeredPrice   Float?
+   215→  message        String?
+   216→  awardedSlots   Int?
+   217→  // negotiation
+   218→  offers         Offer[]
+   219→  counters       CounterOffer[]
+   220→  // lifecycle
+   221→  submittedAt    DateTime?
+   222→  decidedAt      DateTime?
+   223→  expiresAt      DateTime?
+   224→  cancellationReason String?
+   225→  // audit
+   226→  idempotencyKey String?  @unique
+   227→  createdAt      DateTime @default(now())
+   228→  updatedAt      DateTime @updatedAt
+   229→
+   230→  partnership    Partnership?
+   231→  outboxEvents   OutboxEvent[] @relation("OutboxApplication")
+   232→  auditRelations AuditLogRelation[]
+   233→
+   234→  @@index([profileId, state])
+   235→  @@index([applicantId])
+   236→}
+   237→
+   238→model Offer {
+   239→  id            String   @id @default(cuid())
+   240→  applicationId String
+   241→  application   Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+   242→  amount        Float
+   243→  note          String?
+   244→  by            String   // applicant | owner
+   245→  createdAt     DateTime @default(now())
+   246→}
+   247→
+   248→model CounterOffer {
+   249→  id            String   @id @default(cuid())
+   250→  applicationId String
+   251→  application   Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+   252→  amount        Float
+   253→  awardedSlots  Int?
+   254→  note          String?
+   255→  by            String
+   256→  createdAt     DateTime @default(now())
+   257→}
+   258→
+   259→model Partnership {
+   260→  id            String   @id @default(cuid())
+   261→  profileId     String
+   262→  profile       Profile  @relation(fields: [profileId], references: [id])
+   263→  ownerId       String
+   264→  owner         User     @relation("OwnerPartnerships", fields: [ownerId], references: [id])
+   265→  holderId      String
+   266→  holder        User     @relation("HolderPartnerships", fields: [holderId], references: [id])
+   267→  applicationId String?  @unique
+   268→  application   Application? @relation(fields: [applicationId], references: [id])
+   269→  state         String   @default("active") // pending_activation|active|paused|suspended|expiring|expired|terminated|renewing
+   270→  duration      String   @default("monthly")
+   271→  slots         Int      @default(1)
+   272→  pricePerCycle Float
+   273→  startDate     DateTime @default(now())
+   274→  endDate       DateTime
+   275→  active        Boolean  @default(true)
+   276→  meetingsThisMonth Int  @default(0)
+   277→  ratingGiven   Int?
+   278→  createdAt     DateTime @default(now())
+   279→  updatedAt     DateTime @updatedAt
+   280→
+   281→  cycles       MonthlyCycle[]
+   282→  schedules    PaymentSchedule[]
+   283→  meetings     Meeting[]
+   284→  swaps        Swap[]     @relation("SwapPartnership")
+   285→  outboxEvents OutboxEvent[] @relation("OutboxPartnership")
+   286→  auditRelations AuditLogRelation[]
+   287→
+   288→  @@index([holderId, active])
+   289→  @@index([ownerId, active])
+   290→}
+   291→
+   292→// A subscription engine: each partnership has scheduled monthly cycles.
+   293→model MonthlyCycle {
+   294→  id            String   @id @default(cuid())
+   295→  partnershipId String
+   296→  partnership   Partnership @relation(fields: [partnershipId], references: [id], onDelete: Cascade)
+   297→  cycleNumber   Int
+   298→  periodStart   DateTime
+   299→  periodEnd     DateTime
+   300→  state         String   @default("scheduled") // scheduled|invoiced|paid|verifying|completed|failed|skipped
+   301→  paymentIntentId String?
+   302→  // revenue distribution snapshot for this cycle
+   303→  grossAmount   Float
+   304→  platformFee   Float
+   305→  upkeepAmount  Float
+   306→  reserveAmount Float
+   307→  escrowAmount  Float
+   308→  payoutReleased Float  @default(0)
+   309→  payoutLocked  Float   @default(0)
+   310→  ratingAverage Float?
+   311→  meetingRequired Boolean @default(true)
+   312→  meetingVerifiedAt DateTime?
+   313→  processedAt   DateTime?
+   314→  createdAt     DateTime @default(now())
+   315→
+   316→  @@unique([partnershipId, cycleNumber])
+   317→  @@index([state, periodEnd])
+   318→}
+   319→
+   320→model PaymentSchedule {
+   321→  id            String   @id @default(cuid())
+   322→  partnershipId String
+   323→  partnership   Partnership @relation(fields: [partnershipId], references: [id], onDelete: Cascade)
+   324→  scheduledFor  DateTime
+   325→  amount        Float
+   326→  currency      String   @default("tUSD")
+   327→  status        String   @default("scheduled") // scheduled|processing|completed|failed
+   328→  paymentIntentId String?
+   329→  createdAt     DateTime @default(now())
+   330→
+   331→  @@index([status, scheduledFor])
+   332→}
+   333→
+   334→// ─────────────────────────────────────────────────────────────────────────────
+   335→// WALLET & PAYMENTS (abstracted blockchain payment provider)
+   336→// ─────────────────────────────────────────────────────────────────────────────
+   337→
+   338→model Wallet {
+   339→  id              String   @id @default(cuid())
+   340→  userId          String
+   341→  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+   342→  currency        String   @default("tUSD") // tGHS | tUSD | tNGN | tEUR | ...
+   343→  balance         Float    @default(0)
+   344→  lockedBalance   Float    @default(0) // escrow / reserve held
+   345→  providerWalletId String? // id at the payment provider
+   346→  providerAddress String?  // public address (e.g. Stellar public key)
+   347→  createdAt       DateTime @default(now())
+   348→  updatedAt       DateTime @updatedAt
+   349→
+   350→  transactions   WalletTransaction[]
+   351→  ledgerEntries  LedgerEntry[]
+   352→  deposits       DepositIntent[]
+   353→  withdrawals    WithdrawalIntent[]
+   354→  transfersFrom  TransferIntent[] @relation("TransferFrom")
+   355→  transfersTo    TransferIntent[] @relation("TransferTo")
+   356→
+   357→  @@unique([userId, currency])
+   358→  @@index([userId])
+   359→}
+   360→
+   361→// Ledger entry — immutable, double-entry style. Every movement is auditable.
+   362→model LedgerEntry {
+   363→  id            String   @id @default(cuid())
+   364→  walletId      String
+   365→  wallet        Wallet   @relation(fields: [walletId], references: [id], onDelete: Cascade)
+   366→  entryType     String   // debit | credit
+   367→  amount        Float
+   368→  currency      String
+   369→  refType       String   // deposit | withdrawal | subscription | upkeep | payout | fee | reserve | escrow | refund | adjustment
+   370→  refId         String?
+   371→  intentId      String?
+   372→  balanceAfter  Float
+   373→  memo          String?
+   374→  createdAt     DateTime @default(now())
+   375→
+   376→  @@index([walletId, createdAt])
+   377→  @@index([refType, refId])
+   378→}
+   379→
+   380→model WalletTransaction {
+   381→  id          String   @id @default(cuid())
+   382→  userId      String
+   383→  user        User     @relation(fields: [userId], references: [id])
+   384→  walletId    String?
+   385→  wallet      Wallet?  @relation(fields: [walletId], references: [id])
+   386→  type        String   // deposit | withdraw | subscription | upkeep | payout | fee | reserve | escrow | refund
+   387→  amount      Float
+   388→  currency    String   @default("tUSD")
+   389→  status      String   @default("completed") // pending | reserved | completed | failed | rolled_back
+   390→  description String?
+   391→  intentId    String?
+   392→  blockchainHash String?
+   393→  ledgerEntryId String?
+   394→  createdAt   DateTime @default(now())
+   395→
+   396→  @@index([userId, createdAt])
+   397→  @@index([intentId])
+   398→}
+   399→
+   400→// Intent-based atomic payments. Every financial flow goes through an intent.
+   401→model PaymentIntent {
+   402→  id            String   @id @default(cuid())
+   403→  userId        String
+   404→  user          User     @relation("IntentUser", fields: [userId], references: [id])
+   405→  intentType    String   // deposit | withdrawal | subscription | payout | refund
+   406→  status        String   @default("draft") // draft|reserved|validated|transferring|confirmed|finalized|failed|rolled_back
+   407→  amount        Float
+   408→  currency      String   @default("tUSD")
+   409→  fiatMethod    String?  // stripe | paypal | flutterwave | paystack | momo | bank
+   410→  idempotencyKey String  @unique
+   411→  sagaId        String?
+   412→  // provider refs
+   413→  providerTransactionId String?
+   414→  providerTransferId    String?
+   415→  blockchainHash        String?
+   416→  // sub-intents
+   417→  depositId     String?
+   418→  withdrawalId  String?
+   419→  transferId    String?
+   420→  deposit       DepositIntent?   @relation("IntentDeposit")
+   421→  withdrawal    WithdrawalIntent? @relation("IntentWithdrawal")
+   422→  transfer      TransferIntent?  @relation("IntentTransfer")
+   423→  // audit
+   424→  failureReason String?
+   425→  metadata      String?  // JSON
+   426→  createdAt     DateTime @default(now())
+   427→  updatedAt     DateTime @updatedAt
+   428→
+   429→  @@index([userId, status])
+   430→  @@index([intentType, status])
+   431→  @@index([sagaId])
+   432→}
+   433→
+   434→model DepositIntent {
+   435→  id            String   @id @default(cuid())
+   436→  paymentIntentId String @unique
+   437→  paymentIntent PaymentIntent @relation("IntentDeposit", fields: [paymentIntentId], references: [id])
+   438→  walletId      String
+   439→  wallet        Wallet   @relation(fields: [walletId], references: [id])
+   440→  fiatAmount    Float
+   441→  fiatCurrency  String
+   442→  fiatMethod    String
+   443→  providerChargeId String?
+   444→  tokensMinted  Float?
+   445→  status        String   @default("pending")
+   446→  createdAt     DateTime @default(now())
+   447→  updatedAt     DateTime @updatedAt
+   448→}
+   449→
+   450→model WithdrawalIntent {
+   451→  id            String   @id @default(cuid())
+   452→  paymentIntentId String @unique
+   453→  paymentIntent PaymentIntent @relation("IntentWithdrawal", fields: [paymentIntentId], references: [id])
+   454→  walletId      String
+   455→  wallet        Wallet   @relation(fields: [walletId], references: [id])
+   456→  tokenAmount   Float
+   457→  fiatCurrency  String
+   458→  fiatMethod    String
+   459→  tokensBurned  Float?
+   460→  providerPayoutId String?
+   461→  status        String   @default("pending")
+   462→  createdAt     DateTime @default(now())
+   463→  updatedAt     DateTime @updatedAt
+   464→}
+   465→
+   466→model TransferIntent {
+   467→  id            String   @id @default(cuid())
+   468→  paymentIntentId String @unique
+   469→  paymentIntent PaymentIntent @relation("IntentTransfer", fields: [paymentIntentId], references: [id])
+   470→  fromWalletId  String
+   471→  toWalletId    String
+   472→  fromWallet    Wallet   @relation("TransferFrom", fields: [fromWalletId], references: [id])
+   473→  toWallet      Wallet   @relation("TransferTo", fields: [toWalletId], references: [id])
+   474→  amount        Float
+   475→  currency      String
+   476→  purpose       String   // subscription | upkeep | payout | escrow | fee
+   477→  providerTransferId String?
+   478→  status        String   @default("pending")
+   479→  createdAt     DateTime @default(now())
+   480→  updatedAt     DateTime @updatedAt
+   481→}
+   482→
+   483→// Webhook events from the payment provider — idempotently processed.
+   484→model WebhookEvent {
+   485→  id            String   @id @default(cuid())
+   486→  provider      String   @default("mock")
+   487→  eventType     String
+   488→  externalId    String   @unique // provider's event id
+   489→  payload       String   // raw JSON
+   490→  signature     String?
+   491→  verified      Boolean  @default(false)
+   492→  processed     Boolean  @default(false)
+   493→  processedAt   DateTime?
+   494→  processingError String?
+   495→  receivedAt    DateTime @default(now())
+   496→
+   497→  @@index([provider, processed])
+   498→  @@index([eventType])
+   499→}
+   500→
+   501→// ─────────────────────────────────────────────────────────────────────────────
+   502→// EVENT-DRIVEN ARCHITECTURE — Outbox + Domain Events
+   503→// ─────────────────────────────────────────────────────────────────────────────
+   504→
+   505→model OutboxEvent {
+   506→  id            String   @id @default(cuid())
+   507→  eventType     String   // ApplicationSubmitted | ApplicationAccepted | PartnershipActivated | MonthlyPaymentCreated | MeetingVerified | RatingSubmitted | LotteryCompleted | SwapAccepted | SubscriptionRenewed | FundsLocked | FundsReleased | DepositCompleted | WithdrawalCompleted | WebhookProcessed | ...
+   508→  aggregateType String   // Application | Partnership | Wallet | Meeting | Rating | Lottery | Swap
+   509→  aggregateId   String
+   510→  actorId       String?
+   511→  actor         User?    @relation("OutboxActor", fields: [actorId], references: [id])
+   512→  payload       String   // JSON event payload
+   513→  metadata      String?  // JSON: correlationId, causationId, ip, userAgent, requestId
+   514→  state         String   @default("pending") // pending | dispatched | failed | dead_letter
+   515→  attempts      Int      @default(0)
+   516→  lastError     String?
+   517→  dispatchedAt  DateTime?
+   518→  createdAt     DateTime @default(now())
+   519→
+   520→  // relations to aggregates for traceability
+   521→  applicationId String?
+   522→  application   Application? @relation("OutboxApplication", fields: [applicationId], references: [id])
+   523→  partnershipId String?
+   524→  partnership   Partnership? @relation("OutboxPartnership", fields: [partnershipId], references: [id])
+   525→
+   526→  @@index([state, createdAt])
+   527→  @@index([aggregateType, aggregateId])
+   528→  @@index([eventType])
+   529→}
+   530→
+   531→model Saga {
+   532→  id            String   @id @default(cuid())
+   533→  sagaType      String   // ActivatePartnership | ProcessMonthlyPayment | ProcessDeposit | ProcessWithdrawal | CompleteLottery | AcceptSwap
+   534→  correlationId String
+   535→  state         String   @default("running") // running | completed | compensating | failed
+   536→  currentStep   String?
+   537→  steps         String   @default("[]") // JSON array of {step, status, startedAt, finishedAt, error}
+   538→  compensationLog String? @default("[]") // JSON
+   539→  createdAt     DateTime @default(now())
+   540→  updatedAt     DateTime @updatedAt
+   541→
+   542→  @@index([sagaType, state])
+   543→}
+   544→
+   545→model IdempotencyKey {
+   546→  id            String   @id @default(cuid())
+   547→  key           String   @unique
+   548→  operation     String
+   549→  requestHash   String?
+   550→  response      String?  // JSON cached response
+   551→  status        String   @default("in_progress") // in_progress | completed | failed
+   552→  actorId       String?
+   553→  createdAt     DateTime @default(now())
+   554→  completedAt   DateTime?
+   555→
+   556→  @@index([operation, key])
+   557→}
+   558→
+   559→// ─────────────────────────────────────────────────────────────────────────────
+   560→// VERIFICATION SERVICES
+   561→// ─────────────────────────────────────────────────────────────────────────────
+   562→
+   563→model VerificationRequest {
+   564→  id            String   @id @default(cuid())
+   565→  userId        String
+   566→  user          User     @relation(fields: [userId], references: [id])
+   567→  category      String   // std | height | weight | photography | video | appearance
+   568→  state         String   @default("requested") // requested|scheduled|in_progress|submitted|verified|expired|rejected|cancelled
+   569→  provider      String?  // lab name / studio / coterie-agent
+   570→  agentId       String?
+   571→  cost          Float
+   572→  appointmentId String?
+   573→  appointments  VerificationAppointment[] @relation("RequestAppointments")
+   574→  evidence      VerificationEvidence[]
+   575→  result        VerificationResult?
+   576→  badge         VerificationBadge?
+   577→  expiresAt     DateTime?
+   578→  idempotencyKey String? @unique
+   579→  createdAt     DateTime @default(now())
+   580→  updatedAt     DateTime @updatedAt
+   581→
+   582→  @@index([userId, state])
+   583→  @@index([category, state])
+   584→}
+   585→
+   586→model VerificationAppointment {
+   587→  id            String   @id @default(cuid())
+   588→  requestId     String
+   589→  request       VerificationRequest @relation("RequestAppointments", fields: [requestId], references: [id], onDelete: Cascade)
+   590→  agentId       String?
+   591→  agent         User?    @relation("AgentAppointments", fields: [agentId], references: [id])
+   592→  scheduledAt   DateTime
+   593→  location      String?
+   594→  status        String   @default("scheduled") // scheduled|completed|no_show|cancelled|rescheduled
+   595→  notes         String?
+   596→  createdAt     DateTime @default(now())
+   597→
+   598→  @@index([agentId, scheduledAt])
+   599→}
+   600→
+   601→model VerificationEvidence {
+   602→  id            String   @id @default(cuid())
+   603→  requestId     String
+   604→  request       VerificationRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+   605→  kind          String   // lab_report | photo | video | measurement | signature
+   606→  storageRef    String   // encrypted blob ref (never inline)
+   607→  hash          String   // content hash for tamper detection
+   608→  uploadedBy    String
+   609→  privateAccess Boolean  @default(true) // medical reports always private
+   610→  createdAt     DateTime @default(now())
+   611→}
+   612→
+   613→model VerificationResult {
+   614→  id            String   @id @default(cuid())
+   615→  requestId     String   @unique
+   616→  request       VerificationRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+   617→  value         String   // "Clear" | "182cm" | "8.7/10" | ...
+   618→  rawScore      Float?
+   619→  passed        Boolean
+   620→  notes         String?
+   621→  issuedBy      String
+   622→  issuedAt      DateTime @default(now())
+   623→}
+   624→
+   625→model VerificationBadge {
+   626→  id        String   @id @default(cuid())
+   627→  userId    String
+   628→  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+   629→  requestId String?  @unique
+   630→  request   VerificationRequest? @relation(fields: [requestId], references: [id])
+   631→  category  String   // std | height | weight | photography | video | appearance
+   632→  status    String   @default("pending") // pending | verified | expired | rejected
+   633→  value     String?
+   634→  provider  String?
+   635→  issuedAt  DateTime?
+   636→  expiresAt DateTime?
+   637→  createdAt DateTime @default(now())
+   638→
+   639→  @@unique([userId, category])
+   640→  @@index([userId])
+   641→}
+   642→
+   643→model VerificationProvider {
+   644→  id          String   @id @default(cuid())
+   645→  name        String   @unique
+   646→  category    String
+   647→  apiKeyRef   String?  // reference to secrets manager
+   648→  webhookUrl  String?
+   649→  active      Boolean  @default(true)
+   650→  createdAt   DateTime @default(now())
+   651→}
+   652→
+   653→model VerificationAgent {
+   654→  id        String   @id @default(cuid())
+   655→  userId    String   @unique
+   656→  regions   String   @default("[]")
+   657→  categories String  @default("[]")
+   658→  active    Boolean  @default(true)
+   659→  ratingAvg Float    @default(5)
+   660→  createdAt DateTime @default(now())
+   661→}
+   662→
+   663→// ─────────────────────────────────────────────────────────────────────────────
+   664→// RATING ENGINE
+   665→// ─────────────────────────────────────────────────────────────────────────────
+   666→
+   667→model Rating {
+   668→  id         String   @id @default(cuid())
+   669→  profileId  String?
+   670→  profile    Profile? @relation("ProfileRatings", fields: [profileId], references: [id])
+   671→  raterId    String
+   672→  rater      User     @relation("RaterRatings", fields: [raterId], references: [id])
+   673→  rateeId    String
+   674→  ratee      User     @relation("RateeRatings", fields: [rateeId], references: [id])
+   675→  role       String   // subscriber | owner
+   676→  month      String   // YYYY-MM
+   677→  // subscriber dimensions
+   678→  politeness Int?
+   679→  honesty    Int?
+   680→  reliability Int?
+   681→  commitments Int?
+   682→  // owner dimensions
+   683→  authenticity Int?
+   684→  communication Int?
+   685→  appointments Int?
+   686→  matching    Int?
+   687→  average    Float
+   688→  weights    String?  // JSON of weights used at computation time
+   689→  comment    String?
+   690→  idempotencyKey String? @unique
+   691→  createdAt  DateTime @default(now())
+   692→
+   693→  @@index([rateeId, role])
+   694→  @@index([profileId, month])
+   695→}
+   696→
+   697→model RatingConfig {
+   698→  id            String  @id @default("singleton")
+   699→  // subscriber weights (sum to 1.0)
+   700→  wPoliteness   Float   @default(0.3)
+   701→  wHonesty      Float   @default(0.3)
+   702→  wReliability  Float   @default(0.2)
+   703→  wCommitments  Float   @default(0.2)
+   704→  // owner weights
+   705→  wAuthenticity Float   @default(0.3)
+   706→  wCommunication Float  @default(0.25)
+   707→  wAppointments Float   @default(0.25)
+   708→  wMatching     Float   @default(0.2)
+   709→  // recommendation blend weight for ratings
+   710→  recWeightRating Float @default(0.18)
+   711→  updatedAt     DateTime @updatedAt
+   712→}
+   713→
+   714→// ─────────────────────────────────────────────────────────────────────────────
+   715→// MEETING VERIFICATION (real architecture, platform adapters)
+   716→// ─────────────────────────────────────────────────────────────────────────────
+   717→
+   718→model Meeting {
+   719→  id           String   @id @default(cuid())
+   720→  partnershipId String?
+   721→  partnership  Partnership? @relation(fields: [partnershipId], references: [id])
+   722→  cycleId      String?
+   723→  initiatorId  String
+   724→  initiator    User     @relation("InitiatorMeetings", fields: [initiatorId], references: [id])
+   725→  receiverId   String
+   726→  receiver     User     @relation("ReceiverMeetings", fields: [receiverId], references: [id])
+   727→  state        String   @default("pending") // pending|handshaking|measuring|verified|failed|expired|syncing|synced
+   728→  // proof fields
+   729→  distanceM    Float?
+   730→  durationSec  Int?
+   731→  challenge    String?  // encrypted challenge
+   732→  response     String?  // encrypted response
+   733→  signature    String?  // cryptographic signature of the proof
+   734→  proofHash    String?  // tamper-evident hash
+   735→  deviceIdInitiator String?
+   736→  deviceIdReceiver  String?
+   737→  gpsInitiator Json?
+   738→  gpsReceiver  Json?
+   739→  bleRssi      Int?
+   740→  fraudFlags   String   @default("[]") // JSON array
+   741→  verifiedAt   DateTime?
+   742→  expiresAt    DateTime? // proofs expire
+   743→  syncedAt     DateTime?
+   744→  failureReason String?
+   745→  createdAt    DateTime @default(now())
+   746→  updatedAt    DateTime @updatedAt
+   747→
+   748→  @@index([partnershipId])
+   749→  @@index([state, createdAt])
+   750→}
+   751→
+   752→model MeetingAuditLog {
+   753→  id         String   @id @default(cuid())
+   754→  meetingId  String
+   755→  event      String   // created | handshake | proximity_ok | proximity_lost | duration_ok | signed | verified | sync_started | sync_completed | fraud_detected | expired
+   756→  detail     String?  // JSON
+   757→  createdAt  DateTime @default(now())
+   758→
+   759→  @@index([meetingId, createdAt])
+   760→}
+   761→
+   762→// ─────────────────────────────────────────────────────────────────────────────
+   763→// SWAPS & LOTTERIES
+   764→// ─────────────────────────────────────────────────────────────────────────────
+   765→
+   766→model Swap {
+   767→  id           String   @id @default(cuid())
+   768→  market       String   // subscriber | owner
+   769→  mode         String   // temporary | permanent
+   770→  requesterId  String
+   771→  requester    User     @relation("SwapRequester", fields: [requesterId], references: [id])
+   772→  offererId    String
+   773→  offerer      User     @relation("SwapOfferer", fields: [offererId], references: [id])
+   774→  offerProfileId String?
+   775→  requestProfileId String?
+   776→  partnershipId String?
+   777→  partnership  Partnership? @relation("SwapPartnership", fields: [partnershipId], references: [id])
+   778→  state        String   @default("pending") // pending|accepted|rejected|expired|cancelled|effective
+   779→  effectiveAt  DateTime?
+   780→  idempotencyKey String? @unique
+   781→  createdAt    DateTime @default(now())
+   782→  updatedAt    DateTime @updatedAt
+   783→
+   784→  @@index([state, market])
+   785→}
+   786→
+   787→model Lottery {
+   788→  id            String   @id @default(cuid())
+   789→  creatorId     String
+   790→  creator       User     @relation("LotteryCreator", fields: [creatorId], references: [id])
+   791→  targetProfileId String?
+   792→  targetProfile Profile? @relation(fields: [targetProfileId], references: [id])
+   793→  title         String
+   794→  description   String
+   795→  ticketPrice   Float
+   796→  maxTickets    Int
+   797→  ticketsSold   Int      @default(0)
+   798→  targetDuration String  @default("yearly")
+   799→  targetSlots   Int      @default(5)
+   800→  state         String   @default("open") // open|drawing|completed|cancelled
+   801→  drawAt        DateTime
+   802→  winnerId      String?
+   803→  sagaId        String?
+   804→  idempotencyKey String? @unique
+   805→  createdAt     DateTime @default(now())
+   806→  updatedAt     DateTime @updatedAt
+   807→
+   808→  tickets       LotteryTicket[]
+   809→  @@index([state, drawAt])
+   810→}
+   811→
+   812→model LotteryTicket {
+   813→  id        String   @id @default(cuid())
+   814→  lotteryId String
+   815→  lottery   Lottery  @relation(fields: [lotteryId], references: [id], onDelete: Cascade)
+   816→  userId    String
+   817→  user      User     @relation(fields: [userId], references: [id])
+   818→  quantity  Int      @default(1)
+   819→  paymentIntentId String?
+   820→  createdAt DateTime @default(now())
+   821→
+   822→  @@index([lotteryId])
+   823→  @@index([userId])
+   824→}
+   825→
+   826→// ─────────────────────────────────────────────────────────────────────────────
+   827→// COMMUNICATION
+   828→// ─────────────────────────────────────────────────────────────────────────────
+   829→
+   830→model Conversation {
+   831→  id        String   @id @default(cuid())
+   832→  userAId   String
+   833→  userA     User     @relation("ConvUserA", fields: [userAId], references: [id])
+   834→  userBId   String
+   835→  userB     User     @relation("ConvUserB", fields: [userBId], references: [id])
+   836→  partnershipId String?
+   837→  encrypted Boolean  @default(true)
+   838→  createdAt DateTime @default(now())
+   839→  messages  Message[]
+   840→}
+   841→
+   842→model Message {
+   843→  id             String   @id @default(cuid())
+   844→  conversationId String
+   845→  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+   846→  senderId       String
+   847→  sender         User     @relation(fields: [senderId], references: [id])
+   848→  body           String
+   849→  kind           String   @default("text") // text | photo | video | voice | video_call | system
+   850→  storageRef     String?  // for media
+   851→  // receipts & engagement
+   852→  deliveredAt    DateTime?
+   853→  readAt         DateTime?
+   854→  editedAt       DateTime?
+   855→  deletedAt      DateTime?
+   856→  reactions      String   @default("{}") // JSON {userId: emoji}
+   857→  reported       Boolean  @default(false)
+   858→  // encryption
+   859→  ciphertextRef  String?  // encrypted blob ref
+   860→  keyId          String?  // rotation key id
+   861→  createdAt      DateTime @default(now())
+   862→
+   863→  @@index([conversationId, createdAt])
+   864→}
+   865→
+   866→model TypingIndicator {
+   867→  id             String   @id @default(cuid())
+   868→  conversationId String
+   869→  userId         String
+   870→  active         Boolean  @default(false)
+   871→  updatedAt      DateTime @updatedAt
+   872→
+   873→  @@unique([conversationId, userId])
+   874→}
+   875→
+   876→model MessageReport {
+   877→  id          String   @id @default(cuid())
+   878→  messageId   String
+   879→  reporterId  String
+   880→  reason      String
+   881→  detail      String?
+   882→  state       String   @default("open") // open|reviewing|actioned|dismissed
+   883→  createdAt   DateTime @default(now())
+   884→}
+   885→
+   886→// ─────────────────────────────────────────────────────────────────────────────
+   887→// NOTIFICATIONS
+   888→// ─────────────────────────────────────────────────────────────────────────────
+   889→
+   890→model Notification {
+   891→  id        String   @id @default(cuid())
+   892→  userId    String
+   893→  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+   894→  channel   String   // in_app | push | email | sms | webhook
+   895→  type      String   // application_accepted | meeting_verified | payout_released | ...
+   896→  title     String
+   897→  body      String
+   898→  data      String?  // JSON
+   899→  readAt    DateTime?
+   900→  sentAt    DateTime?
+   901→  state     String   @default("pending") // pending|sent|delivered|failed
+   902→  createdAt DateTime @default(now())
+   903→
+   904→  @@index([userId, readAt])
+   905→  @@index([state])
+   906→}
+   907→
+   908→model NotificationPreference {
+   909→  id        String   @id @default(cuid())
+   910→  userId    String   @unique
+   911→  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+   912→  inApp     Boolean  @default(true)
+   913→  push      Boolean  @default(true)
+   914→  email     Boolean  @default(true)
+   915→  sms       Boolean  @default(false)
+   916→  webhook   Boolean  @default(false)
+   917→  webhookUrl String?
+   918→  // category-level overrides (JSON)
+   919→  categories String  @default("{}")
+   920→  updatedAt DateTime @updatedAt
+   921→}
+   922→
+   923→// ─────────────────────────────────────────────────────────────────────────────
+   924→// ADMIN: AUDIT LOGS, FEATURE FLAGS, CONFIG
+   925→// ─────────────────────────────────────────────────────────────────────────────
+   926→
+   927→model AuditLog {
+   928→  id            String   @id @default(cuid())
+   929→  actorId       String?
+   930→  actor         User?    @relation(fields: [actorId], references: [id])
+   931→  action        String   // user.suspend | application.accept | config.edit | wallet.withdraw.approve ...
+   932→  entityType    String
+   933→  entityId      String
+   934→  before        String?  // JSON
+   935→  after         String?  // JSON
+   936→  ip            String?
+   937→  userAgent     String?
+   938→  requestId     String?
+   939→  correlationId String?
+   940→  outcome       String   @default("success") // success | failure | denied
+   941→  reason        String?
+   942→  createdAt     DateTime @default(now())
+   943→
+   944→  relations     AuditLogRelation[]
+   945→
+   946→  @@index([entityType, entityId])
+   947→  @@index([actorId, createdAt])
+   948→  @@index([action, createdAt])
+   949→}
+   950→
+   951→// Polymorphic-ish relation table linking audit logs to many aggregates.
+   952→model AuditLogRelation {
+   953→  id          String   @id @default(cuid())
+   954→  auditLogId  String
+   955→  auditLog    AuditLog @relation(fields: [auditLogId], references: [id], onDelete: Cascade)
+   956→  entityType  String
+   957→  entityId    String
+   958→  userId      String?
+   959→  user        User?    @relation(fields: [userId], references: [id])
+   960→  applicationId String?
+   961→  application   Application? @relation(fields: [applicationId], references: [id])
+   962→  partnershipId String?
+   963→  partnership   Partnership? @relation(fields: [partnershipId], references: [id])
+   964→
+   965→  @@index([entityType, entityId])
+   966→  @@index([auditLogId])
+   967→}
+   968→
+   969→model FeatureFlag {
+   970→  id          String   @id @default(cuid())
+   971→  key         String   @unique
+   972→  description String?
+   973→  enabled     Boolean  @default(false)
+   974→  rolloutPct  Int      @default(0)
+   975→  config      String?  // JSON
+   976→  updatedAt   DateTime @updatedAt
+   977→}
+   978→
+   979→model AppConfig {
+   980→  id                    String   @id @default("singleton")
+   981→  maxProfilesSubscribed Int      @default(5)
+   982→  maxPartnersPerProfile Int      @default(20)
+   983→  platformFeePct        Float    @default(10)
+   984→  upkeepPct             Float    @default(60)
+   985→  reservePct            Float    @default(15)
+   986→  escrowPct             Float    @default(15)
+   987→  ratingPayoutMap       String   @default("[{\"rating\":1,\"payout\":40},{\"rating\":2,\"payout\":50},{\"rating\":3,\"payout\":60},{\"rating\":4,\"payout\":70},{\"rating\":5,\"payout\":80}]")
+   988→  blockchain            String   @default("Stellar")
+   989→  paymentProvider       String   @default("mock")
+   990→  meetingMinDistanceM   Float    @default(1.0)
+   991→  meetingMinDurationSec Int      @default(180)
+   992→  meetingProofTtlHours  Int      @default(24)
+   993→  recWeights            String   @default("{\"distance\":0.32,\"verification\":0.2,\"rating\":0.18,\"interests\":0.12,\"response\":0.1,\"activity\":0.08}")
+   994→  updatedAt             DateTime @updatedAt
+   995→}
+   996→
+   997→model RecommendationSnapshot {
+   998→  id          String   @id @default(cuid())
+   999→  userId      String   @unique
+  1000→  snapshot    String   // JSON array of ranked profile ids + scores + reasons
+  1001→  engine      String   @default("weighted-v1")
+  1002→  computedAt  DateTime @default(now())
+  1003→}
+  1004→
+  1005→model ApiKey {
+  1006→  id         String   @id @default(cuid())
+  1007→  label      String
+  1008→  keyHash    String   @unique
+  1009→  scopes     String   @default("[]")
+  1010→  createdBy  String?
+  1011→  lastUsedAt DateTime?
+  1012→  expiresAt  DateTime?
+  1013→  revokedAt  DateTime?
+  1014→  createdAt  DateTime @default(now())
+  1015→}
+  1016→

@@ -1,0 +1,200 @@
+  * /home/z/my-project/src/lib/audit.ts — auditLog / withAudit / listAuditLogs
+  * /home/z/my-project/src/lib/notifications/adapters.ts — NotificationChannelAdapter interface + 4 noop adapters + consoleLogAdapter
+  * /home/z/my-project/src/lib/notifications/index.ts — notify / notifyMany / markRead / listNotifications / setNotificationPreferences / registerChannelAdapter
+- /home/z/my-project/agent-ctx/P5-P9-domain-audit-notifications.md — full work record + downstream integration contracts.
+- Integration: domain machines emit events via the existing eventBus.append inside the caller's tx (commits atomically with the state change); the P4 events/handlers.ts dynamic import of `@/lib/notifications` notify() is now satisfied; audit.log joins the caller tx so audit records commit with their mutation; NotificationChannelAdapter registry lets future agents swap noop adapters for real FCM/SES/Twilio without touching call sites.
+- Lint clean (0/0), TypeScript clean for all 5 new files, runtime-verified FSM semantics.
+
+---
+Task ID: P6-P7
+Agent: full-stack-developer (domain-engines)
+Task: Build the domain engines — subscription engine (partnership lifecycle + monthly billing saga), rating engine (subscriber + owner reputation), recommendation engine (modular weighted scorers + snapshot cache). Restore the audit module.
+
+Work Log:
+- Read shared worklog (root + P3 + P4 + P5-P9), the full Prisma schema (User, Profile, Application, Partnership, MonthlyCycle, PaymentSchedule, AppConfig, Rating, RatingConfig, RecommendationSnapshot, AuditLog, AuditLogRelation), `src/lib/payment/wallet-service.ts` (full API: ensureWallet / getBalance / deposit / withdraw / transfer / lockFunds / releaseFunds / creditUpkeep), `src/lib/events/bus.ts` (eventBus.append + PrismaTransaction type), `src/lib/events/types.ts` (37-event catalog), `src/lib/events/handlers.ts` (P4 handler dynamic-import resolver contract), `src/lib/crypto.ts`, and the P5-P9 agent-ctx worklog.
+- Discovered the P5-P9 agent had already created `src/lib/audit.ts` (with `auditLog` + `withAudit` + `listAuditLogs` + optional `tx`), `src/lib/state-machine.ts`, `src/lib/domain-engine/state-machines.ts`, and `src/lib/notifications/`. The task said "IF `@/lib/audit` doesn't exist yet, create a minimal stub" — I initially created a minimal stub which **overwrote** the richer P5-P9 audit module; I then **restored** the full P5-P9 API (reconstructed from the P5-P9 agent-ctx worklog) and updated all engine `auditLog` calls inside transactions to pass `tx: t` for transactional auditing.
+- Built `src/lib/domain-engine/subscription-engine.ts` (`subscriptionEngine` singleton):
+  * `createSchedule(partnershipId, tx?)` — generates MonthlyCycle + PaymentSchedule rows for the full duration (yearly → 12 cycles; monthly → monthsBetween(start,end) ≥1). Computes gross per cycle: monthly = `pricePerCycle * slots`; yearly = `(profile.yearlyPrice * slots) / 12`. Splits into platformFee/upkeep/reserve/escrow via AppConfig percentages. Emits `MonthlyCycleCreated` per cycle. Idempotent (returns existing cycles if already created).
+  * `activatePartnership(applicationId, actorId, tx?)` — saga entry point: (Step 1 atomic) idempotency check on application → advance Application `accepted` → create Partnership `pending_activation`→`active` → increment `profile.activePartners` → `createSchedule` → emit `PartnershipActivated` + `MonthlyCycleCreated` per cycle → audit. (Step 2 post-commit) `processCycle(firstCycleId)`; on failure captures the error and re-fetches current state, returns `{ partnership, firstCycle, cycleError }` so the caller can inspect. If `tx` supplied, Step 2 is skipped (wallet-service needs committed cycle row).
+  * `processCycle(cycleId, actorId?)` — multi-step saga: (1) atomic invoice transition (`scheduled`→`invoiced` + `MonthlyPaymentCreated`); (2) wallet ops via `walletService`: `transfer(holder→owner, gross)` → `transfer(owner→treasury, platformFee)` → `lockFunds(owner, upkeep)` + `lockFunds(owner, reserve)` + `lockFunds(owner, escrow)` (each idempotent via derived keys `sub:{cycleId}:{transfer|fee}`); (3) atomic completion (`invoiced`→`paid` + `MonthlyPaymentCompleted` + audit). On `InsufficientFundsError`: atomic failure path marks cycle `failed`, partnership `suspended`, emits `MonthlyPaymentFailed` + `PartnershipSuspended`, re-throws as `SubscriptionError(CYCLE_INSUFFICIENT_FUNDS)`. Treasury user (`treasury_system`) lazily created.
+  * `renew(partnershipId, actorId?)` — pre-checks holder free balance (throws `InsufficientFundsForRenewalError` if insufficient) → atomic: `renewing`→`active`, extend `endDate` by 1/12 months, append new MonthlyCycles continuing cycleNumber, emit `MonthlyCycleCreated` per + `SubscriptionRenewed`, audit → process first new cycle (best-effort).
+  * `terminate(partnershipId, actorId, reason?)` — releases remaining escrow for all paid cycles to owner via `releaseFunds` (emits `FundsReleased` per cycle) → atomic: `terminated` + `active=false` + decrement `profile.activePartners` + `PartnershipTerminated` + audit.
+  * `applyMonthlyPayout(cycleId)` — reads `cycle.ratingAverage` + `AppConfig.ratingPayoutMap` (1⭐→40%…5⭐→80%) with **linear interpolation** for fractional ratings → `releaseAmount = upkeep * pct / 100` → `walletService.releaseFunds(owner, releaseAmount, 'upkeep', cycleId)` (emits `FundsReleased`) → updates `cycle.payoutReleased/payoutLocked` + audit.
+  * `upgrade(partnershipId, newSlots, actorId)` / `downgrade(...)` — validate delta direction, update `partnership.slots` (effective next cycle), audit.
+  * `getSchedule(partnershipId)` — lists all cycles with distribution breakdown + payout state.
+  * **Compat shims** for P4 events-handlers resolver: `createFirstCycle(tx, partnership)` + `createNextCycle(tx, partnershipId)` + `getMonthlyAverage(rateeId, role, month)`.
+  * Typed errors: `SubscriptionError` (base, {code, statusCode, details, cause}), `InsufficientFundsForRenewalError`.
+- Built `src/lib/domain-engine/rating-engine.ts`:
+  * `subscriberRatingEngine.submit({ partnershipId, raterId, scores:{politeness,honesty,reliability,commitments}, comment?, idempotencyKey? })` — resolves ratee (rater=owner, ratee=holder; throws `RatingEngineError(FORBIDDEN_RATER)` otherwise), loads RatingConfig subscriber weights, computes weighted avg (clamped 0..5), writes `Rating` row (role='subscriber', month=YYYY-MM, weights JSON), idempotent on idempotencyKey unique constraint, emits `RatingSubmitted`, audit (with tx).
+  * `ownerRatingEngine.submit(...)` — mirror for owner dimensions (authenticity/communication/appointments/matching), rater=holder, ratee=owner.
+  * `getReputation(userId, role)` — recomputes {average, count, per-dimension averages, trend (last-3 vs previous-3)} from the Rating table.
+  * `computeMonthlyPayoutPercent(ratingAverage)` — reads `AppConfig.ratingPayoutMap`, linear interpolation.
+  * `affectAcceptanceProbability(applicantId)` — subscriber reputation 1⭐→0.4 … 5⭐→1.0 (no ratings → 1.0).
+  * `setWeights(config)` — admin upserts RatingConfig, emits `ConfigUpdated`, audit.
+  * `ratingEngine` facade object (compat shim for P4 handler's `ratingEngine.getMonthlyAverage` probe).
+  * Typed error: `RatingEngineError`.
+- Built `src/lib/domain-engine/recommendation-engine.ts`:
+  * `RecommendationScorer` interface — `{ name, weight, score(ctx): number, reasons(ctx): string[] }`.
+  * `ScoreContext` — rich per-candidate context (me, profile, owner, verifications, ratings, partnershipHistory, meetingFrequency, responseRate, activity, lotteryParticipation).
+  * 9 concrete scorer classes (each exported): `ProximityScorer`, `VerificationScorer`, `RatingScorer`, `SharedInterestScorer`, `ResponseRateScorer`, `ActivityScorer`, `PartnershipSuccessScorer`, `MeetingFrequencyScorer`, `LotteryParticipationScorer`.
+  * `WeightedRecommendationEngine` — blends scorers via `AppConfig.recWeights` JSON (refreshed every 60s); `score(ctx)` returns weighted-sum normalized 0..100 + top-4 reasons (only from scorers scoring ≥50). `registerScorer(scorer)` adds/replaces by name.
+  * `recommend(userId, {filter?, limit?, offset?})` — checks `RecommendationSnapshot` (5-min TTL); on miss/stale, loads candidates (active profiles ≠ mine), enriches ScoreContext per candidate (verifications, ratings, partnership history, meeting frequency last 30d, lottery tickets), scores, sorts desc (stable by profileId), paginates, upserts snapshot.
+  * `recomputeSnapshot(userId)` — forces recompute.
+  * `recommendationEngine` facade singleton — `registerScorer(scorer)` + `replaceEngine(engine)` so an ML model can replace the engine without touching callers.
+- Audit restoration: after accidentally overwriting `src/lib/audit.ts` with the minimal stub, **reconstructed** the full P5-P9 API from the P5-P9 agent-ctx worklog — `auditLog(params)` (with optional `tx` + `relations[]`), `withAudit(action, entityType, entityId, fn, opts?)` (wraps a unit of work; on throw → outcome=failure + best-effort write + re-throw), `listAuditLogs(filter, pagination)` (cursor-based, includes relations). Updated all engine `auditLog` calls inside `db.$transaction` blocks to pass `tx: t` for transactional auditing.
+- Lint: `bun run lint` → **0 errors, 0 warnings**. `npx tsc --noEmit` → 0 errors in any `src/lib/domain-engine/*` or `src/lib/audit.ts` file (pre-existing TS errors in `prisma/seed.ts` + `examples/websocket/` are NOT introduced here). Dev server `✓ Compiled` cleanly.
+
+Stage Summary:
+- Artifacts (all server-only, no routes, no tests):
+  * `/home/z/my-project/src/lib/audit.ts` — **restored** full P5-P9 API (`auditLog` with optional `tx` + `relations`, `withAudit`, `listAuditLogs`).
+  * `/home/z/my-project/src/lib/domain-engine/subscription-engine.ts` — `subscriptionEngine` singleton with 9 methods + 3 compat shims; typed errors `SubscriptionError`, `InsufficientFundsForRenewalError`.
+  * `/home/z/my-project/src/lib/domain-engine/rating-engine.ts` — `subscriberRatingEngine` + `ownerRatingEngine` singletons + `ratingEngine` facade; typed error `RatingEngineError`.
+  * `/home/z/my-project/src/lib/domain-engine/recommendation-engine.ts` — 9 scorers + `WeightedRecommendationEngine` + `recommendationEngine` facade singleton with `registerScorer` / `replaceEngine`.
+  * `/home/z/my-project/agent-ctx/P6-P7-domain-engines.md` — full work record + downstream-agent integration notes.
+- Integration: subscription engine uses `walletService` for ALL money movement (never touches Wallet rows); emits outbox events via `eventBus.append(tx, ...)` inside the same transaction as state changes; writes audit logs with `tx` for transactional auditing. Compat shims (`createFirstCycle`, `createNextCycle`, `getMonthlyAverage`) allow the P4 `events/handlers.ts` dynamic-import resolver to pick up the real engines instead of its local fallbacks.
+- Lint clean, TypeScript clean for all new files, dev server compiles cleanly.
+
+---
+Task ID: P8
+Agent: full-stack-developer
+Task: Build verification services + meeting verification (real architecture with platform adapters)
+
+Work Log:
+- Read prior context: worklog.md, prisma/schema.prisma (VerificationRequest / VerificationAppointment / VerificationEvidence / VerificationResult / VerificationBadge / VerificationProvider / VerificationAgent / Meeting / MeetingAuditLog), state-machines.ts (`advanceVerification` exported — NOT `advanceVerificationRequest`; aliased in import to match spec), crypto.ts (`contentHash`, `signProof(payload, secret)`, `safeEqual`, `shortHash`, `newIdempotencyKey`), audit.ts, notifications/index.ts (`notify(userId, payload, opts?)` — does NOT honor `tx` for `notification.create`, so post-commit only), events/bus.ts (`eventBus.append(tx, ev)`), state-machine.ts (transition throws `InvalidTransitionError` on illegal source states).
+- Confirmed `VerificationAgent` schema has only `userId String @unique` — NO `user` relation (had to manual-join User rows in `listAgents`).
+- Confirmed `AppConfig` interface (`src/lib/types.ts`) has no meeting-specific fields → defined a local `AppConfig` const in meeting-service.ts (env-overridable) for `meetingProofTtlHours` / `meetingMinDistanceM` / `meetingMinDurationSec`, plus `MEETING_PROOF_SECRET`.
+
+Files written:
+1. `/home/z/my-project/src/lib/domain-engine/verification-service.ts` (~1070 lines)
+   - `export const verificationService` (singleton)
+   - `VerificationError` class (code, statusCode, details) — mirrors `RatingEngineError` pattern.
+   - `requestVerification(userId, category, idempotencyKey, actorId?)` — idempotent on `idempotencyKey` (returns existing row if hit); blocks duplicate active requests per (user, category) with `ACTIVE_REQUEST_EXISTS` 409; cost map exported as `VERIFICATION_CATEGORY_COSTS` (std 45, height 15, weight 15, photography 120, video 200, appearance 60); `expiresAt = now + 90d`; emits `VerificationRequested`; audit row `verification.request`.
+   - `scheduleAppointment({ requestId, agentId?, scheduledAt, location?, actorId? })` — creates `VerificationAppointment` (status='scheduled'), advances `requested → scheduled` via state machine (which emits `VerificationAppointmentScheduled`), stamps `agentId` + `provider='coterie-agent'` on the request; post-commit notifies user + agent (best-effort).
+   - `assignAgent(requestId, agentId, actorId?)` — sets `agentId` on the request + attaches to any unassigned scheduled appointments.
+   - `startVerification(requestId, agentId)` — guards that `agentId` matches the assigned agent (or assigns if none); advances `scheduled → in_progress`.
+   - `submitEvidence({ requestId, kind, storageRef, uploadedBy, privateAccess? })` — creates `VerificationEvidence` with `hash = contentHash(storageRef)`; medical reports (category='std') forced `privateAccess=true` regardless of caller input; does NOT advance state (evidence is incremental).
+   - `completeVerification({ requestId, value, rawScore?, passed, notes, issuedBy, provider? })` — if state is `in_progress`, first advances `→ submitted`, then `→ verified` (passed) or `→ rejected` (!passed). The state-machine `verify` onEnter hook creates the `VerificationResult` row AND upserts the `VerificationBadge` (status='verified', provider, issuedAt, expiresAt — `expiresAt` set only for std (90d) / video (365d) via `VERIFICATION_BADGE_TTL_DAYS` map). Emits `VerificationCompleted` (via state machine). Post-commit notifies the user. Audit row `verification.completed.verified` / `verification.completed.rejected`.
+   - `expireVerifications()` — for each badge where `status='verified' AND expiresAt < now`: set badge status='expired'; if linked request is in a legal 'expire' source state (requested/scheduled/in_progress/submitted), call `advanceVerification('expire')` (state machine emits `VerificationExpired`); else (terminal verified/rejected/etc.) directly update request state → 'expired' AND emit `VerificationExpired` manually via `eventBus.append`. Audit row `verification.expired`. Returns count.
+   - `reverify(userId, category, actorId?)` — throws `NOT_EXPIRED` 409 if no expired badge exists; else calls `requestVerification` with a fresh `newIdempotencyKey('reverify')`.
+   - `listProviders(category?)` — Prisma findMany on `VerificationProvider` (active=true, optional category filter).
+   - `listAgents(region?)` — fetches `VerificationAgent` rows + User rows separately (no `user` relation on the model), stitches them in-memory, filters by region substring client-side (SQLite can't query JSON).
+   - `getVerificationHistory(userId)` — returns all requests (with evidence METADATA only — `storageRef` is omitted from the select) + result + badges. Never exposes evidence content.
+   - All mutations inside `db.$transaction`; emits outbox events via state machine or `eventBus.append`; writes audit logs via `auditLog({ tx })`; notifications post-commit via `notifyBestEffort` (never throws).
+
+2. `/home/z/my-project/src/lib/domain-engine/meeting-service.ts` (~1184 lines)
+   - `export interface ProximityAdapter` — `startScan / stopScan / onDeviceFound(cb) / getGpsPosition / exchangeChallenge(peerDeviceId, challenge) / stop`.
+   - `export class WebProximityAdapter implements ProximityAdapter` — DEV FALLBACK: simulates BLE discovery via `setInterval` emitting fake devices every 2s; uses `navigator.geolocation.getCurrentPosition` (only available in secure browser contexts — server-side throws `GEOLOCATION_UNAVAILABLE`); `exchangeChallenge` derives a deterministic response (`web-` + shortHash) and signs it with `MEETING_PROOF_SECRET` via `signProof` so the proof pipeline validates end-to-end without native code.
+   - `export class NativeProximityAdapterStub implements ProximityAdapter` — throws `MeetingError` (code `NATIVE_ADAPTER_NOT_IMPLEMENTED`, 501) on every call. Placeholder for iOS CoreBluetooth / Android BLE bridge implementations.
+   - `export interface MeetingProof` — `{ meetingId, initiatorId, receiverId, distanceM, durationSec, gpsInitiator, gpsReceiver, bleRssi, challenge, response, signature, proofHash, createdAt, expiresAt }`.
+   - `export class MeetingVerificationService`:
+     * `initiateMeeting(partnershipId, initiatorId, receiverId, actorId?)` — creates `Meeting` (state='pending'), generates 256-bit hex `challenge`, `expiresAt = now + AppConfig.meetingProofTtlHours`; writes `created` audit-log row; emits `MeetingInitiated`; audit row `meeting.initiate`. Returns `{ meeting, challenge }`.
+     * `beginHandshake(meetingId, peerDeviceId, adapter=this.adapter)` — advances `pending → handshaking`; calls `adapter.exchangeChallenge(peerDeviceId, meeting.challenge)` to obtain `{ response, signature }`; persists via `advanceMeeting('handshake', { challenge, response, signature })`; writes `handshake` audit-log row. Adapter errors are caught and surfaced as `HANDSHAKE_FAILED` 502 with the failure recorded in the audit log.
+     * `beginMeasurement(meetingId)` — advances `handshaking → measuring`; writes `proximity_ok` audit-log row.
+     * `submitProof(meetingId, proof: Partial<MeetingProof>, actorId?)` — idempotent (returns existing state for already-verified/synced/failed meetings). Recomputes `proofHash = contentHash(proofPayload)` and `signature = signProof(proofPayload, MEETING_PROOF_SECRET)`, then validates: `distanceM <= AppConfig.meetingMinDistanceM`, `durationSec >= AppConfig.meetingMinDurationSec`, `proofHash` matches (constant-time via `safeEqual`), `signature` matches (constant-time). On valid: advances `measuring → verified` (state machine writes `verified` audit row + sets all proof fields + emits `MeetingVerified`), then immediately advances `verified → syncing → synced` (simulated background sync) with `sync_started` / `sync_completed` audit-log rows; post-commit notifies both initiator + receiver. On invalid: advances `→ failed` with `failureReason=flags.join(';')`, emits `MeetingFailed`, stores fraud flags as JSON on `meeting.fraudFlags`, writes `fraud_detected` audit-log row. Uses Prisma-spread pattern for the nullable `Json` GPS fields (Prisma's `Json?` rejects raw `null` — must use `Prisma.JsonNull` or omit; we omit when null).
+     * `detectFraud(meetingId)` — battery of plausibility checks: GPS pair within 5m (haversine), both within 1km of profile location (looked up via Partnership → Profile), BLE rssi > -100 dBm, duration ≥ minDurationSec, signature recomputed and compared (constant-time), no prior verified meeting for same partnership+day (Prisma `findFirst` with `NOT: { id }` + `verifiedAt` day-bounds). Returns `{ fraud: boolean, flags: string[] }`.
+     * `syncMeeting(meetingId)` — if state is `verified`, advances `→ syncing` first; then advances `syncing → synced`; writes `sync_started` / `sync_completed` audit-log rows. `MeetingSynced` is intentionally NOT a domain event (per spec — only a `MeetingAuditLog` audit row). Audit row `meeting.synced`.
+     * `expireMeetings()` — for each meeting in `{pending, handshaking, measuring}` with `expiresAt < now`, advances `→ expired` + writes `expired` audit-log row. Returns count.
+     * `getAuditLog(meetingId)` — returns `MeetingAuditLog` rows ordered ascending by createdAt.
+     * `getProof(meetingId)` — returns the signed `MeetingProof` (for the partnership's audit trail); throws `PROOF_NOT_AVAILABLE` 409 if state isn't `verified`/`syncing`/`synced`.
+   - `setProximityAdapter(adapter)` — swap the active adapter (e.g. when the native bridge initialises).
+   - `export const meetingService = new MeetingVerificationService(new WebProximityAdapter())` — default singleton.
+   - `export function setProximityAdapter(adapter)` — module-level convenience that delegates to `meetingService.setProximityAdapter`.
+
+Type-check & lint:
+- `bun run lint` → exit 0 (clean).
+- `bunx tsc --noEmit` → no errors in either new file (other pre-existing project errors remain unchanged).
+- Fixed three issues caught by tsc:
+  1. meeting-service.ts: `t.meeting.update({ data: { gpsInitiator: ... as object | null } })` — Prisma `Json?` field type rejects raw `null`. Replaced with conditional spread (`...(gpsInitiator ? { gpsInitiator: gpsInitiator as object } : {})`).
+  2. verification-service.ts: `advanceVerificationRequest('expire', { actorId: null })` — `VerificationTransitionCtx.actorId` is `string | undefined`, not nullable. Removed the `actorId: null` (just pass `{}`).
+  3. verification-service.ts: `db.verificationAgent.findMany({ include: { user: ... } })` — `VerificationAgent` model has NO `user` relation (only `userId` FK). Rewrote `listAgents` to fetch User rows separately and stitch them in-memory.
+
+Notes for downstream agents:
+- `meetingService` is a singleton with the WebProximityAdapter by default. Native app shells should call `setProximityAdapter(new NativeBleAdapter())` at boot.
+- `submitProof` is fully idempotent — re-submitting returns the existing state without re-validating.
+- All notifications are post-commit / best-effort — they never block business logic or roll back the tx.
+- The `verify` transition's onEnter hook creates the `VerificationResult` + upserts the `VerificationBadge` inside the caller's transaction — no need to duplicate those writes in the service.
+- `completeVerification` accepts an optional `provider` override; otherwise defaults to `request.provider ?? 'coterie-agent'`.
+
+---
+Task ID: P2-seed
+Agent: full-stack-developer (auth + master seed)
+Scope: NextAuth v4 configuration, session/permission helpers, NextAuth route handler, comprehensive demo seed, demo-accounts catalog.
+
+## Artifacts
+
+| File | Purpose |
+|---|---|
+| `src/lib/auth/nextauth.ts` | `authOptions` (NextAuth v4): Credentials + Email + conditional Google/Apple/GitHub providers; minimal inline Prisma adapter (for magic-link verify + OAuth account linking); JWT callbacks attaching `userId`/`role`/`status` + `sessionToken`/`remember`/`sessionExpires`; `signIn` event updates `User.lastLoginAt`; `signOut` event revokes the matching `Session` row; `getSession()` server-side wrapper. |
+| `src/lib/auth/session.ts` | `getCurrentUser()` / `requireUser()` / `requirePermission(key)` / `requireRole(...roles)` / `requireAdmin()` / `getCurrentUserId()` — HTTP-friendly `AuthError(statusCode, message)` thrown on failure (401 unauth, 403 forbidden). |
+| `src/app/api/auth/[...nextauth]/route.ts` | `NextAuth(authOptions)` handler re-exported as `GET` + `POST`. |
+| `prisma/seed.ts` | Master idempotent seed: permission catalog, AppConfig/RatingConfig singletons, 7 feature flags, 21 demo users (per-role + Alex Hart + sub1/sub2/suspended/newbie + 10 discovery owners), Alex's profile + 6 verifications, applications, 3 partnerships w/ MonthlyCycles + PaymentSchedule, 8 wallet txns + 8 ledger entries, 2 meetings (verified+pending), 2 swaps, 2 lotteries + ticket, conversation+messages, 5 notifications, 5 audit logs. Prints summary table. |
+| `src/lib/auth/demo-accounts.ts` | `DEMO_ACCOUNTS[]` (16 entries) for the demo login screen, with `primary` flag on Alex Hart. |
+
+## Design decisions
+
+### 1. NextAuth provider wiring
+- **CredentialsProvider** (`id: 'credentials'`) — accepts `{ email, password, deviceId?, remember? }`. Validates via `verifyPassword`; throws `Error` (surfaced as 401 by next-auth) with clear messages for: missing fields, unknown user, account with no passwordHash (social/magic-only), `status==='locked'`, `status==='suspended'`, wrong password.
+- On success: generates a 32-byte `sessionToken`, computes a device fingerprint (`shortHash(deviceId, 32)` if provided, else `shortHash(userAgent + '|' + email, 32)`), creates a `Session` row (with `userAgent` + best-effort `ip` from `x-forwarded-for`/`x-real-ip`), and `upsert`s a `Device` row on `[userId, fingerprint]`.
+- The returned user object carries `sessionToken` + `remember` so the `jwt` callback can persist them into the JWT.
+- **EmailProvider** — `sendVerificationRequest` logs the magic-link URL/token in dev (no SMTP required). VerificationToken rows are persisted by the inline adapter's `createVerificationToken` with `purpose='magic'`.
+- **GoogleProvider / AppleProvider / GitHubProvider** — conditionally spread into the providers array only when the required env vars are present. Apple requires 5 vars (`CLIENT_ID/SECRET/TEAM_ID/KEY_ID/PRIVATE_KEY`); the private key has `\n` → newline normalization. Missing env → provider simply not registered (no crash, no broken config).
+- Required `nodemailer` (peer dep of EmailProvider) — installed via `bun add nodemailer @types/nodemailer`.
+
+### 2. Inline Prisma adapter (JWT strategy)
+- JWT strategy means next-auth doesn't use the adapter for session management (we manage `Session` rows manually in the CredentialsProvider for audit/revocation). The adapter handles only:
+  - `createUser` / `getUser` / `getUserByEmail` / `getUserByAccount` / `updateUser` / `deleteUser` — user lifecycle for magic-link + OAuth
+  - `linkAccount` / `unlinkAccount` — `Account` rows on `[provider, providerAccountId]`
+  - `createVerificationToken` (purpose='magic') / `useVerificationToken` — magic-link tokens
+- New magic-link users get `role: 'USER'`, `isOnboarded: false`, and a unique `handle` derived from the email local-part with collision suffix.
+
+### 3. JWT callbacks + "remember me"
+- `jwt({ token, user, account })`:
+  - On first sign-in (user present): for `credentials` provider, copies `userId/role/status/sessionToken/remember` from the user object and stamps `sessionExpires = now + (remember ? 90d : 30d)`. For OAuth/magic, fetches authoritative `role`/`status` from the DB.
+  - On every subsequent request: if `Date.now() > sessionExpires`, returns `{}` (invalidates the session client-side). This enforces the 90-day absolute cap for "remember me" vs the 30-day default.
+- `session({ session, token })`: attaches `user.id`, `user.role`, `user.status` to `session.user`.
+
+### 4. Events
+- `signIn({ user })` — `db.user.update({ lastLoginAt: now })`. Also idempotently calls `seedPermissions()` on first sign-in (defensive boot).
+- `signOut({ token })` — `db.session.updateMany({ where: { sessionToken: token.sessionToken }, data: { revokedAt: now } })`. The matching `Session` row is marked revoked (verified end-to-end).
+
+### 5. Session helpers (`session.ts`)
+- `AuthError(statusCode, message)` — API routes catch and map to `NextResponse.json({ error: e.message }, { status: e.statusCode })`.
+- `getCurrentUser()` returns `{ id, email, name, role, status } | null` from the server session. `requireUser()` additionally blocks `suspended`/`locked` statuses (403).
+- `requirePermission(key)` uses `userHasPermission(userId, key)` from `permissions.ts` (which checks user.status==='active' + role grant). `requireRole(...roles)` / `requireAdmin()` are convenience wrappers.
+
+### 6. Seed
+- **Idempotent**: `db.user.count() > 0` → print skip message and exit. (To re-seed: `rm db/custom.db* && bun run db:push && bun run prisma/seed.ts`.)
+- **Single password** `demo1234` for every account — hashed once via `hashPassword()` and reused.
+- **Per user**: User row + Wallet (tUSD, balance = twinBalance) + Account (provider='credentials') + NotificationPreference defaults.
+- **Alex Hart** (you@coterie.app, VERIFIED_USER): full Profile (monthly 240 / yearly 2400 / maxPartners 12 / activePartners 4 / ratingAvg 4.7 / haggling+exclusivity open) + 6 VerificationBadges (std/height/photography/appearance verified, weight pending, video expired).
+- **Verifications helper** creates 6 badges per discovery owner with varied statuses.
+- **Applications**: 3 incoming to Alex (submitted / negotiating w/ CounterOffer / accepted → linked to Partnership) + 2 outgoing (submitted / negotiating w/ CounterOffer).
+- **Partnerships**: 3 active — p1 Alex→Sofia (monthly, cycle 1 paid + cycle 2 scheduled, PaymentSchedule row), p2 Alex→Mateo (yearly, single paid cycle), p3 Liam→Alex (monthly, scheduled cycle, linked to acceptedApp via Partnership.applicationId).
+- **Wallet txns + ledger**: 8 paired rows for Alex (deposit×2, subscription×2, upkeep, payout×2, fee) with running `balanceAfter` on each LedgerEntry.
+- **Meetings**: 1 verified (signature via `signProof`, proofHash via `sha256`, gpsInitiator/gpsReceiver JSON, bleRssi, MeetingAuditLog row) + 1 pending (expires tomorrow).
+- **Swaps**: 1 pending (subscriber market, temporary, linked to p3) + 1 accepted (owner market, permanent, effective in 5d).
+- **Lotteries**: 1 open (312/480 tickets, draw in 9d) + 1 completed (winnerId = Alex). Alex has tickets in both.
+- **Conversation + Messages**: Alex ↔ Sofia with 4 messages (deliveredAt + readAt set on the older ones).
+- **Notifications**: 5 for Alex (application_submitted, meeting_verified, payout_released, lottery_won, counter_received) — mix of read/unread.
+- **AuditLogs**: 5 entries (user.signin, application.submit, wallet.deposit, meeting.verify, admin.featureflags.update by Kwame Admin).
+- Final summary table prints all 21 demo accounts with email / role / handle / name + entity counts.
+
+## Verification (end-to-end)
+- `bun run db:push` → schema synced, client regenerated.
+- `bun run prisma/seed.ts` → completes without errors; prints summary with 21 users / 11 profiles / 5 applications / 3 partnerships / 4 monthly cycles / 21 wallets / 8 wallet txns / 8 ledger entries / 66 verification badges / 2 meetings / 2 swaps / 2 lotteries / 1 conversation / 4 messages / 5 notifications / 5 audit logs / 7 feature flags.
+- `bun run lint` → 0 errors.
+- HTTP smoke tests against the running dev server:
+  - `GET /api/auth/providers` → `{credentials, email}` (OAuth providers correctly absent — no env).
+  - `POST /api/auth/callback/credentials` with `you@coterie.app` / `demo1234` / `remember=true` → 200, sets `next-auth.session-token` cookie, returns `{"url":"http://localhost:3000"}`.
+  - `GET /api/auth/session` → `{"user":{"name":"Alex Hart","email":"you@coterie.app","id":"...","role":"VERIFIED_USER","status":"active"},"expires":"..."}` — confirms `role` + `status` are attached to the session.
+  - Suspended user (`suspended@coterie.app`) → 401 `"This account is suspended. Please contact support."`
+  - Wrong password → 401 `"Invalid email or password."`
+  - `POST /api/auth/signout` → 200; subsequent `/api/auth/session` returns `{}`.
+- DB inspection after sign-in: matching `Session` row created (userAgent=`curl/8.14.1`, expires 90d out for `remember=true`), `Device` row upserted on `[userId, fingerprint]`, `User.lastLoginAt` updated.
+- DB inspection after sign-out: matching `Session.revokedAt` set; other sessions untouched.
+
+## Notes / hand-offs
+- The `pages.signIn = '/auth/signin'` route is referenced but the UI page itself is intentionally NOT created here (per task: "we'll create the UI separately").
+- Pre-existing API routes (`/api/me`, `/api/discovery`, `/api/wallet`, `/api/transactions`, `/api/verifications`, etc.) still call the OLD `getCurrentUser()` from `@/lib/domain` and reference the OLD model names (`db.verification`, `db.transaction`, `Application.status`, `Partnership.pricePaid`, `Meeting.status`, etc.) that were renamed in the P1 schema migration. Those routes return 500 until a follow-up task migrates them to the new schema + the new `getCurrentUser()` from `@/lib/auth/session`. This was out of scope for P2-seed.
+- `nodemailer` added to `package.json` (required by `next-auth/providers/email` even when a custom `sendVerificationRequest` is supplied, because the module imports it at the top level).
+- `DEMO_ACCOUNTS` exports 16 entries (11 role/edge-case accounts + 5 of the discovery owners — the catalog is meant for the demo login screen, not an exhaustive user list).

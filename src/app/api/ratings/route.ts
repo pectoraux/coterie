@@ -1,92 +1,165 @@
 import { NextResponse } from 'next/server'
 import { db } from '@/lib/db'
-import { getCurrentUserId } from '@/lib/domain'
+import {
+  requireUser,
+  requirePermission,
+  AuthError,
+} from '@/lib/auth/session'
+import {
+  subscriberRatingEngine,
+  ownerRatingEngine,
+  RatingEngineError,
+} from '@/lib/domain-engine/rating-engine'
+import { newIdempotencyKey, newRequestId } from '@/lib/crypto'
 
 export const dynamic = 'force-dynamic'
 
 export async function GET() {
-  const meId = await getCurrentUserId()
-  const [given, received] = await Promise.all([
-    db.rating.findMany({
-      where: { raterId: meId },
-      include: { ratee: true, profile: { include: { owner: true } } },
-      orderBy: { createdAt: 'desc' },
-    }),
-    db.rating.findMany({
-      where: { rateeId: meId },
-      include: { rater: true, profile: { include: { owner: true } } },
-      orderBy: { createdAt: 'desc' },
-    }),
-  ])
+  const requestId = newRequestId()
+  try {
+    const me = await requireUser()
+    const [given, received] = await Promise.all([
+      db.rating.findMany({
+        where: { raterId: me.id },
+        include: {
+          ratee: { select: { id: true, name: true, avatarUrl: true } },
+          rater: { select: { id: true, name: true, avatarUrl: true } },
+          profile: { include: { owner: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+      }),
+      db.rating.findMany({
+        where: { rateeId: me.id },
+        include: {
+          rater: { select: { id: true, name: true, avatarUrl: true } },
+          ratee: { select: { id: true, name: true, avatarUrl: true } },
+          profile: { include: { owner: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+      }),
+    ])
 
-  const map = (r: any) => ({
-    id: r.id,
-    profileId: r.profileId,
-    role: r.role,
-    month: r.month,
-    average: r.average,
-    politeness: r.politeness,
-    honesty: r.honesty,
-    reliability: r.reliability,
-    commitments: r.commitments,
-    authenticity: r.authenticity,
-    communication: r.communication,
-    appointments: r.appointments,
-    matching: r.matching,
-    comment: r.comment,
-    counterparty: {
-      id: (r.raterId === meId ? r.ratee : r.rater).id,
-      name: (r.raterId === meId ? r.ratee : r.rater).name,
-      avatarUrl: (r.raterId === meId ? r.ratee : r.rater).avatarUrl,
-    },
-    createdAt: r.createdAt.toISOString(),
-  })
+    const map = (r: (typeof given)[number]) => {
+      const counterparty =
+        r.raterId === me.id
+          ? { id: r.ratee.id, name: r.ratee.name, avatarUrl: r.ratee.avatarUrl }
+          : { id: r.rater.id, name: r.rater.name, avatarUrl: r.rater.avatarUrl }
+      return {
+        id: r.id,
+        profileId: r.profileId,
+        role: r.role as 'subscriber' | 'owner',
+        month: r.month,
+        average: r.average,
+        politeness: r.politeness,
+        honesty: r.honesty,
+        reliability: r.reliability,
+        commitments: r.commitments,
+        authenticity: r.authenticity,
+        communication: r.communication,
+        appointments: r.appointments,
+        matching: r.matching,
+        comment: r.comment,
+        counterparty,
+        createdAt: r.createdAt.toISOString(),
+      }
+    }
 
-  return NextResponse.json({ given: given.map(map), received: received.map(map) })
+    return NextResponse.json({
+      given: given.map(map),
+      received: received.map(map),
+    })
+  } catch (err) {
+    if (err instanceof AuthError) {
+      return NextResponse.json(
+        { error: err.message, requestId },
+        { status: err.statusCode },
+      )
+    }
+    console.error('[GET /api/ratings]', err)
+    return NextResponse.json(
+      { error: 'Internal error', requestId },
+      { status: 500 },
+    )
+  }
 }
 
-// Submit a rating
+// Submit a rating.
 export async function POST(req: Request) {
-  const meId = await getCurrentUserId()
-  const body = await req.json()
-  const { partnershipId, role, scores, comment } = body
+  const requestId = newRequestId()
+  try {
+    const me = await requirePermission('rating.submit')
+    const body = await req.json()
+    const { partnershipId, role, scores, comment } = body as {
+      partnershipId: string
+      role: 'subscriber' | 'owner'
+      scores: Record<string, number>
+      comment?: string
+    }
 
-  const partnership = await db.partnership.findUnique({
-    where: { id: partnershipId },
-    include: { profile: true },
-  })
-  if (!partnership) return NextResponse.json({ error: 'Partnership not found' }, { status: 404 })
+    const idempotencyKey = newIdempotencyKey('rating')
 
-  const rateeId = role === 'subscriber' ? partnership.ownerId : partnership.holderId
-  const month = new Date().toISOString().slice(0, 7)
-
-  const values = Object.values(scores).filter((v): v is number => typeof v === 'number')
-  const average = values.length ? values.reduce((a, b) => a + b, 0) / values.length : 0
-
-  const rating = await db.rating.create({
-    data: {
-      profileId: partnership.profileId,
-      raterId: meId,
-      rateeId,
-      role,
-      month,
-      politeness: scores.politeness ?? null,
-      honesty: scores.honesty ?? null,
-      reliability: scores.reliability ?? null,
-      commitments: scores.commitments ?? null,
-      authenticity: scores.authenticity ?? null,
-      communication: scores.communication ?? null,
-      appointments: scores.appointments ?? null,
-      matching: scores.matching ?? null,
-      average: Math.round(average * 10) / 10,
-      comment: comment ?? null,
-    },
-  })
-
-  await db.partnership.update({
-    where: { id: partnershipId },
-    data: { ratingGiven: Math.round(average) },
-  })
-
-  return NextResponse.json({ rating })
+    if (role === 'subscriber') {
+      // Owner rates the subscriber.
+      const result = await subscriberRatingEngine.submit({
+        partnershipId,
+        raterId: me.id,
+        scores: {
+          politeness: Number(scores.politeness),
+          honesty: Number(scores.honesty),
+          reliability: Number(scores.reliability),
+          commitments: Number(scores.commitments),
+        },
+        comment,
+        idempotencyKey,
+      })
+      // Stamp the partnership's `ratingGiven` for the UI.
+      await db.partnership.update({
+        where: { id: partnershipId },
+        data: { ratingGiven: Math.round(result.average) },
+      })
+      return NextResponse.json({ rating: result })
+    } else if (role === 'owner') {
+      // Subscriber rates the owner.
+      const result = await ownerRatingEngine.submit({
+        partnershipId,
+        raterId: me.id,
+        scores: {
+          authenticity: Number(scores.authenticity),
+          communication: Number(scores.communication),
+          appointments: Number(scores.appointments),
+          matching: Number(scores.matching),
+        },
+        comment,
+        idempotencyKey,
+      })
+      await db.partnership.update({
+        where: { id: partnershipId },
+        data: { ratingGiven: Math.round(result.average) },
+      })
+      return NextResponse.json({ rating: result })
+    }
+    return NextResponse.json(
+      { error: 'Unknown role', requestId },
+      { status: 400 },
+    )
+  } catch (err) {
+    if (err instanceof AuthError) {
+      return NextResponse.json(
+        { error: err.message, requestId },
+        { status: err.statusCode },
+      )
+    }
+    if (err instanceof RatingEngineError) {
+      return NextResponse.json(
+        { error: err.message, requestId },
+        { status: err.statusCode },
+      )
+    }
+    const msg = err instanceof Error ? err.message : 'Internal error'
+    console.error('[POST /api/ratings]', err)
+    return NextResponse.json(
+      { error: msg, requestId },
+      { status: 500 },
+    )
+  }
 }

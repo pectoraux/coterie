@@ -1,0 +1,200 @@
+Agent: full-stack-developer (auth + master seed)
+Scope: NextAuth v4 configuration, session/permission helpers, NextAuth route handler, comprehensive demo seed, demo-accounts catalog.
+
+## Artifacts
+
+| File | Purpose |
+|---|---|
+| `src/lib/auth/nextauth.ts` | `authOptions` (NextAuth v4): Credentials + Email + conditional Google/Apple/GitHub providers; minimal inline Prisma adapter (for magic-link verify + OAuth account linking); JWT callbacks attaching `userId`/`role`/`status` + `sessionToken`/`remember`/`sessionExpires`; `signIn` event updates `User.lastLoginAt`; `signOut` event revokes the matching `Session` row; `getSession()` server-side wrapper. |
+| `src/lib/auth/session.ts` | `getCurrentUser()` / `requireUser()` / `requirePermission(key)` / `requireRole(...roles)` / `requireAdmin()` / `getCurrentUserId()` — HTTP-friendly `AuthError(statusCode, message)` thrown on failure (401 unauth, 403 forbidden). |
+| `src/app/api/auth/[...nextauth]/route.ts` | `NextAuth(authOptions)` handler re-exported as `GET` + `POST`. |
+| `prisma/seed.ts` | Master idempotent seed: permission catalog, AppConfig/RatingConfig singletons, 7 feature flags, 21 demo users (per-role + Alex Hart + sub1/sub2/suspended/newbie + 10 discovery owners), Alex's profile + 6 verifications, applications, 3 partnerships w/ MonthlyCycles + PaymentSchedule, 8 wallet txns + 8 ledger entries, 2 meetings (verified+pending), 2 swaps, 2 lotteries + ticket, conversation+messages, 5 notifications, 5 audit logs. Prints summary table. |
+| `src/lib/auth/demo-accounts.ts` | `DEMO_ACCOUNTS[]` (16 entries) for the demo login screen, with `primary` flag on Alex Hart. |
+
+## Design decisions
+
+### 1. NextAuth provider wiring
+- **CredentialsProvider** (`id: 'credentials'`) — accepts `{ email, password, deviceId?, remember? }`. Validates via `verifyPassword`; throws `Error` (surfaced as 401 by next-auth) with clear messages for: missing fields, unknown user, account with no passwordHash (social/magic-only), `status==='locked'`, `status==='suspended'`, wrong password.
+- On success: generates a 32-byte `sessionToken`, computes a device fingerprint (`shortHash(deviceId, 32)` if provided, else `shortHash(userAgent + '|' + email, 32)`), creates a `Session` row (with `userAgent` + best-effort `ip` from `x-forwarded-for`/`x-real-ip`), and `upsert`s a `Device` row on `[userId, fingerprint]`.
+- The returned user object carries `sessionToken` + `remember` so the `jwt` callback can persist them into the JWT.
+- **EmailProvider** — `sendVerificationRequest` logs the magic-link URL/token in dev (no SMTP required). VerificationToken rows are persisted by the inline adapter's `createVerificationToken` with `purpose='magic'`.
+- **GoogleProvider / AppleProvider / GitHubProvider** — conditionally spread into the providers array only when the required env vars are present. Apple requires 5 vars (`CLIENT_ID/SECRET/TEAM_ID/KEY_ID/PRIVATE_KEY`); the private key has `\n` → newline normalization. Missing env → provider simply not registered (no crash, no broken config).
+- Required `nodemailer` (peer dep of EmailProvider) — installed via `bun add nodemailer @types/nodemailer`.
+
+### 2. Inline Prisma adapter (JWT strategy)
+- JWT strategy means next-auth doesn't use the adapter for session management (we manage `Session` rows manually in the CredentialsProvider for audit/revocation). The adapter handles only:
+  - `createUser` / `getUser` / `getUserByEmail` / `getUserByAccount` / `updateUser` / `deleteUser` — user lifecycle for magic-link + OAuth
+  - `linkAccount` / `unlinkAccount` — `Account` rows on `[provider, providerAccountId]`
+  - `createVerificationToken` (purpose='magic') / `useVerificationToken` — magic-link tokens
+- New magic-link users get `role: 'USER'`, `isOnboarded: false`, and a unique `handle` derived from the email local-part with collision suffix.
+
+### 3. JWT callbacks + "remember me"
+- `jwt({ token, user, account })`:
+  - On first sign-in (user present): for `credentials` provider, copies `userId/role/status/sessionToken/remember` from the user object and stamps `sessionExpires = now + (remember ? 90d : 30d)`. For OAuth/magic, fetches authoritative `role`/`status` from the DB.
+  - On every subsequent request: if `Date.now() > sessionExpires`, returns `{}` (invalidates the session client-side). This enforces the 90-day absolute cap for "remember me" vs the 30-day default.
+- `session({ session, token })`: attaches `user.id`, `user.role`, `user.status` to `session.user`.
+
+### 4. Events
+- `signIn({ user })` — `db.user.update({ lastLoginAt: now })`. Also idempotently calls `seedPermissions()` on first sign-in (defensive boot).
+- `signOut({ token })` — `db.session.updateMany({ where: { sessionToken: token.sessionToken }, data: { revokedAt: now } })`. The matching `Session` row is marked revoked (verified end-to-end).
+
+### 5. Session helpers (`session.ts`)
+- `AuthError(statusCode, message)` — API routes catch and map to `NextResponse.json({ error: e.message }, { status: e.statusCode })`.
+- `getCurrentUser()` returns `{ id, email, name, role, status } | null` from the server session. `requireUser()` additionally blocks `suspended`/`locked` statuses (403).
+- `requirePermission(key)` uses `userHasPermission(userId, key)` from `permissions.ts` (which checks user.status==='active' + role grant). `requireRole(...roles)` / `requireAdmin()` are convenience wrappers.
+
+### 6. Seed
+- **Idempotent**: `db.user.count() > 0` → print skip message and exit. (To re-seed: `rm db/custom.db* && bun run db:push && bun run prisma/seed.ts`.)
+- **Single password** `demo1234` for every account — hashed once via `hashPassword()` and reused.
+- **Per user**: User row + Wallet (tUSD, balance = twinBalance) + Account (provider='credentials') + NotificationPreference defaults.
+- **Alex Hart** (you@coterie.app, VERIFIED_USER): full Profile (monthly 240 / yearly 2400 / maxPartners 12 / activePartners 4 / ratingAvg 4.7 / haggling+exclusivity open) + 6 VerificationBadges (std/height/photography/appearance verified, weight pending, video expired).
+- **Verifications helper** creates 6 badges per discovery owner with varied statuses.
+- **Applications**: 3 incoming to Alex (submitted / negotiating w/ CounterOffer / accepted → linked to Partnership) + 2 outgoing (submitted / negotiating w/ CounterOffer).
+- **Partnerships**: 3 active — p1 Alex→Sofia (monthly, cycle 1 paid + cycle 2 scheduled, PaymentSchedule row), p2 Alex→Mateo (yearly, single paid cycle), p3 Liam→Alex (monthly, scheduled cycle, linked to acceptedApp via Partnership.applicationId).
+- **Wallet txns + ledger**: 8 paired rows for Alex (deposit×2, subscription×2, upkeep, payout×2, fee) with running `balanceAfter` on each LedgerEntry.
+- **Meetings**: 1 verified (signature via `signProof`, proofHash via `sha256`, gpsInitiator/gpsReceiver JSON, bleRssi, MeetingAuditLog row) + 1 pending (expires tomorrow).
+- **Swaps**: 1 pending (subscriber market, temporary, linked to p3) + 1 accepted (owner market, permanent, effective in 5d).
+- **Lotteries**: 1 open (312/480 tickets, draw in 9d) + 1 completed (winnerId = Alex). Alex has tickets in both.
+- **Conversation + Messages**: Alex ↔ Sofia with 4 messages (deliveredAt + readAt set on the older ones).
+- **Notifications**: 5 for Alex (application_submitted, meeting_verified, payout_released, lottery_won, counter_received) — mix of read/unread.
+- **AuditLogs**: 5 entries (user.signin, application.submit, wallet.deposit, meeting.verify, admin.featureflags.update by Kwame Admin).
+- Final summary table prints all 21 demo accounts with email / role / handle / name + entity counts.
+
+## Verification (end-to-end)
+- `bun run db:push` → schema synced, client regenerated.
+- `bun run prisma/seed.ts` → completes without errors; prints summary with 21 users / 11 profiles / 5 applications / 3 partnerships / 4 monthly cycles / 21 wallets / 8 wallet txns / 8 ledger entries / 66 verification badges / 2 meetings / 2 swaps / 2 lotteries / 1 conversation / 4 messages / 5 notifications / 5 audit logs / 7 feature flags.
+- `bun run lint` → 0 errors.
+- HTTP smoke tests against the running dev server:
+  - `GET /api/auth/providers` → `{credentials, email}` (OAuth providers correctly absent — no env).
+  - `POST /api/auth/callback/credentials` with `you@coterie.app` / `demo1234` / `remember=true` → 200, sets `next-auth.session-token` cookie, returns `{"url":"http://localhost:3000"}`.
+  - `GET /api/auth/session` → `{"user":{"name":"Alex Hart","email":"you@coterie.app","id":"...","role":"VERIFIED_USER","status":"active"},"expires":"..."}` — confirms `role` + `status` are attached to the session.
+  - Suspended user (`suspended@coterie.app`) → 401 `"This account is suspended. Please contact support."`
+  - Wrong password → 401 `"Invalid email or password."`
+  - `POST /api/auth/signout` → 200; subsequent `/api/auth/session` returns `{}`.
+- DB inspection after sign-in: matching `Session` row created (userAgent=`curl/8.14.1`, expires 90d out for `remember=true`), `Device` row upserted on `[userId, fingerprint]`, `User.lastLoginAt` updated.
+- DB inspection after sign-out: matching `Session.revokedAt` set; other sessions untouched.
+
+## Notes / hand-offs
+- The `pages.signIn = '/auth/signin'` route is referenced but the UI page itself is intentionally NOT created here (per task: "we'll create the UI separately").
+- Pre-existing API routes (`/api/me`, `/api/discovery`, `/api/wallet`, `/api/transactions`, `/api/verifications`, etc.) still call the OLD `getCurrentUser()` from `@/lib/domain` and reference the OLD model names (`db.verification`, `db.transaction`, `Application.status`, `Partnership.pricePaid`, `Meeting.status`, etc.) that were renamed in the P1 schema migration. Those routes return 500 until a follow-up task migrates them to the new schema + the new `getCurrentUser()` from `@/lib/auth/session`. This was out of scope for P2-seed.
+- `nodemailer` added to `package.json` (required by `next-auth/providers/email` even when a custom `sendVerificationRequest` is supplied, because the module imports it at the top level).
+- `DEMO_ACCOUNTS` exports 16 entries (11 role/edge-case accounts + 5 of the discovery owners — the catalog is meant for the demo login screen, not an exhaustive user list).
+
+---
+Task ID: P11
+Agent: full-stack-developer (auth UI + admin portal)
+Task: Build the authentication UI (sign-in page), AuthGuard, AdminView, six required admin API routes, wire admin into the app shell, and wrap the root route in SessionProvider + AuthGuard.
+
+Work Log:
+- Read shared worklog (root + 10-a/b/c + P3 + P4 + P5-P9) for context: existing app shell (NAV/GROUPS structure, me prop shape), Zustand store (ViewId union), demo-accounts catalog, auth/session.ts (requirePermission/requireAdmin/AuthError), auth/permissions.ts (PERMISSIONS catalog + role grants), auth/nextauth.ts (Credentials + Email + OAuth providers + JWT callbacks that put role/status on session.user), audit.ts (auditLog + withAudit + listAuditLogs), events/bus.ts (eventBus.append + PrismaTransaction type), subscription-engine.ts (subscriptionEngine.createFirstCycle signature), payment/wallet-service.ts (PaymentIntent / WithdrawalIntent / Wallet / LedgerEntry patterns), prisma/schema.prisma (User/Partnership/Application/Wallet/PaymentIntent/WithdrawalIntent/VerificationRequest/Lottery/LotteryTicket/FeatureFlag/AuditLog). Confirmed VerificationRequest has only `agentId` (no `agent` relation) — fetch agents separately and resolve via Map.
+- Added `'admin'` to the `ViewId` union in `src/lib/store.ts`.
+- Built `src/components/auth/signin-form.tsx` (`'use client'`): password + magic-link modes with mode toggle; password mode → signIn('credentials', { redirect:false }) → router.push('/'); magic-link mode → signIn('email', { redirect:false }) with "Check your email" state; OAuth buttons (Google/Apple/GitHub) → signIn(provider, { callbackUrl:'/' }); "Forgot password?" no-op alert; dev-only Demo Login card grouping DEMO_ACCOUNTS by role category (Admins / Staff & Agents / Users) with role badge + description + revealed `demo1234` password + primary-account (Alex Hart) gold-highlighted + one-click "Sign in as" that auto-fills and submits via formRef.requestSubmit().
+- Built `src/app/auth/signin/page.tsx` (server shell): emerald gradient full-screen background + grid overlay; passes server-rendered `devMode = process.env.NODE_ENV === 'development'` prop to the client form.
+- Built `src/components/providers.tsx` (`'use client'`): thin SessionProvider wrapper accepting an optional initial session.
+- Built `src/components/auth-guard.tsx` (`'use client'`): useSession(); if status !== 'authenticated' and not on a public path (`/auth/signin`), render a full-screen skeleton and call router.replace('/auth/signin') via effect (no setState in effect); public paths bypass the guard entirely. Exports DemoModeBanner — a fixed bottom banner with "Open Demo Login" button linking to /auth/signin, rendered in dev when session is missing.
+- Built 7 required admin API routes (all `export const dynamic = 'force-dynamic'`):
+  * overview/route.ts — GET; requirePermission('admin.audit.view'); returns 6 KPI counts + 20 most recent audit logs.
+  * users/route.ts — GET (paginated, q/role/status filters) + PATCH (suspend/reactivate/change-role); requirePermission('admin.users.manage'); emits UserSuspended/UserReactivated/RoleChanged outbox events inside the tx + auditLog; self-modify guard.
+  * withdrawals/route.ts — GET (reserved/validated withdrawal intents) + PATCH (approve/reject); requirePermission('wallet.withdraw.approve'); on approve → debit locked, ledger entry, mark finalized, emit WithdrawalCompleted; on reject → move locked→free, ledger refund, mark rolled_back.
+  * verifications/route.ts — GET (pending requests + agent list) + PATCH (assign agent); requirePermission('admin.verification.assign').
+  * lotteries/route.ts — POST (draw); requirePermission('lottery.draw'); weighted-random winner pick, marks lottery completed, creates winner's Partnership + first MonthlyCycle via subscriptionEngine.createFirstCycle, emits LotteryCompleted.
+  * audit/route.ts — GET (paginated; filters actor/action/entity/from/to); requirePermission('admin.audit.view').
+  * feature-flags/route.ts — GET + PATCH (toggle); requirePermission('admin.featureflags.manage'); emits ConfigUpdated.
+- Added 4 read-only admin GETs to back the remaining AdminView tabs (all `requirePermission('admin.audit.view')`): applications/route.ts, partnerships/route.ts, meetings/route.ts, wallets/route.ts.
+- Built `src/components/views/admin-view.tsx` (~1100 LOC, `'use client'`): 10-tab admin portal. On mount fetches /api/admin/overview; if 403 → renders "You don't have access to the admin portal." with rose icon. Tabs: Overview (6 KPI cards + recent audit feed), Users (search/filter/table + inline role Select + suspend/reactivate), Applications (read-only table + state badges), Partnerships (read-only table + state badges), Wallets (pending-withdrawals approval queue + all-wallets table), Verifications (pending list + agent-assign Select), Meetings (table with proof hash/distance/duration/fraud-flag), Lotteries (grid with "Draw winner now" button on open ones), Config (AppConfig editor + Feature Flags with Switch toggles), Audit Log (filterable paginated table). Skeletons during loads, sonner toasts on actions, refreshKey-aware.
+- Edited `src/app/api/me/route.ts` — added `role` and `status` to the `me` response (additive; the route was already migrated to `requireUser()` from `@/lib/auth/session` by a sibling agent).
+- Edited `src/components/app-shell.tsx` — added `'admin'` group + ShieldCheck nav item; exported `AppShellUser` interface with optional `role?: Role`; sidebar filters NAV by current user role so the Administration group + Admin nav item only render when `me.role ∈ {ADMIN, SUPER_ADMIN, FINANCE, MODERATOR, SUPPORT}`. Mobile bottom nav also filtered.
+- Edited `src/app/page.tsx` — wraps the entire app in `<Providers>` (SessionProvider) + `<AuthGuard>`; inner `<App />` component fetches /api/me only when `status === 'authenticated'` and passes `role` to `<AppShell>`; renders `<AdminView />` when `view === 'admin'`; renders `<DemoModeBanner />` in dev when unauthenticated.
+- Ran `bun run lint`: first pass surfaced 2 errors (react-hooks/set-state-in-effect in auth-guard.tsx and admin-view.tsx) — fixed by removing the `redirecting` state in auth-guard (skeleton shows whenever status !== 'authenticated', redirect happens via router.replace in effect) and removing the synchronous setLoading(true)/setForbidden(false) calls in admin-view (initial useState(true) covers first load, matching partnerships-view/settings-view convention). Second pass: 0 errors.
+- Ran `npx tsc --noEmit`: 4 errors in P11-touched files — (1) VerificationRequest has no `agent` relation; (2-3) `r.user`/`r.agent` property access on the wrong type; (4) operator-precedence bug `(await r.json().catch(() => ({})).error)` was binding `.error` to the Promise. Fixed by fetching agents separately + resolving via Map, and by restructuring the error extraction with an explicit `const err = await r.json().catch(() => ({}))` then `err.error`. Re-ran tsc: 0 errors in any P11 file.
+- Wrote `/home/z/my-project/agent-ctx/P11-auth-admin.md` with the full work record + integration notes for downstream agents (admin route contracts, AuthGuard behavior, AppShellUser shape).
+
+Stage Summary:
+- Artifacts:
+  * /home/z/my-project/src/app/auth/signin/page.tsx — server shell for the sign-in page
+  * /home/z/my-project/src/components/auth/signin-form.tsx — client form (password/magic/OAuth/demo)
+  * /home/z/my-project/src/components/providers.tsx — SessionProvider wrapper
+  * /home/z/my-project/src/components/auth-guard.tsx — AuthGuard + DemoModeBanner
+  * /home/z/my-project/src/components/views/admin-view.tsx — 10-tab admin portal
+  * /home/z/my-project/src/app/api/admin/{overview,users,withdrawals,verifications,lotteries,audit,feature-flags,applications,partnerships,meetings,wallets}/route.ts — 11 admin route files (7 required + 4 read-only)
+  * /home/z/my-project/src/lib/store.ts — added 'admin' to ViewId
+  * /home/z/my-project/src/app/api/me/route.ts — added role + status to response
+  * /home/z/my-project/src/components/app-shell.tsx — role-gated Admin nav + AppShellUser interface
+  * /home/z/my-project/src/app/page.tsx — wrapped in Providers + AuthGuard; renders AdminView; DemoModeBanner in dev
+  * /home/z/my-project/agent-ctx/P11-auth-admin.md — full work record
+- All admin mutations are atomic (db.$transaction), audited (auditLog inside the tx), and event-driven (eventBus.append inside the tx) — matches the P3/P4/P5-P9 conventions established by sibling agents.
+- AuthGuard sends unauthenticated users to /auth/signin; signin page is outside the AppShell; after sign-in they return to / and the existing views (discovery, partnerships, wallet, etc.) continue to work as before.
+- Lint clean (project-wide, 0 errors); TypeScript clean for all P11 files; dev server compiles cleanly and serves /auth/signin with HTTP 200.
+
+---
+Task ID: P10-P12-API
+Agent: full-stack-developer (api-migration)
+Task: Migrate the 14 existing API routes in `src/app/api/` to the new production architecture (auth + event-driven + renamed Prisma schema) while keeping the exact JSON response shapes the UI expects.
+
+Work Log:
+- Read root worklog + P2–P9 agent-ctx worklogs to learn the new architecture: `@/lib/auth/session` (`requireUser`, `requirePermission`, `requireAdmin`, `getCurrentUser`, `getCurrentUserId`, `AuthError`), `@/lib/payment/wallet-service` (`walletService.getBalance / deposit / withdraw / transfer / ensureWallet`), `@/lib/domain-engine/{subscription-engine,rating-engine,recommendation-engine,verification-service,meeting-service,state-machines}`, `@/lib/events/bus` (`eventBus.append`), `@/lib/audit` (`auditLog`), `@/lib/notifications` (`notify`), `@/lib/crypto` (`newIdempotencyKey`, `newCorrelationId`, `newRequestId`, `contentHash`, `signProof`).
+- Read the full new Prisma schema (1016 lines): renamed `VerificationBadge` (was `Verification`), `WalletTransaction` (was `Transaction`); `Application.state` (was `status`), `Partnership.pricePerCycle` (was `pricePaid`) + new `Partnership.state` + `Partnership.applicationId`; `Meeting.state` (was `status`) + new proof fields; `Swap.state`, `Lottery.state`; new `Wallet`, `LedgerEntry`, `PaymentIntent`, `OutboxEvent`, `Saga`, `IdempotencyKey`, `AuditLog`, `Notification` models; `User` now has `role`/`status`/`passwordHash`/`emailVerified`/`mfaEnabled`/`mfaSecret`/`lastLoginAt`.
+- Read every existing UI view in `src/components/views/` to confirm field names the response shapes must preserve (e.g. `app.status` ∈ {pending|countered|accepted|rejected}, `swap.status` ∈ {pending|accepted|rejected}, `meeting.status` ∈ {pending|verified|failed|synced}, `lottery.status` ∈ {open|drawing|completed}, `partnership.pricePaid`, `partnership.role`, `swap.isMine`, `lottery.myTickets`, `message.mine`, `transaction.blockchainHash`, etc.).
+
+Files rewritten (all `export const dynamic = 'force-dynamic'`, no `'use server'`):
+
+- `src/app/api/me/route.ts` — GET → `requireUser`; returns `{ me: { id, name, handle, email, bio, avatarUrl, location, interests, twinBalance, tokenCurrency, walletAddress, verifications, profileId, profile } }`. Verifications come from `db.verificationBadge`. Profile from `db.profile.findFirst({ ownerId: me.id })`. Same shape as before.
+- `src/app/api/discovery/route.ts` — GET → `requirePermission('discovery.view')`; calls `recommendationEngine.recommend(userId, { filter: q, limit: 100 })`, joins each engine item to its `Profile` + `owner` + `verificationBadge[]`, applies optional `?q=` substring filter (tagline/city/description/owner name) and `?filter=nearby|verified|ai|all` re-sort (legacy behaviour). Falls back to `db.profile.findMany` with manual `distanceKm` calc if the engine throws. Returns `{ profiles: Profile[] }` with `aiScore` = `Math.round(score)` and `matchReasons` from the engine.
+- `src/app/api/profiles/[id]/route.ts` — GET → `requireUser`; returns `{ profile }` in the same shape as discovery items but with `aiScore: 0, matchReasons: []`. Loads verifications from `db.verificationBadge`.
+- `src/app/api/applications/route.ts`:
+  * GET → `requireUser`; returns `{ outgoing, incoming }`. Outgoing includes `profile: { id, tagline, ownerId, owner: { name, avatarUrl } }`; incoming includes `applicant: { id, name, handle, avatarUrl, ratingAvg: 4.5 }`. Internal `state` is mapped to legacy `status` (draft|submitted→pending, negotiating→countered, accepted→accepted, rejected|expired|cancelled→rejected). `counterPrice` is derived from the latest owner `CounterOffer` row (the legacy `counterPrice` field no longer exists in the schema).
+  * POST (apply) → `requirePermission('application.create')`; creates `Application` in `draft`, then `advanceApplication(null, id, 'submit', { actorId, correlationId })` to drive the FSM and emit `ApplicationSubmitted`. Body params: `{ profileId, duration, slotsRequested, exclusiveAll, offeredPrice, message }`. Fresh `newIdempotencyKey('app')`.
+  * PATCH (decide) → `requirePermission('application.review')`; owner-only. Action `accept` → `advanceApplication(null, id, 'accept', { awardedSlots, pricePerCycle })` then `subscriptionEngine.activatePartnership(id, me.id)` (creates Partnership + MonthlyCycles, processes cycle #1). Action `reject` → `advanceApplication(null, id, 'reject', ...)`. Action `counter` → `advanceApplication(null, id, 'negotiate', ...)` + `db.counterOffer.create` + emits `ApplicationCountered` via `eventBus.append`. Each path calls `notify()` (best-effort) and `auditLog()`.
+- `src/app/api/partnerships/route.ts` — GET → `requireUser`; returns `{ subscribed, holders }`. Maps new `Partnership.pricePerCycle` → legacy `pricePaid` (UI keeps using `p.pricePaid`). Each item carries `role: 'subscriber' | 'owner'`. `Partnership.state` is internally authoritative but the UI only reads `active`/`pricePaid`/`role` so no extra mapping is exposed.
+- `src/app/api/wallet/route.ts`:
+  * GET → `requireUser`; uses `walletService.getBalance(me.id, 'tUSD')` + `db.appConfig.findUnique({ id: 'singleton' })`. Returns `{ wallet: { balance, currency, walletAddress, pendingPayout, lockedReserve }, config }`. `pendingPayout` = sum of `WalletTransaction` where `type='payout' AND status='pending'`. `lockedReserve` = `walletService.getBalance().lockedBalance` (was `db.transaction.aggregate({type:'escrow'})`+480 demo fudge). Syncs `User.twinBalance` to the wallet balance on read so the denormalized field stays accurate.
+  * POST (deposit/withdraw) → `requirePermission('wallet.deposit')` or `'wallet.withdraw'` based on `action`; calls `walletService.ensureWallet` first, then `walletService.deposit`/`withdraw` with a fresh `newIdempotencyKey('wallet_deposit'|'wallet_withdraw')`. Returns the legacy `{ ok, intentId, steps, amount }` shape (`steps = ['reserved','validated','transferring','confirmed','finalized']` for the UI pipeline animation). Syncs `User.twinBalance` to `result.balanceAfter` post-op. Catches `PaymentError`/`InsufficientFundsError` and surfaces the message to the UI as `{ error, requestId }`.
+- `src/app/api/transactions/route.ts` — GET → `requireUser`; returns `{ transactions }` from `db.walletTransaction` where `userId`. Same per-row shape (`id, type, amount, currency, status, description, intentId, blockchainHash, createdAt`).
+- `src/app/api/verifications/route.ts`:
+  * GET → `requireUser`; returns `{ verifications }` from `db.verificationBadge` mapped to the legacy `VerificationBadge` shape (`category, status, value, provider, issuedAt, expiresAt` as ISO or null).
+  * POST → `requirePermission('verification.request')`; body `{ category }`; calls `verificationService.requestVerification(me.id, category, newIdempotencyKey('verif'), me.id)` which creates a `VerificationRequest` (state=`requested`) idempotently. Returns `{ verification, cost }` where `verification` is mapped from the request's `state` to the badge's `status` for UI compatibility. Catches `VerificationError` and returns its `statusCode`.
+- `src/app/api/ratings/route.ts`:
+  * GET → `requireUser`; returns `{ given, received }` from `db.rating` with `counterparty`, `role`, `average`, dimension fields, `comment`, `createdAt`. Same shape.
+  * POST → `requirePermission('rating.submit')`; body `{ partnershipId, role, scores, comment }`. Dispatches on `role`: `'subscriber'` → `subscriberRatingEngine.submit` (owner rates holder); `'owner'` → `ownerRatingEngine.submit` (holder rates owner). Stamps `partnership.ratingGiven = Math.round(result.average)` so the partnerships view's rating badge keeps working. Catches `RatingEngineError` and returns its `statusCode`.
+- `src/app/api/meetings/route.ts`:
+  * GET → `requireUser`; returns `{ meetings }` from `db.meeting` where `initiatorId` OR `receiverId`. Maps new `Meeting.state` → legacy `status` (pending|handshaking|measuring→pending, verified→verified, syncing|synced→synced, failed|expired→failed). Same per-row shape.
+  * POST → `requirePermission('meeting.verify')`; body `{ receiverId, partnershipId }`. Drives the full proximity-verification pipeline: `meetingService.initiateMeeting` → `meetingService.beginHandshake(meetingId, 'demo-peer-device')` (WebProximityAdapter) → `meetingService.beginMeasurement` → builds a valid proof with `distanceM=0.6`, `durationSec=185`, `gpsInitiator=null`, `gpsReceiver=null`, `bleRssi=null`, `response='demo-response'`, and a `proofHash`/`signature` computed from the same `proofPayload` JSON shape as the meeting-service (verified key-for-key) using `contentHash` + `signProof(payload, MEETING_PROOF_SECRET)`. Calls `meetingService.submitProof(meetingId, proof, me.id)` which transitions measuring → verified → syncing → synced and emits `MeetingVerified`. Increments `partnership.meetingsThisMonth`. Returns `{ meeting: { id, status, distanceM, durationSec, signature, verifiedAt, syncedAt } }`. Catches `MeetingError` and returns its `statusCode`.
+- `src/app/api/swaps/route.ts`:
+  * GET → `requireUser`; returns `{ swaps }` with `state` mapped to legacy `status` (pending→pending, accepted|effective→accepted, rejected|expired|cancelled→rejected). Same shape + `isMine` flag.
+  * POST → `requirePermission('swap.create')`; body `{ market, mode, offererId, requestProfileId, offerProfileId }`; creates `Swap` (state=`pending`) with `idempotencyKey=newIdempotencyKey('swap')` and `effectiveAt = now + 30d`; emits `SwapRequested` via `eventBus.append`; writes `auditLog`.
+  * PATCH → `requirePermission('swap.review')`; offerer-only. Body `{ id, action: 'accept'|'reject' }`. Uses `advanceSwap(null, id, 'accept'|'reject', { actorId, correlationId, effectiveAt })` which emits `SwapAccepted`/`SwapRejected`. Returns `{ swap: { id, state, status } }`.
+- `src/app/api/lotteries/route.ts`:
+  * GET → public read (uses `getCurrentUser()` if available, otherwise `myTickets=0`); returns `{ lotteries }` with `state` mapped to legacy `status` (drawing→drawing, completed|cancelled→completed, else open). Includes `targetProfile` nested + `myTickets` sum.
+  * POST → `requirePermission('lottery.create')`; body `{ title, description, ticketPrice, maxTickets, targetDuration, targetSlots, targetProfileId, drawInDays }`; creates `Lottery` (state=`open`); emits `LotteryCreated`; audit log.
+  * PATCH (buy tickets) → `requirePermission('lottery.buy')`; body `{ id, quantity }`. Pays for the tickets via `walletService.transfer(me.id, lottery.creatorId, ticketPrice*quantity, 'tUSD', 'fee', newIdempotencyKey('lottery_ticket'), me.id)` — uses the lottery creator as the treasury proxy. Skips the transfer if the buyer is the creator (no-op). Creates `LotteryTicket`, increments `ticketsSold`, emits `LotteryTicketPurchased`. Catches wallet errors and returns 400 with the message (e.g. insufficient funds).
+- `src/app/api/conversations/route.ts` — GET → `requireUser`; returns `{ conversations }` with partner info + last message + `unread` (1 if the last message is from the partner and `readAt` is null). Same shape.
+- `src/app/api/messages/route.ts`:
+  * GET → `requireUser`; `?conversationId=`; returns `{ messages }` with `mine: m.senderId === me.id`.
+  * POST → `requirePermission('message.send')`; body `{ conversationId, body, kind }`. Creates the message. Keeps the legacy 1.2s simulated reply (`setTimeout` + `db.message.create` for the partner's "Understood. Talk soon." response).
+- `src/app/api/config/route.ts`:
+  * GET → public (no auth); returns `{ config }` with `ratingPayoutMap` parsed.
+  * PATCH → `requireAdmin`; accepts the full allowed field set (now also includes `paymentProvider`, `meetingMinDistanceM`, `meetingMinDurationSec`, `meetingProofTtlHours`, `recWeights`). Updates `AppConfig`, emits `ConfigUpdated` via `eventBus.append` with `before`/`after` snapshots, writes `auditLog`. Returns `{ config }` with `ratingPayoutMap` parsed.
+
+Cross-cutting rules applied:
+- Every handler is wrapped in `try/catch`. Auth failures return 401/403 with `{ error, requestId }`. Domain errors (`NotFoundError`, `RatingEngineError`, `MeetingError`, `VerificationError`, `PaymentError`) return their own `statusCode` with `{ error: msg, requestId }`. Other errors return 500 with `{ error: 'Internal error', requestId }` and a `console.error` for debugging.
+- `requestId = newRequestId()` is generated at the top of every handler so audit logs and error responses can be correlated.
+- All routes use `export const dynamic = 'force-dynamic'` (none are cached).
+- Verifications everywhere come from `db.verificationBadge`, transactions from `db.walletTransaction`.
+- Every event is appended inside `db.$transaction(async (tx) => eventBus.append(tx, ...))` so the outbox row commits atomically with the aggregate mutation (transactional-outbox pattern). The state-machine helpers (`advanceApplication`, `advanceSwap`) already do this internally.
+- `auditLog()` is called for every mutating action with `actorId`, `requestId`, `correlationId`, `before`/`after` where applicable.
+- `User.twinBalance` is kept in sync with `Wallet.balance` after deposit/withdraw (the denormalized field is what `/api/me` returns).
+- No tests written (per instructions).
+
+Lint: clean (`bun run lint` exits 0; the only remaining 2 ESLint errors in the project are in `src/components/auth-guard.tsx` and `src/components/views/admin-view.tsx` — both pre-existing `react-hooks/set-state-in-effect` warnings unrelated to this task and untouched by this agent).
+Dev server: compiles cleanly after every route rewrite (verified in `dev.log`: `✓ Compiled in 2s` after the final edits).
+
+Notes / hand-offs:
+- `Partnership.pricePerCycle` is exposed to the UI as `pricePaid` to keep the partnerships view's `fmtMoney(p.pricePaid) paid` chip working. The new `Partnership.state` field is NOT exposed (the UI only reads `active`/`role`/`pricePaid`/`ratingGiven`/`meetingsThisMonth`/`startDate`/`endDate`); a future agent can add `state` to the response if needed.
+- `Application.state` → `status` mapping collapses `expired`/`cancelled` to `rejected` for UI compatibility (the legacy `ApplicationStatus` type only has `pending | accepted | rejected | countered`). If a future agent wants to surface `expired`/`cancelled` distinctly, the `stateToStatus` helper in `applications/route.ts` is the single point of change.
+- `Meeting.state` → `status` mapping collapses `handshaking`/`measuring` to `pending` and `syncing`/`synced` to `synced` (matching the legacy `Meeting.status` union `pending | verified | failed | synced`). Same single-point-of-change pattern.
+- `Lottery.state` → `status` maps `cancelled` to `completed` (the legacy type only has `open | drawing | completed`). Single point: `stateToStatus` in `lotteries/route.ts`.
+- The meetings POST drives the full proximity pipeline (initiate → handshake → measurement → proof submission) so the meeting actually reaches `synced` state and stores real proof fields (distance/duration/proofHash/signature) on the meeting row — not just a `pending` stub like a naive "initiate + submitProof" would. The proof's `proofHash` and `signature` are computed using the same `proofPayload` JSON shape + `MEETING_PROOF_SECRET` as `@/lib/domain-engine/meeting-service`, so they validate cleanly inside `submitProof`.
+- The wallet POST surfaces `PaymentError` messages (e.g. "Insufficient free balance for withdrawal: have X tUSD, need Y.") directly to the UI as the `error` field — the wallet view's `toast.error((e as Error).message)` will display them.
+- `Lottery PATCH` uses the lottery creator's wallet as the ticket treasury (the schema has no dedicated treasury wallet model). A future agent can introduce a `treasuryWalletId` field on `Lottery` and route transfers there.
+- The recommendation engine's `recommend(userId, { filter })` matches `filter` against reason strings only — for free-text search I pass `q` as `filter` to the engine AND apply a manual `tagline/description/city/owner.name` substring filter on the joined profiles, so both behaviours (engine reason-filter + legacy text search) are preserved.
+- This task does NOT create `/agent-ctx/P10-P12-API-*.md` — the worklog entry above is the authoritative record. (The task spec asked only for the worklog append; agent-ctx files are optional for this scope.)
