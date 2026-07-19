@@ -179,10 +179,11 @@ export function WalletView() {
               <div className="text-xs text-muted-foreground mb-1">Wallet Address</div>
               <button
                 onClick={() => { navigator.clipboard.writeText(wallet?.walletAddress || ''); toast.success('Address copied') }}
-                className="flex items-center gap-2 text-xs font-mono bg-muted/50 rounded px-2 py-1.5 w-full hover:bg-muted"
+                aria-label={`Copy wallet address ${wallet?.walletAddress || ''}`}
+                className="flex items-center gap-2 text-xs font-mono bg-muted/50 rounded px-2 py-1.5 w-full hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 <span className="truncate flex-1 text-left">{wallet?.walletAddress?.slice(0, 20)}…{wallet?.walletAddress?.slice(-8)}</span>
-                <Copy className="h-3 w-3 shrink-0" />
+                <Copy className="h-3 w-3 shrink-0" aria-hidden="true" />
               </button>
             </div>
           </div>
@@ -226,22 +227,25 @@ export function WalletView() {
               </DialogHeader>
               <div className="space-y-4 py-2">
                 <div className="space-y-1.5">
-                  <Label>Amount ({wallet?.currency})</Label>
-                  <Input type="number" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="0.00" className="h-11 text-lg" />
+                  <Label htmlFor="wallet-amount">Amount ({wallet?.currency})</Label>
+                  <Input id="wallet-amount" type="number" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="0.00" className="h-11 text-lg" />
                   <div className="flex gap-1.5">
                     {[50, 100, 500, 1000].map((v) => (
-                      <Button key={v} type="button" variant="outline" size="sm" className="text-xs" onClick={() => setAmount(String(v))}>{v}</Button>
+                      <Button key={v} type="button" variant="outline" size="sm" className="text-xs" aria-label={`Set amount to ${v}`} onClick={() => setAmount(String(v))}>{v}</Button>
                     ))}
                   </div>
                 </div>
                 <div className="space-y-1.5">
-                  <Label>{dialog?.action === 'deposit' ? 'Payment method' : 'Payout method'}</Label>
-                  <div className="grid grid-cols-3 gap-2">
+                  <Label id="wallet-method-label">{dialog?.action === 'deposit' ? 'Payment method' : 'Payout method'}</Label>
+                  <div className="grid grid-cols-3 gap-2" role="radiogroup" aria-labelledby="wallet-method-label">
                     {METHODS.map((m) => (
                       <button
                         key={m.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={method === m.id}
                         onClick={() => setMethod(m.id)}
-                        className={cn('rounded-lg border px-2 py-2 text-xs font-medium transition-colors', method === m.id ? 'border-primary bg-primary/5 ring-1 ring-primary' : 'border-border hover:border-primary/40')}
+                        className={cn('rounded-lg border px-2 py-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring', method === m.id ? 'border-primary bg-primary/5 ring-1 ring-primary' : 'border-border hover:border-primary/40')}
                       >
                         {m.label}
                       </button>

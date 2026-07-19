@@ -275,8 +275,12 @@ export function SignInForm({ devMode }: Props) {
         )}
 
         {error && (
-          <div className="mb-4 flex items-start gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
-            <AlertCircle className="h-4 w-4 mt-0.5 shrink-0" />
+          <div
+            className="mb-4 flex items-start gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300"
+            role="alert"
+            aria-live="assertive"
+          >
+            <AlertCircle className="h-4 w-4 mt-0.5 shrink-0" aria-hidden="true" />
             <span className="flex-1">{error}</span>
           </div>
         )}
@@ -347,8 +351,8 @@ export function SignInForm({ devMode }: Props) {
             </Button>
           </form>
         ) : magicSent ? (
-          <div className="text-center py-6 space-y-3">
-            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-emerald-500/15 ring-1 ring-emerald-500/30">
+          <div className="text-center py-6 space-y-3" role="status" aria-live="polite">
+            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-emerald-500/15 ring-1 ring-emerald-500/30" aria-hidden="true">
               <CheckCircle2 className="h-6 w-6 text-emerald-500" />
             </div>
             <div>

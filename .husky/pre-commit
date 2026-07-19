@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Pre-commit secret scanner.
+# Checks staged files for common secret patterns.
+set -euo pipefail
+
+PATTERNS=(
+  'sk_live_[a-zA-Z0-9]{24,}'      # Stripe live key
+  'sk_test_[a-zA-Z0-9]{24,}'      # Stripe test key (warn only)
+  'ghp_[a-zA-Z0-9]{36}'           # GitHub personal access token
+  'gho_[a-zA-Z0-9]{36}'           # GitHub OAuth token
+  'AKIA[0-9A-Z]{16}'              # AWS access key
+  'eyJ[a-zA-Z0-9_-]*\.eyJ[a-zA-Z0-9_-]*\.[a-zA-Z0-9_-]*'  # JWT
+  'xoxb-[0-9]{10,}-[0-9]{10,}'   # Slack bot token
+)
+
+STAGED=$(git diff --cached --name-only --diff-filter=ACM | grep -vE '\.example$|\.md$|env\.example|env\.development|env\.test|demo-accounts|seed/|tests/|e2e/' || true)
+
+if [ -z "$STAGED" ]; then
+  exit 0
+fi
+
+FOUND=0
+for file in $STAGED; do
+  if [ ! -f "$file" ]; then continue; fi
+  for pattern in "${PATTERNS[@]}"; do
+    if grep -qE "$pattern" "$file" 2>/dev/null; then
+      echo "⚠️  Potential secret found in $file (pattern: $pattern)"
+      grep -nE "$pattern" "$file" | head -3
+      FOUND=1
+    fi
+  done
+done
+
+if [ "$FOUND" -eq 1 ]; then
+  echo ""
+  echo "Commit blocked: potential secrets detected."
+  echo "If this is a false positive, use: git commit --no-verify"
+  exit 1
+fi
+
+exit 0

@@ -90,6 +90,7 @@ model User {
   conversationsB     Conversation[] @relation("ConvUserB")
   notifications      Notification[]
   notificationPrefs  NotificationPreference?
+  pushSubscriptions  PushSubscription[]
   // audit & events
   auditLogs          AuditLog[]
   outboxEvents       OutboxEvent[]   @relation("OutboxActor")
@@ -1040,10 +1041,15 @@ model AuditLogRelation {
 model FeatureFlag {
   id          String   @id @default(cuid())
   key         String   @unique
+  name        String   @default("")
   description String?
   enabled     Boolean  @default(false)
   rolloutPct  Int      @default(0)
   config      String?  // JSON
+  rollouts    FeatureRollout[]
+  audiences   FeatureAudience[]
+  schedules   FeatureSchedule[]
+  createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 }
 
@@ -1083,4 +1089,142 @@ model ApiKey {
   expiresAt  DateTime?
   revokedAt  DateTime?
   createdAt  DateTime @default(now())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PUSH NOTIFICATIONS (Web Push API)
+// ─────────────────────────────────────────────────────────────────────────────
+// Each row is a browser-registered push subscription. A user may have many
+// (one per device/browser). `endpoint` is the unique FCM/APNs/Mozilla URL the
+// push provider calls to deliver a notification. The full PushSubscription
+// JSON (keys + auth secret) is stored as a JSON string in `payload`.
+model PushSubscription {
+  id          String   @id @default(cuid())
+  userId      String
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  endpoint    String   // https://fcm.googleapis.com/fcm/send/... (unique per browser)
+  payload     String   // JSON: { endpoint, keys: { p256dh, auth }, expirationTime? }
+  userAgent   String?  // Browser UA at registration time (for labelling)
+  platform    String?  // ios | android | web | macos | windows (best-effort UA sniff)
+  active      Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  lastUsedAt  DateTime?
+
+  @@unique([endpoint])
+  @@index([userId, active])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// POLICY ENGINE — centralized, DB-configurable, versioned business rules
+// ─────────────────────────────────────────────────────────────────────────────
+model Policy {
+  id           String   @id @default(cuid())
+  key          String   @unique
+  name         String
+  description  String?
+  category     String   // partner | subscription | payment | meeting | lottery | verification | rating | recommendation | swap | wallet | notification | moderation
+  type         String   // number | boolean | string | json | percentage
+  value        String   // JSON-encoded value
+  defaultValue String   // JSON-encoded fallback
+  version      Int      @default(1)
+  active       Boolean  @default(true)
+  overrides    PolicyOverride[]
+  auditLogs    PolicyAuditLog[]
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@index([category, active])
+}
+
+model PolicyOverride {
+  id          String   @id @default(cuid())
+  policyId    String
+  policy      Policy   @relation(fields: [policyId], references: [id], onDelete: Cascade)
+  scope       String   // global | country | role | user
+  scopeValue  String?  // e.g. "GH" for country, "ADMIN" for role, userId for user
+  value       String   // JSON-encoded override value
+  reason      String?
+  createdBy   String?
+  createdAt   DateTime @default(now())
+
+  @@unique([policyId, scope, scopeValue])
+  @@index([policyId, scope])
+}
+
+model PolicyAuditLog {
+  id          String   @id @default(cuid())
+  policyId    String
+  policy      Policy   @relation(fields: [policyId], references: [id], onDelete: Cascade)
+  action      String   // created | updated | overridden | deleted | rollback
+  version     Int
+  before      String?  // JSON
+  after       String?  // JSON
+  actorId     String?
+  reason      String?
+  createdAt   DateTime @default(now())
+
+  @@index([policyId, createdAt])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// FEATURE FLAGS — advanced targeting (country/role/user/percentage/time)
+// ─────────────────────────────────────────────────────────────────────────────
+model FeatureRollout {
+  id          String   @id @default(cuid())
+  flagId      String
+  flag        FeatureFlag @relation(fields: [flagId], references: [id], onDelete: Cascade)
+  pct         Int      // 0-100
+  salt        String   @default(cuid())
+  active      Boolean  @default(true)
+  createdAt   DateTime @default(now())
+}
+
+model FeatureAudience {
+  id          String   @id @default(cuid())
+  flagId      String
+  flag        FeatureFlag @relation(fields: [flagId], references: [id], onDelete: Cascade)
+  type        String   // country | role | user | segment
+  value       String   // e.g. "GH" | "ADMIN" | userId | "beta_testers"
+  mode        String   @default("include") // include | exclude
+  createdAt   DateTime @default(now())
+
+  @@unique([flagId, type, value])
+}
+
+model FeatureSchedule {
+  id          String   @id @default(cuid())
+  flagId      String
+  flag        FeatureFlag @relation(fields: [flagId], references: [id], onDelete: Cascade)
+  startAt     DateTime
+  endAt       DateTime?
+  recurring   String?  // cron expression
+  timezone    String   @default("UTC")
+  createdAt   DateTime @default(now())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ANALYTICS — daily aggregated metrics
+// ─────────────────────────────────────────────────────────────────────────────
+model AnalyticsSnapshot {
+  id         String   @id @default(cuid())
+  date       DateTime @unique
+  metrics    String   // JSON: { registrations, applications, acceptanceRate, revenue, ... }
+  computedAt DateTime @default(now())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// COMPLIANCE — consent records (GDPR/CCPA)
+// ─────────────────────────────────────────────────────────────────────────────
+model ConsentRecord {
+  id          String   @id @default(cuid())
+  userId      String
+  purpose     String   // marketing | analytics | essential
+  granted     Boolean
+  grantedAt   DateTime?
+  withdrawnAt DateTime?
+  version     String   // consent version
+  createdAt   DateTime @default(now())
+
+  @@index([userId, purpose])
 }

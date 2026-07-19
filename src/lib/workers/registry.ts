@@ -57,4 +57,5 @@ export const JOB_MODULES = [
   './jobs/media-processing-worker',
   './jobs/verification-expiry-worker',
   './jobs/reconciliation-worker',
+  './jobs/integrity-worker',
 ] as const

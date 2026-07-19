@@ -118,7 +118,7 @@ export function ProfileDetail({ profile }: { profile: Profile }) {
           </SheetHeader>
 
           {/* Stats */}
-          <div className="grid grid-cols-4 gap-2 mt-4">
+          <div className="grid grid-cols-4 gap-2 mt-4" role="list" aria-label="Profile statistics">
             <Stat icon={MapPin} label="Distance" value={`${profile.distanceKm}km`} />
             <Stat icon={Users} label="Partners" value={`${profile.activePartners}/${profile.maxPartners}`} />
             <Stat icon={Star} label="Rating" value={profile.ratingAvg.toFixed(1)} />
@@ -191,9 +191,13 @@ export function ProfileDetail({ profile }: { profile: Profile }) {
               <div className="space-y-1.5">
                 <Label className="text-xs">Slots requested</Label>
                 <div className="flex items-center gap-2">
-                  <Button type="button" variant="outline" size="icon" className="h-9 w-9" onClick={() => setSlots((s) => Math.max(1, s - 1))}>−</Button>
-                  <Input value={slots} onChange={(e) => setSlots(Math.max(1, parseInt(e.target.value) || 1))} className="w-16 text-center" />
-                  <Button type="button" variant="outline" size="icon" className="h-9 w-9" onClick={() => setSlots((s) => s + 1)}>+</Button>
+                  <Button type="button" variant="outline" size="icon" className="h-9 w-9" aria-label="Decrease slots" onClick={() => setSlots((s) => Math.max(1, s - 1))}>
+                    <span aria-hidden="true">−</span>
+                  </Button>
+                  <Input value={slots} onChange={(e) => setSlots(Math.max(1, parseInt(e.target.value) || 1))} className="w-16 text-center" aria-label="Number of slots" />
+                  <Button type="button" variant="outline" size="icon" className="h-9 w-9" aria-label="Increase slots" onClick={() => setSlots((s) => s + 1)}>
+                    <span aria-hidden="true">+</span>
+                  </Button>
                   <span className="text-xs text-muted-foreground ml-1">
                     {profile.exclusivityOpen ? `${profile.slotsRemaining} remaining (hidden to you)` : 'Exclusivity closed'}
                   </span>
@@ -275,9 +279,11 @@ function Stat({ icon: Icon, label, value }: { icon: typeof MapPin; label: string
 function PriceCard({ active, onClick, label, price, sub }: { active: boolean; onClick: () => void; label: string; price: number; sub?: string }) {
   return (
     <button
+      type="button"
       onClick={onClick}
+      aria-pressed={active}
       className={cn(
-        'rounded-lg border p-3 text-left transition-colors',
+        'rounded-lg border p-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
         active ? 'border-primary bg-primary/5 ring-1 ring-primary' : 'border-border hover:border-primary/40'
       )}
     >

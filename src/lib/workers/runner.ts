@@ -47,6 +47,7 @@ async function loadHandlers(): Promise<void> {
       import('./jobs/media-processing-worker'),
       import('./jobs/verification-expiry-worker'),
       import('./jobs/reconciliation-worker'),
+      import('./jobs/integrity-worker'),
     ])
   } catch (err) {
     console.error('[worker-runner] failed to load job handlers:', err)
@@ -132,6 +133,14 @@ class WorkerRunner {
       async () => {
         const queue = getQueue()
         await queue.enqueue('payment.intent.poll', {})
+      },
+    )
+    this.registerCron(
+      'integrity-sweep',
+      { intervalMs: 24 * 60 * 60_000 },
+      async () => {
+        const queue = getQueue()
+        await queue.enqueue('integrity.run', {})
       },
     )
 

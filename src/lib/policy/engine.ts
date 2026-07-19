@@ -505,7 +505,7 @@ export class PolicyEngine {
             category: def.category,
             type: def.type,
             defaultValue: def.defaultValue,
-            value: null, // use defaultValue until explicitly set
+            value: def.defaultValue, // start with the default value
             version: 1,
             active: true,
           },

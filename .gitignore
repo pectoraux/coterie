@@ -65,3 +65,5 @@ server.log
 /skills/
 # Local media storage (dev / self-hosted)
 /storage/
+playwright-report/
+test-results/

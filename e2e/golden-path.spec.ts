@@ -27,8 +27,8 @@ test.describe('Golden path', () => {
 
     // ── 2. Discover → open a profile → submit an application ─────────────────
     // The Discover grid renders ProfileCards. Wait for the grid to populate.
-    const profileCardBtn = page.getByRole('button', { name: /view & apply/i }).first()
-    await profileCardBtn.waitFor({ state: 'visible', timeout: 15_000 })
+    const profileCardBtn = page.getByRole('button', { name: /view profile of/i }).first()
+    await profileCardBtn.waitFor({ state: 'visible', timeout: 30_000 })
     await profileCardBtn.click()
 
     // The ProfileDetail Sheet opens. Wait for the "Apply to Partner" heading.

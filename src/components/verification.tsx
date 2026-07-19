@@ -54,18 +54,26 @@ export function VerificationChip({
         size === 'sm' ? 'px-2 py-0.5 text-[11px]' : 'px-2.5 py-1 text-xs'
       )}
       title={`${CATEGORY_LABEL[category]} — ${s.label}${value ? ` · ${value}` : ''}`}
+      role="img"
+      aria-label={`${CATEGORY_LABEL[category]} verification: ${s.label.toLowerCase()}${value ? `, ${value}` : ''}`}
     >
-      <Icon className={size === 'sm' ? 'h-3 w-3' : 'h-3.5 w-3.5'} />
+      <Icon className={size === 'sm' ? 'h-3 w-3' : 'h-3.5 w-3.5'} aria-hidden="true" />
       {CATEGORY_LABEL[category]}
+      <span className="sr-only">— {s.label}</span>
     </span>
   )
 }
 
 export function VerifiedShield({ count, total = 6 }: { count: number; total?: number }) {
   return (
-    <span className="inline-flex items-center gap-1 rounded-full bg-gold/15 border border-gold/30 text-gold-foreground dark:text-gold px-2 py-0.5 text-[11px] font-semibold">
-      <ShieldCheck className="h-3.5 w-3.5" />
+    <span
+      className="inline-flex items-center gap-1 rounded-full bg-gold/15 border border-gold/30 text-gold-foreground dark:text-gold px-2 py-0.5 text-[11px] font-semibold"
+      role="img"
+      aria-label={`${count} of ${total} verification categories passed`}
+    >
+      <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
       {count}/{total} verified
+      <span className="sr-only">categories verified</span>
     </span>
   )
 }

@@ -25,6 +25,11 @@ export async function register(): Promise<void> {
   // Skip during the production build phase.
   if (process.env.NEXT_PHASE === 'phase-production-build') return
 
+  // Validate environment variables on startup. In production, missing
+  // required vars cause a hard exit with a clear message.
+  const { validateOrExit } = await import('./lib/config/env-validation')
+  validateOrExit()
+
   // Graceful shutdown is always registered (cheap, no-op until a signal
   // arrives). Dynamic import keeps the Prisma client + Node APIs out of
   // any bundle that doesn't actually execute this code path.

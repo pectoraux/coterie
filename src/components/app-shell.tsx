@@ -51,16 +51,18 @@ function ThemeToggle() {
     <Button
       variant="ghost"
       size="icon"
-      className="h-9 w-9 text-sidebar-foreground/70 hover:text-sidebar-foreground hover:bg-sidebar-accent"
+      className="h-9 w-9 text-sidebar-foreground/70 hover:text-sidebar-foreground hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring"
       onClick={() => {
         const isDark = document.documentElement.classList.contains('dark')
         setTheme(isDark ? 'light' : 'dark')
       }}
-      aria-label="Toggle theme"
+      aria-label="Toggle dark mode"
+      title="Toggle theme"
       suppressHydrationWarning
     >
-      <Sun className="hidden dark:block h-4 w-4" />
-      <Moon className="block dark:hidden h-4 w-4" />
+      <Sun className="hidden dark:block h-4 w-4" aria-hidden="true" />
+      <Moon className="block dark:hidden h-4 w-4" aria-hidden="true" />
+      <span className="sr-only">Toggle dark mode</span>
     </Button>
   )
 }
@@ -84,9 +86,13 @@ export function AppShell({ children, me }: { children: React.ReactNode; me: AppS
   const visibleGroups = GROUPS.filter((g) => visibleNav.some((n) => n.group === g.id))
 
   return (
-    <div className="min-h-screen flex bg-background">
+    <div className="min-h-screen flex bg-background overflow-x-hidden">
       {/* Desktop sidebar */}
-      <aside className="hidden md:flex md:w-64 lg:w-72 flex-col bg-sidebar text-sidebar-foreground fixed inset-y-0 left-0 z-30 border-r border-sidebar-border">
+      <aside
+        className="hidden md:flex md:w-64 lg:w-72 flex-col bg-sidebar text-sidebar-foreground fixed inset-y-0 left-0 z-30 border-r border-sidebar-border"
+        role="complementary"
+        aria-label="Primary navigation"
+      >
         <div className="flex items-center gap-2.5 px-5 h-16 border-b border-sidebar-border">
           <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-emerald-600 to-emerald-800 shadow-lg shadow-emerald-900/30">
             <Sparkles className="h-5 w-5 text-gold" />
@@ -97,7 +103,7 @@ export function AppShell({ children, me }: { children: React.ReactNode; me: AppS
           </div>
         </div>
 
-        <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-5">
+        <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-5" aria-label="Main sections">
           {visibleGroups.map((g) => (
             <div key={g.id}>
               <div className="px-3 mb-1.5 text-[10px] font-semibold uppercase tracking-widest text-sidebar-foreground/40">
@@ -110,14 +116,15 @@ export function AppShell({ children, me }: { children: React.ReactNode; me: AppS
                     <button
                       key={item.id}
                       onClick={() => setView(item.id)}
+                      aria-current={active ? 'page' : undefined}
                       className={cn(
-                        'w-full flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors',
+                        'w-full flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors min-h-[40px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-sidebar',
                         active
                           ? 'bg-sidebar-primary text-sidebar-primary-foreground shadow-sm'
                           : 'text-sidebar-foreground/70 hover:bg-sidebar-accent hover:text-sidebar-foreground'
                       )}
                     >
-                      <item.icon className="h-4 w-4 shrink-0" />
+                      <item.icon className="h-4 w-4 shrink-0" aria-hidden="true" />
                       {item.label}
                     </button>
                   )
@@ -130,10 +137,11 @@ export function AppShell({ children, me }: { children: React.ReactNode; me: AppS
         <div className="border-t border-sidebar-border p-3">
           <button
             onClick={() => setView('settings')}
-            className="w-full flex items-center gap-3 rounded-lg px-2 py-2 hover:bg-sidebar-accent transition-colors"
+            aria-label={`Open account settings for ${me?.name || 'current user'}`}
+            className="w-full flex items-center gap-3 rounded-lg px-2 py-2 hover:bg-sidebar-accent transition-colors min-h-[44px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <Avatar className="h-9 w-9 border border-sidebar-border">
-              <AvatarImage src={me?.avatarUrl || undefined} alt={me?.name} />
+              <AvatarImage src={me?.avatarUrl || undefined} alt={me?.name ? `${me.name} profile photo` : 'User avatar'} />
               <AvatarFallback className="bg-sidebar-accent text-sidebar-foreground text-xs">
                 {me?.name?.split(' ').map((n) => n[0]).join('')}
               </AvatarFallback>
@@ -149,7 +157,7 @@ export function AppShell({ children, me }: { children: React.ReactNode; me: AppS
       {/* Main content */}
       <div className="flex-1 flex flex-col min-w-0 md:ml-64 lg:ml-72">
         {/* Mobile header */}
-        <header className="md:hidden sticky top-0 z-20 flex items-center justify-between px-4 h-14 bg-sidebar text-sidebar-foreground border-b border-sidebar-border">
+        <header className="md:hidden sticky top-0 z-20 flex items-center justify-between px-4 h-14 bg-sidebar text-sidebar-foreground border-b border-sidebar-border pt-[env(safe-area-inset-top)]">
           <div className="flex items-center gap-2">
             <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-gradient-to-br from-emerald-600 to-emerald-800">
               <Sparkles className="h-4 w-4 text-gold" />
@@ -159,23 +167,28 @@ export function AppShell({ children, me }: { children: React.ReactNode; me: AppS
           <ThemeToggle />
         </header>
 
-        <main className="flex-1 min-w-0 pb-24 md:pb-0">{children}</main>
+        <main className="flex-1 min-w-0 pb-24 md:pb-0" role="main">{children}</main>
 
         {/* Mobile bottom nav */}
-        <nav className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-sidebar/95 backdrop-blur border-t border-sidebar-border pb-[env(safe-area-inset-bottom)]">
-          <div className="grid grid-cols-5 gap-0.5 px-1 py-1.5">
+        <nav
+          className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-sidebar/95 backdrop-blur border-t border-sidebar-border pb-[env(safe-area-inset-bottom)]"
+          aria-label="Mobile navigation"
+        >
+          <div className="grid grid-cols-5 gap-0.5 px-1 py-1">
             {visibleNav.filter((n) => ['discover', 'partnerships', 'wallet', 'meetings', 'chat'].includes(n.id)).map((item) => {
               const active = view === item.id
               return (
                 <button
                   key={item.id}
                   onClick={() => setView(item.id)}
+                  aria-current={active ? 'page' : undefined}
+                  aria-label={item.label}
                   className={cn(
-                    'flex flex-col items-center gap-0.5 py-1.5 rounded-lg text-[10px] font-medium transition-colors',
+                    'flex flex-col items-center justify-center gap-0.5 min-h-[48px] rounded-lg text-[10px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-sidebar',
                     active ? 'text-gold' : 'text-sidebar-foreground/60'
                   )}
                 >
-                  <item.icon className="h-5 w-5" />
+                  <item.icon className="h-5 w-5" aria-hidden="true" />
                   {item.label}
                 </button>
               )
@@ -189,7 +202,7 @@ export function AppShell({ children, me }: { children: React.ReactNode; me: AppS
 
 export function DesktopHeader({ title, subtitle, action }: { title: string; subtitle?: string; action?: React.ReactNode }) {
   return (
-    <header className="hidden md:flex sticky top-0 z-20 items-center justify-between gap-4 px-6 lg:px-8 h-16 bg-background/80 backdrop-blur border-b border-border">
+    <header className="hidden md:flex sticky top-0 z-20 items-center justify-between gap-4 px-6 lg:px-8 h-16 bg-background/80 backdrop-blur border-b border-border" role="banner">
       <div className="min-w-0">
         <h1 className="text-lg font-semibold tracking-tight truncate">{title}</h1>
         {subtitle && <p className="text-xs text-muted-foreground truncate">{subtitle}</p>}
