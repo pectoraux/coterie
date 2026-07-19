@@ -87,3 +87,27 @@ export class WebhookVerificationError extends PaymentError {
     this.name = 'WebhookVerificationError'
   }
 }
+
+/**
+ * Thrown when a provider does not implement an operation declared on the
+ * {@link PaymentProvider} interface. HTTP 400 — the request asked for
+ * something the active provider cannot do.
+ *
+ * Canonical example: the {@link PaySwapPaymentProvider} (a real blockchain
+ * payment processor) refuses `mintTokens` / `burnTokens` because PaySwap
+ * mints/burns as a *side effect* of deposit/withdrawal intents, delivered
+ * via webhook. The mock provider implements them for local dev, but a real
+ * provider must NEVER let the application mint or burn tokens directly —
+ * that would break the audit invariant (the app's ledger is authoritative
+ * for *intent*, the provider is authoritative for *execution*).
+ */
+export class UnsupportedOperationError extends PaymentError {
+  constructor(message: string, details?: PaymentErrorDetails) {
+    super(message, {
+      code: 'UNSUPPORTED_OPERATION',
+      statusCode: 400,
+      details,
+    })
+    this.name = 'UnsupportedOperationError'
+  }
+}

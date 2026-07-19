@@ -1,5 +1,9 @@
 // Coterie — Exclusive Paid Partnerships (production schema)
-// Prisma schema (SQLite). Every financial operation is auditable & event-driven.
+// Prisma schema (SQLite, default for local development).
+// For PostgreSQL (production) see `schema.postgres.prisma`. The two files
+// MUST be kept in sync — application code is provider-agnostic. Prisma
+// emulates `enum` and `Json` on SQLite, so all features work on both.
+// Every financial operation is auditable & event-driven.
 
 generator client {
   provider = "prisma-client-js"
@@ -344,6 +348,9 @@ model Wallet {
   lockedBalance   Float    @default(0) // escrow / reserve held
   providerWalletId String? // id at the payment provider
   providerAddress String?  // public address (e.g. Stellar public key)
+  network         String?  // blockchain network abstracted by the provider (e.g. "stellar")
+  externalCustomerId String? // PaySwap customer id (== providerWalletId for most providers)
+  lastSyncedAt    DateTime? // last reconciliation timestamp
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
 
@@ -353,9 +360,71 @@ model Wallet {
   withdrawals    WithdrawalIntent[]
   transfersFrom  TransferIntent[] @relation("TransferFrom")
   transfersTo    TransferIntent[] @relation("TransferTo")
+  addresses      WalletAddress[]
+  balanceSnapshots BalanceSnapshot[]
+  reconciliationJobs ReconciliationJob[]
 
   @@unique([userId, currency])
   @@index([userId])
+  @@index([providerWalletId])
+}
+
+// Per-network deposit address for a wallet (a wallet can have multiple
+// addresses across networks — e.g. a Stellar address and an Ethereum address).
+model WalletAddress {
+  id        String   @id @default(cuid())
+  walletId  String
+  wallet    Wallet   @relation(fields: [walletId], references: [id], onDelete: Cascade)
+  address   String   @unique
+  network   String   // stellar | ethereum | ...
+  label     String?
+  createdAt DateTime @default(now())
+
+  @@index([walletId])
+}
+
+// Catalog of supported blockchain networks per provider (admin-configurable).
+model SupportedNetwork {
+  id          String   @id @default(cuid())
+  key         String   @unique // stellar | ethereum | polygon | ...
+  label       String
+  active      Boolean  @default(true)
+  provider    String   // payswap | mock | ...
+  createdAt   DateTime @default(now())
+}
+
+// Point-in-time balance comparison between the app's ledger and the
+// provider's view. Written by the reconciliation service.
+model BalanceSnapshot {
+  id           String   @id @default(cuid())
+  walletId     String
+  wallet       Wallet   @relation(fields: [walletId], references: [id], onDelete: Cascade)
+  appBalance   Float
+  providerBalance Float
+  difference   Float
+  status       String   @default("matched")  // matched | mismatched
+  snapshotAt   DateTime @default(now())
+
+  @@index([walletId, snapshotAt])
+  @@index([status])
+}
+
+// Reconciliation job — a single reconciliation run for a wallet (or all
+// wallets when `walletId` is null). Used by the admin UI + worker.
+model ReconciliationJob {
+  id           String   @id @default(cuid())
+  walletId     String?
+  wallet       Wallet?  @relation(fields: [walletId], references: [id], onDelete: Cascade)
+  status       String   @default("pending") // pending | running | matched | mismatched | failed
+  appBalance   Float?
+  providerBalance Float?
+  difference   Float?
+  startedAt    DateTime?
+  completedAt  DateTime?
+  error        String?
+  createdAt    DateTime @default(now())
+
+  @@index([status, createdAt])
 }
 
 // Ledger entry — immutable, double-entry style. Every movement is auditable.
@@ -492,10 +561,12 @@ model WebhookEvent {
   processed     Boolean  @default(false)
   processedAt   DateTime?
   processingError String?
+  stale         Boolean  @default(false) // true if event.createdAt > 5 min before receivedAt
   receivedAt    DateTime @default(now())
 
   @@index([provider, processed])
   @@index([eventType])
+  @@index([stale])
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

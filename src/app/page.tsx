@@ -16,6 +16,7 @@ import { SwapsView } from '@/components/views/swaps-view'
 import { LotteriesView } from '@/components/views/lotteries-view'
 import { ChatView } from '@/components/views/chat-view'
 import { SettingsView } from '@/components/views/settings-view'
+import { SecurityView } from '@/components/views/security-view'
 import { AdminView } from '@/components/views/admin-view'
 import { Sparkles, ShieldCheck, Radio } from 'lucide-react'
 import type { Role } from '@prisma/client'
@@ -61,6 +62,7 @@ function App() {
           {view === 'lotteries' && <LotteriesView />}
           {view === 'chat' && <ChatView />}
           {view === 'settings' && <SettingsView />}
+          {view === 'security' && <SecurityView />}
           {view === 'admin' && <AdminView />}
         </div>
 

@@ -1,10 +1,14 @@
 import { SignInForm } from '@/components/auth/signin-form'
+import { isDemoEnvironment } from '@/lib/config/demo'
 
 export const dynamic = 'force-dynamic'
 
 export default function SignInPage() {
-  // Server-rendered dev flag — the demo login block is hidden in production.
-  const devMode = process.env.NODE_ENV === 'development'
+  // Demo logins are gated by the demo environment flag (defaults true).
+  // Production deployments MUST set DEMO_ENVIRONMENT=false to hide the
+  // demo-login card. The flag is also enforced server-side in the
+  // credentials provider (`src/lib/auth/nextauth.ts`).
+  const demoEnabled = isDemoEnvironment()
 
   return (
     <main className="relative min-h-screen flex items-center justify-center px-4 py-10 overflow-hidden">
@@ -31,7 +35,7 @@ export default function SignInPage() {
         }}
       />
 
-      <SignInForm devMode={devMode} />
+      <SignInForm devMode={demoEnabled} />
     </main>
   )
 }

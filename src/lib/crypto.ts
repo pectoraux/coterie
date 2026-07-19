@@ -1,5 +1,9 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual, createHmac, scryptSync } from 'crypto'
 
+// Re-export so callers can `import { randomBytes } from '@/lib/crypto'` rather
+// than reaching into Node's `crypto` module directly.
+export { randomBytes }
+
 /** SHA-256 hex digest */
 export function sha256(s: string): string {
   return createHash('sha256').update(s).digest('hex')

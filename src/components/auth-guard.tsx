@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import { useRouter, usePathname } from 'next/navigation'
 import Link from 'next/link'
 import { useSession } from 'next-auth/react'
@@ -8,33 +8,61 @@ import { Sparkles, ShieldAlert, ArrowRight } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
 
-const PUBLIC_PATHS = ['/auth/signin']
+const PUBLIC_PATHS = ['/auth/signin', '/onboarding']
 
 function isPublic(pathname: string | null): boolean {
   if (!pathname) return false
   return PUBLIC_PATHS.some((p) => pathname === p || pathname.startsWith(p + '/'))
 }
 
+interface MeCheck {
+  isOnboarded?: boolean
+}
+
 export function AuthGuard({ children }: { children: React.ReactNode }) {
   const { status } = useSession()
   const router = useRouter()
   const pathname = usePathname()
+  const [onboardedChecked, setOnboardedChecked] = useState(false)
 
+  // Hard redirect: unauthenticated → /auth/signin.
   useEffect(() => {
     if (status === 'unauthenticated' && !isPublic(pathname)) {
       router.replace('/auth/signin')
     }
   }, [status, pathname, router])
 
-  // Standalone public pages (signin) bypass the guard entirely.
+  // Soft redirect: authenticated but not onboarded → /onboarding (skip if
+  // they're already on /onboarding or another public path).
+  useEffect(() => {
+    if (status !== 'authenticated') return
+    if (isPublic(pathname)) return
+    let cancelled = false
+    fetch('/api/me', { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { me?: MeCheck } | null) => {
+        if (cancelled) return
+        if (d?.me && d.me.isOnboarded === false) {
+          router.replace('/onboarding')
+        } else {
+          setOnboardedChecked(true)
+        }
+      })
+      .catch(() => setOnboardedChecked(true))
+    return () => {
+      cancelled = true
+    }
+  }, [status, pathname, router])
+
+  // Standalone public pages (signin / onboarding) bypass the guard entirely.
   if (isPublic(pathname)) {
     return <>{children}</>
   }
 
-  if (status !== 'authenticated') {
-    // Either still loading, or unauthenticated & about to be redirected —
-    // either way, render the skeleton so the user never sees flash of
-    // unauthenticated content.
+  if (status !== 'authenticated' || !onboardedChecked) {
+    // Either still loading, unauthenticated & about to be redirected, or
+    // checking onboarding status — render the skeleton so the user never
+    // sees flash of unauthenticated/incomplete content.
     return <FullScreenSkeleton />
   }
 

@@ -3,12 +3,13 @@ import type { Prisma } from '@prisma/client'
 import type { LedgerEntry } from '@prisma/client'
 import { eventBus } from '@/lib/events/bus'
 import type { PaymentProvider } from './provider'
-import { getPaymentProvider } from './registry'
+import { getPaymentProvider, isPaySwapAsyncProvider } from './registry'
 import {
   PaymentError,
   InsufficientFundsError,
   IdempotencyConflictError,
 } from './errors'
+import { paySwapWalletProvider } from './providers/payswap'
 
 /**
  * WalletService — the ONLY entry point business code uses to move money.
@@ -60,17 +61,36 @@ export interface WalletBalanceResult {
 
 export interface DepositResult {
   intentId: string
-  status: 'confirmed'
+  /**
+   * `'confirmed'` for synchronous providers (mock) — the wallet is credited
+   * and the deposit is final. `'pending'` for asynchronous providers
+   * (PaySwap) — the intent has been created at the provider but the wallet
+   * is NOT credited yet; the `deposit.completed` webhook handler credits it.
+   */
+  status: 'confirmed' | 'pending'
   amount: number
   currency: string
-  /** Opaque provider confirmation reference. */
+  /** Opaque provider confirmation reference (tx hash for mock, PaySwap intent id for PaySwap). */
   providerRef: string
   balanceAfter: number
+  /**
+   * For PaySwap hosted-checkout flows: the URL the UI should redirect the
+   * user to in order to complete the fiat payment. `undefined` for the mock
+   * provider (synchronous, no redirect).
+   */
+  hostedUrl?: string
 }
 
 export interface WithdrawalResult {
   intentId: string
-  status: 'confirmed'
+  /**
+   * `'confirmed'` for synchronous providers (mock) — the locked balance is
+   * debited and the withdrawal is final. `'pending'` for asynchronous
+   * providers (PaySwap) — funds are reserved (locked) and the withdrawal
+   * request has been created at the provider; the `withdrawal.completed`
+   * webhook handler debits the locked balance (or releases it on failure).
+   */
+  status: 'confirmed' | 'pending'
   amount: number
   currency: string
   providerRef: string
@@ -398,6 +418,49 @@ class WalletService {
       })
     }
 
+    // ── PaySwap branch (async webhook-driven) ──────────────────────────
+    //
+    // PaySwap (sandbox + production) is an asynchronous, webhook-driven
+    // provider. It does NOT support `mintTokens` (the app must never mint
+    // tokens directly) — instead, PaySwap mints as a side effect of a
+    // completed deposit, and credits are applied by the `deposit.completed`
+    // webhook handler. So we delegate the whole flow to
+    // `paySwapWalletProvider.initiateDeposit`, which: (1) reserves the
+    // intent, (2) calls PaySwap `createDepositIntent`, (3) stores the
+    // PaySwap intent id, (4) returns `{ status: 'pending', hostedUrl? }` —
+    // the wallet is NOT credited here.
+    //
+    // The `payswap-mock` path (below) is synchronous but ALSO does NOT
+    // call `mintTokens` — it uses `chargeFiat` (which auto-succeeds and
+    // schedules an in-memory credit) and credits the local wallet
+    // synchronously. The plain `mock` path (further below) is synchronous
+    // and DOES call `mintTokens` (dev only).
+    const provider = await this.getProvider()
+    if (isPaySwapAsyncProvider(provider.name)) {
+      await this.ensureWallet(userId, currency)
+      const result = await paySwapWalletProvider.initiateDeposit(
+        userId,
+        amount,
+        currency,
+        fiatMethod,
+        idempotencyKey,
+        actorId,
+      )
+      return result
+    }
+
+    // `payswap-mock` and `mock` both take the synchronous path below.
+    // `payswap-mock` skips the `mintTokens` call (boundary enforcement) —
+    // `chargeFiat` itself credits the provider's in-memory balance via a
+    // simulated webhook.
+    const skipMint = provider.name === 'payswap-mock'
+
+    // ── Mock / synchronous provider path ─────────────────────────────────
+
+    // Ensure the wallet + provider wallet exist (seeded wallets may lack a
+    // providerWalletId). This is idempotent.
+    await this.ensureWallet(userId, currency)
+
     // Phase 1 — reserve.
     const phase1 = await db.$transaction(async (tx) => {
       const idem = await this.checkIdempotency<DepositResult>(
@@ -456,7 +519,10 @@ class WalletService {
 
     const intent = phase1.intent!
     const wallet = phase1.wallet!
-    const provider = await this.getProvider()
+    // `provider` was already resolved at the top of `deposit()` (for the
+    // PaySwap branch). Reusing it here avoids a second registry lookup.
+    // (We re-resolve via `this.getProvider()` only for type-narrowing safety;
+    // it's cached on the instance so this is cheap.)
 
     // Phase 2 — provider calls (outside tx).
     let providerRef: string
@@ -488,20 +554,28 @@ class WalletService {
         })
       })
 
-      const mint = await provider.mintTokens(
-        wallet.providerWalletId!,
-        amount,
-        currency,
-        charge.chargeId,
-      )
-      if (mint.status === 'failed') {
-        throw new PaymentError('Twin token mint failed at provider.', {
-          code: 'MINT_FAILED',
-          statusCode: 502,
-          details: { providerRef: mint.txHash },
-        })
+      if (skipMint) {
+        // payswap-mock: `chargeFiat` already credits the provider's in-memory
+        // balance via a simulated webhook (500ms setTimeout). Do NOT call
+        // `mintTokens` — the boundary forbids it. Use the chargeId as the
+        // providerRef so the ledger entry has a stable reference.
+        providerRef = charge.chargeId
+      } else {
+        const mint = await provider.mintTokens(
+          wallet.providerWalletId!,
+          amount,
+          currency,
+          charge.chargeId,
+        )
+        if (mint.status === 'failed') {
+          throw new PaymentError('Twin token mint failed at provider.', {
+            code: 'MINT_FAILED',
+            statusCode: 502,
+            details: { providerRef: mint.txHash },
+          })
+        }
+        providerRef = mint.txHash
       }
-      providerRef = mint.txHash
     } catch (err) {
       await this.compensate(intent.id, idempotencyKey, err)
       throw err instanceof PaymentError
@@ -622,6 +696,48 @@ class WalletService {
       })
     }
 
+    // ── PaySwap branch (async webhook-driven) ──────────────────────────
+    //
+    // PaySwap (sandbox + production) does NOT support `burnTokens` (the app
+    // must never burn tokens directly) — PaySwap burns as a side effect of a
+    // completed withdrawal, and the locked-balance debit is applied by the
+    // `withdrawal.completed` webhook handler (or released on
+    // `withdrawal.failed`). We delegate to `paySwapWalletProvider.initiateWithdrawal`,
+    // which: (1) validates + reserves funds (free→locked), (2) creates the
+    // intent, (3) calls PaySwap `createWithdrawalRequest`, (4) returns
+    // `{ status: 'pending' }` — the locked balance is NOT debited here.
+    //
+    // The `payswap-mock` path (below) is synchronous but ALSO does NOT call
+    // `burnTokens` — it uses `payoutFiat` (which auto-succeeds and schedules
+    // an in-memory debit) and debits the local locked balance synchronously.
+    // The plain `mock` path (further below) is synchronous and DOES call
+    // `burnTokens` (dev only).
+    const provider = await this.getProvider()
+    if (isPaySwapAsyncProvider(provider.name)) {
+      await this.ensureWallet(userId, currency)
+      const result = await paySwapWalletProvider.initiateWithdrawal(
+        userId,
+        amount,
+        currency,
+        fiatMethod,
+        idempotencyKey,
+        actorId,
+      )
+      return result
+    }
+
+    // `payswap-mock` and `mock` both take the synchronous path below.
+    // `payswap-mock` skips the `burnTokens` call (boundary enforcement) —
+    // `payoutFiat` itself debits the provider's in-memory balance via a
+    // simulated webhook.
+    const skipBurn = provider.name === 'payswap-mock'
+
+    // ── Mock / synchronous provider path ─────────────────────────────────
+
+    // Ensure the wallet + provider wallet exist (seeded wallets may lack a
+    // providerWalletId). This is idempotent.
+    await this.ensureWallet(userId, currency)
+
     // Phase 1 — reserve funds + create intent.
     const phase1 = await db.$transaction(async (tx) => {
       const idem = await this.checkIdempotency<WithdrawalResult>(
@@ -725,30 +841,42 @@ class WalletService {
 
     const intent = phase1.intent!
     const wallet = phase1.wallet!
-    const provider = await this.getProvider()
+    // `provider` was resolved at the top of `withdraw()` (for the PaySwap
+    // branch); reuse the same instance — it's the mock provider here.
 
     // Phase 2 — burn tokens then pay out fiat.
     let providerRef: string
     let payoutId: string
     let payoutStatus: 'pending' | 'succeeded' | 'failed'
     try {
-      const burn = await provider.burnTokens(
-        wallet.providerWalletId!,
-        amount,
-        currency,
-      )
-      if (burn.status === 'failed') {
-        throw new PaymentError('Twin token burn failed at provider.', {
-          code: 'BURN_FAILED',
-          statusCode: 502,
-          details: { providerRef: burn.txHash },
-        })
+      if (skipBurn) {
+        // payswap-mock: `payoutFiat` already debits the provider's in-memory
+        // balance via a simulated webhook (500ms setTimeout). Do NOT call
+        // `burnTokens` — the boundary forbids it. Use the payoutId as the
+        // providerRef so the ledger entry has a stable reference.
+        providerRef = ''
+      } else {
+        const burn = await provider.burnTokens(
+          wallet.providerWalletId!,
+          amount,
+          currency,
+        )
+        if (burn.status === 'failed') {
+          throw new PaymentError('Twin token burn failed at provider.', {
+            code: 'BURN_FAILED',
+            statusCode: 502,
+            details: { providerRef: burn.txHash },
+          })
+        }
+        providerRef = burn.txHash
       }
-      providerRef = burn.txHash
       await db.$transaction(async (tx) => {
         await tx.paymentIntent.update({
           where: { id: intent.id },
-          data: { status: 'transferring', blockchainHash: providerRef },
+          data: {
+            status: 'transferring',
+            ...(providerRef ? { blockchainHash: providerRef } : {}),
+          },
         })
       })
 
@@ -767,6 +895,7 @@ class WalletService {
       }
       payoutId = payout.payoutId
       payoutStatus = payout.status
+      if (!providerRef) providerRef = payout.payoutId
     } catch (err) {
       // Reserved funds stay locked — provider may have partially executed.
       // A reconciliation job resolves the locked balance later.

@@ -13,6 +13,7 @@ export type ViewId =
   | 'lotteries'
   | 'chat'
   | 'settings'
+  | 'security'
   | 'admin'
 
 interface AppState {

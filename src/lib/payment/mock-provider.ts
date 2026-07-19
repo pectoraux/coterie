@@ -126,6 +126,10 @@ export class MockBlockchainPaymentProvider implements PaymentProvider {
     _chargeId: string,
   ): Promise<MintTokensResult> {
     await randomDelay()
+    // Mock-only: simulates minting for local dev. Production providers
+    // (PaySwap) throw UnsupportedOperationError — token minting is a
+    // side effect of `deposit.completed` and must NEVER be called by
+    // the app on a real provider.
     const w = this.wallets.get(providerWalletId)
     if (!w || amount <= 0) {
       return { txHash: genTxHash(), status: 'failed' }
@@ -140,6 +144,10 @@ export class MockBlockchainPaymentProvider implements PaymentProvider {
     _currency: string,
   ): Promise<BurnTokensResult> {
     await randomDelay()
+    // Mock-only: simulates burning for local dev. Production providers
+    // (PaySwap) throw UnsupportedOperationError — token burning is a
+    // side effect of `withdrawal.completed` and must NEVER be called by
+    // the app on a real provider.
     const w = this.wallets.get(providerWalletId)
     if (!w || amount <= 0 || w.balance < amount) {
       return { txHash: genTxHash(), status: 'failed' }

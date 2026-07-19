@@ -1,7 +1,7 @@
 /**
  * Coterie — master seed.
  *
- * Run with: `bun run prisma/seed.ts`
+ * Run with: `npm run db:seed` (or `bun run seed/index.ts`)
  *
  * This seed is idempotent: if any user already exists it prints a notice and exits.
  * It populates:

@@ -1,0 +1,300 @@
+  * `src/components/auth/use-signout.ts` — `useSignout()` hook
+  * `src/components/views/security-view.tsx` — 5-section Account Security page
+  * `src/components/onboarding/onboarding-wizard.tsx` — 7-step onboarding wizard
+- New server component:
+  * `src/app/onboarding/page.tsx` — auth + isOnboarded gate
+- Edited:
+  * `src/lib/crypto.ts` — re-export `randomBytes`
+  * `src/lib/store.ts` — added `'security'` to `ViewId`
+  * `src/components/app-shell.tsx` — added `'account'` nav group with Settings + Security
+  * `src/app/page.tsx` — Security view router
+  * `src/components/auth-guard.tsx` — `/onboarding` is public; authenticated-not-onboarded → redirect to `/onboarding`
+  * `src/components/auth/signin-form.tsx` — fetch `/api/auth/providers` and gate magic-link tab + OAuth buttons by enabled state
+- Integration: the security page consumes the existing (verified) sessions/devices/login-history/security-events APIs and the new `useSignout` helper. The onboarding wizard consumes the existing `/api/auth/{signup,verify-email}` + `/api/media/upload` + the 5 new `/api/onboarding/*` routes. The auth-guard consumes `/api/me`'s `isOnboarded` flag (already returned). Existing demo logins are unaffected (seeded `isOnboarded=true`).
+
+---
+Task ID: S2-S4
+Agent: full-stack-developer
+Task: NextAuth architecture review (S2) + PaySwap integration boundary audit (S3) + PaySwap provider production readiness (S4)
+
+Work Log:
+
+**Part 1 — NextAuth Architecture Review (S2)**
+
+Read `/home/z/my-project/src/lib/auth/nextauth.ts` (441 LOC) end-to-end. Verified existing architecture:
+- `authorize` (Credentials provider) has NO imports from `@/lib/payment/*`, `@/lib/workers/*`, `@/lib/events/*` — only `db`, `verifyPassword`, `shortHash`, `auditLog`, `seedPermissions`, `isDemoEnvironment`, `DEMO_ACCOUNTS`. ✅ Auth is fully decoupled from payments/workers/events.
+- `events.signIn` calls `ensurePermissionsSeeded()` (idempotent DB check) wrapped in try/catch — non-fatal. ✅
+- `events.signOut` revokes the Session row + writes an audit log, all wrapped in try/catch. ✅
+- OAuth providers (Google/Apple/GitHub) conditionally registered only when env vars present. ✅
+- Email (magic-link) provider conditionally registered when `SMTP_HOST` set. ✅
+- `session: { strategy: 'jwt', maxAge: DEFAULT_MAX_AGE }` — JWT strategy. ✅
+- `jwt` callback attaches `userId`, `role`, `status`, `sessionToken`, `remember`, `sessionExpires`; `session` callback exposes `id`/`role`/`status` on `session.user`. ✅
+- `sessionExpires` check in `jwt` callback returns `{}` (invalidates session) when expired — enables "remember me" 90-day extension. ✅
+- `JWT_SECRET = process.env.NEXTAUTH_SECRET || 'coterie-dev-secret-change-me'` — dev fallback exists. ✅
+
+Changes made to `src/lib/auth/nextauth.ts`:
+1. **Added `console.warn` for missing `NEXTAUTH_SECRET` in dev** and a `console.error` (CRITICAL) in production — both non-fatal (the dev fallback still applies so the app boots, but the operator is loudly warned).
+2. **Wrapped adapter methods in try/catch** via a `safeAdapterCall<T>(op, fallback, label)` helper. `getUser`, `getUserByEmail`, `getUserByAccount` now return `null` on DB errors (treated as "user not found" / "account not linked" by NextAuth) instead of crashing. The `createUser` / `linkAccount` / `unlinkAccount` / `createVerificationToken` / `useVerificationToken` / `updateUser` / `deleteUser` methods are left to throw — they're called during interactive flows where the user needs to see the error (and the `authorize` path bypasses the adapter entirely, so credentials login keeps working even if the adapter tables are missing). Added a defensive JSDoc explaining the rationale.
+3. **Added explicit `cookies` configuration** to `authOptions`:
+   ```ts
+   cookies: {
+     sessionToken: {
+       name: process.env.NODE_ENV === 'production'
+         ? '__Secure-next-auth.session-token'
+         : 'next-auth.session-token',
+       options: { httpOnly: true, sameSite: 'lax', path: '/',
+         secure: process.env.NODE_ENV === 'production' },
+     },
+   },
+   ```
+   Ensures the session cookie is properly configured for both dev (http, plain name) and production (https, `__Secure-` prefix).
+
+Verified auth independence: `grep -r "@/lib/payment\|@/lib/workers\|@/lib/events" src/lib/auth/nextauth.ts` returns zero hits. The app boots even if PaySwap env vars are missing, Redis is down, or workers fail to start (confirmed by dev.log: `[reconciliation] PaySwap not configured — reconcileAllWallets is a no-op.` — graceful skip).
+
+**Part 2 — PaySwap Integration Boundary Audit (S3)**
+
+Read every file under `src/lib/payment/` (13 files) and confirmed the boundary:
+- `provider.ts` (interface) — `mintTokens`/`burnTokens` are declared on the interface for backward compat with the mock provider. Updated the JSDoc on both methods to `@deprecated for PaySwap and any real blockchain provider`, explicitly stating that production providers must throw `UnsupportedOperationError` and that the wallet-service NEVER calls these for `payswap*` providers.
+- `mock-provider.ts` — the ONLY provider that actually mints/burns (in-memory). Added a "Mock-only: simulates minting/burning for local dev. Production providers (PaySwap) throw UnsupportedOperationError." comment on both methods.
+- `wallet-service.ts` — verified: for `provider.name === 'payswap' || 'payswap-sandbox'`, delegates to `paySwapWalletProvider.initiateDeposit/initiateWithdrawal` (NO `mintTokens`/`burnTokens` call). The wallet is credited/debited ONLY by webhook handlers. For `mock`, uses synchronous `mintTokens`/`burnTokens` (dev only).
+- `providers/payswap/provider.ts` — verified `mintTokens` and `burnTokens` throw `UnsupportedOperationError` with detailed messages explaining the boundary.
+- `providers/payswap/webhook-handler.ts` — verified `handleDepositCompleted` credits the wallet (balance += amount, ledgerEntry credit, WalletTransaction, intent confirmed→finalized, DepositCompleted outbox event) and `handleWithdrawalCompleted` debits the locked balance. Both are idempotent (re-check intent status before mutating).
+- `providers/payswap/client.ts` — verified 30s timeout via AbortController, 3-attempt exponential backoff on 5xx/429/408/network, `Idempotency-Key` header on POSTs, `PaySwapApiError` with `statusCode`/`code`/`details`/`requestId`.
+
+Created `/home/z/my-project/docs/PAYSWAP_BOUNDARY_AUDIT.md` (≈250 LOC) documenting:
+- Every payment file and its role (15-row inventory table).
+- Where minting happens (ONLY `mock-provider.ts` for dev; `payswap/mock-provider.ts` simulates via `chargeFiat` + setTimeout; PaySwap server-side in production).
+- Where burning happens (same pattern).
+- Where key management happens (NOWHERE in the app — zero `privateKey`/`seedPhrase`/`mnemonic` references in `src/`).
+- Where Stellar communication happens (NOWHERE in the app — no `stellar-sdk`/`ethers`/`web3` in `package.json`; only PaySwap REST).
+- Boundary enforcement at 5 layers (interface JSDoc, real provider throws, wallet-service branches, webhook handler credits/debits, no chain libraries imported).
+- Wallet-service branch confirmation with paraphrased code.
+
+**Part 3 — PaySwap Provider Production Readiness (S4)**
+
+**Improved `PaySwapClient` (`src/lib/payment/providers/payswap/client.ts`):**
+- Added `apiSecret` field to `PaySwapConfig` and `readPaySwapConfig()` (reads `PAYSWAP_API_SECRET`).
+- Added request signing in the `request()` method: when `apiSecret` is set, computes `X-PaySwap-Timestamp` (Unix seconds) and `X-PaySwap-Signature` (HMAC-SHA256 of `method + path + timestamp + body`). When `apiSecret` is empty, signing is skipped (dev mode).
+- Updated exponential backoff base from 200ms → 1000ms (now 1s/2s/4s per spec).
+- Added `backoffBaseMs` to config (overridable for tests).
+- Verified: 30s timeout via AbortController ✅, 3 retries on 5xx + 429 + 408 + network ✅, `Idempotency-Key` header on POSTs ✅, `PaySwapApiError` with `statusCode`/`code`/`details`/`requestId` ✅.
+
+**Refactored `PaySwapPaymentProvider` (base class) (`src/lib/payment/providers/payswap/provider.ts`):**
+- Changed `private client` → `protected client`.
+- Changed `private getClient()` → `protected getClient()`.
+- Added `protected buildClient(): PaySwapClient` hook (default: `createPaySwapClient()`) so subclasses can force the environment.
+
+**Created `PaySwapProductionProvider` (`src/lib/payment/providers/payswap/production-provider.ts`):**
+- `extends PaySwapPaymentProvider`, `name = 'payswap'`.
+- Constructor logs `console.error` if `PAYSWAP_API_SECRET` is missing (CRITICAL — production endpoints will reject unsigned requests); logs `console.log` if signing is enabled.
+- Overrides `buildClient()` to force `environment: 'production'` (regardless of `PAYSWAP_ENVIRONMENT` env var — prevents a misconfigured env from routing production traffic to sandbox).
+- Exports singleton `paySwapProductionProvider`.
+
+**Created `PaySwapSandboxProvider` (`src/lib/payment/providers/payswap/sandbox-provider.ts`):**
+- `extends PaySwapPaymentProvider`, `name = 'payswap-sandbox'`.
+- Constructor logs `console.warn` if `PAYSWAP_API_SECRET` is missing (acceptable in sandbox).
+- Overrides `buildClient()` to force `environment: 'sandbox'`.
+- Exports singleton `paySwapSandboxProvider`.
+
+**Created `PaySwapMockProvider` (`src/lib/payment/providers/payswap/mock-provider.ts`):**
+- `implements PaymentProvider`, `name = 'payswap-mock'`.
+- Self-contained in-memory dev provider (no network). Uses a `Map<string, MockWallet>` for state.
+- `createWallet`/`getBalance`/`transfer` work synchronously in-memory.
+- `chargeFiat` returns `{ status: 'succeeded', chargeId }` immediately AND schedules a 500ms `setTimeout` that credits the in-memory balance (simulated `deposit.completed` webhook).
+- `payoutFiat` returns `{ status: 'pending', payoutId }` AND schedules a 500ms `setTimeout` that debits the in-memory balance (simulated `withdrawal.completed` webhook).
+- `mintTokens` and `burnTokens` THROW `UnsupportedOperationError` — boundary enforced even in mock.
+- `verifyWebhook` mirrors `MockBlockchainPaymentProvider`'s scheme (`sha256(rawBody + secret)` vs `x-mock-signature` header).
+- Exports singleton `paySwapMockProvider`.
+
+**Updated `registry.ts`:**
+- Imports `paySwapProductionProvider`, `paySwapSandboxProvider`, `paySwapMockProvider` (instead of the old `paySwapPaymentProvider`).
+- Registers all 4 providers: `mock`, `payswap-mock` (always); `payswap-sandbox`, `payswap` (only when `isPaySwapConfigured()`).
+- Resolution order: explicit `name` arg → `PAYMENT_PROVIDER` env var → `AppConfig.paymentProvider` (DB) → default `mock`.
+- If `PAYMENT_PROVIDER=payswap` but `PAYSWAP_API_KEY` is missing, falls back to `mock` with `console.warn`.
+- Added `isPaySwapAsyncProvider(name)` helper (true for `payswap` + `payswap-sandbox` — the async webhook-driven flow) and `isPaySwapFamilyProvider(name)` (true for all 3 PaySwap variants).
+
+**Updated `wallet-service.ts`:**
+- Imported `isPaySwapAsyncProvider` from registry.
+- Changed the deposit/withdraw early-return condition from `provider.name === 'payswap'` to `isPaySwapAsyncProvider(provider.name)` (covers `payswap` + `payswap-sandbox`).
+- Added `skipMint = provider.name === 'payswap-mock'` flag in deposit, `skipBurn = provider.name === 'payswap-mock'` in withdraw.
+- Wrapped the `mintTokens` call in `if (!skipMint) { ... } else { providerRef = charge.chargeId }` — `payswap-mock` skips mint (boundary enforcement), uses chargeId as providerRef.
+- Wrapped the `burnTokens` call in `if (!skipBurn) { ... } else { providerRef = '' }` — `payswap-mock` skips burn, falls back to `payout.payoutId` as providerRef.
+- Updated comments to document the three branches: async PaySwap (payswap/payswap-sandbox), synchronous-without-mint-burn (payswap-mock), synchronous-with-mint-burn (mock).
+
+**Updated `index.ts` (PaySwap barrel):**
+- Added exports for `PaySwapProductionProvider`/`paySwapProductionProvider`, `PaySwapSandboxProvider`/`paySwapSandboxProvider`, `PaySwapMockProvider`/`paySwapMockProvider`.
+
+**Updated `webhooks.ts`:**
+- `reprocessWebhook` now dispatches for both `payswap` and `payswap-sandbox` (same webhook handler).
+
+**Updated `.env.example`:**
+- Fixed the `PAYSWITCH_*` typo (was wrong — code uses `PAYSWAP_*`).
+- Added `PAYSWAP_API_SECRET` (HMAC secret for request signing — optional in sandbox, REQUIRED in production).
+- Documented `PAYMENT_PROVIDER` options: `mock` (default), `payswap-mock`, `payswap-sandbox`, `payswap`.
+- Clarified that `PAYSWAP_ENVIRONMENT` is only consulted by the base `PaySwapPaymentProvider` (the production/sandbox subclasses force the value).
+- Changed default `PAYMENT_PROVIDER` from `payswitch` → `mock` (dev-safe default).
+
+Stage Summary:
+- Artifacts:
+  - `/home/z/my-project/src/lib/auth/nextauth.ts` — adapter try/catch + cookies config + NEXTAUTH_SECRET warning.
+  - `/home/z/my-project/src/lib/payment/provider.ts` — `@deprecated` JSDoc on `mintTokens`/`burnTokens`.
+  - `/home/z/my-project/src/lib/payment/mock-provider.ts` — mock-only comments.
+  - `/home/z/my-project/src/lib/payment/providers/payswap/client.ts` — request signing + 1s/2s/4s backoff.
+  - `/home/z/my-project/src/lib/payment/providers/payswap/provider.ts` — protected `getClient`/`buildClient` hook.
+  - `/home/z/my-project/src/lib/payment/providers/payswap/production-provider.ts` — NEW (PaySwapProductionProvider).
+  - `/home/z/my-project/src/lib/payment/providers/payswap/sandbox-provider.ts` — NEW (PaySwapSandboxProvider).
+  - `/home/z/my-project/src/lib/payment/providers/payswap/mock-provider.ts` — NEW (PaySwapMockProvider, in-memory).
+  - `/home/z/my-project/src/lib/payment/providers/payswap/index.ts` — added 3 new exports.
+  - `/home/z/my-project/src/lib/payment/registry.ts` — register all 4 providers, resolve via PAYMENT_PROVIDER env.
+  - `/home/z/my-project/src/lib/payment/wallet-service.ts` — branch on `isPaySwapAsyncProvider` + `payswap-mock` skip-mint-burn.
+  - `/home/z/my-project/src/lib/payment/webhooks.ts` — reprocess for payswap-sandbox too.
+  - `/home/z/my-project/.env.example` — fixed PAYSWITCH→PAYSWAP typo, added PAYSWAP_API_SECRET, documented PAYMENT_PROVIDER options.
+  - `/home/z/my-project/docs/PAYSWAP_BOUNDARY_AUDIT.md` — NEW (full boundary audit report).
+- Verification: `bun run lint` → 0 errors. Dev server log shows clean auth flow (login → dashboard → logout, all 200), `[reconciliation] PaySwap not configured — reconcileAllWallets is a no-op.` (graceful skip when PaySwap env missing).
+- Critical invariant preserved: the app NEVER mints tokens, burns tokens, signs blockchain transactions, holds private keys, or talks to Stellar directly. All blockchain work is delegated to PaySwap via REST + webhooks. The boundary is enforced at 5 layers (interface JSDoc, real provider throws, wallet-service branches, webhook handler credits/debits, no chain libraries imported).
+- Auth independence preserved: `authorize` has zero imports from `@/lib/payment/*`/`@/lib/workers/*`/`@/lib/events/*`. The app boots even if PaySwap env vars are missing, Redis is down, or workers fail to start.
+
+---
+Task ID: S5
+Agent: test-suite (Z.ai Code)
+Task: Build a comprehensive automated test suite for the Coterie production Next.js 16 partnership platform using Vitest — 6 test files (auth, partnerships, payments, subscriptions, meetings, admin), a separate SQLite test database, per-file DB cleanup + minimal reseed, and an idempotency-safe global schema push.
+
+Work Log:
+- Read the shared worklog in full (root + 10-a/b/c view builders + P2-seed + P3 payment + P4 events-core + P5-P9 state-machine/audit/notifications + P6-P7 domain engines + P8 verification+meeting + P10-P12 API migration + P11 auth+admin + P13 docs + root-prod + D2-D4 deployment + D5-D7 PaySwap + D8-D10 auth completion + D11-D14 storage/workers/observability/demo flag) to understand the production architecture before writing a single test.
+- Inspected canonical source files to verify the test contracts match the code (not just the worklog narrative):
+  * `prisma/schema.prisma` (1015 lines) — all 50+ models, FK constraints, the `AppConfig` singleton, `ratingPayoutMap` default, `Partnership.state` enum, `MonthlyCycle` distribution columns, `Meeting.state` enum.
+  * `src/lib/crypto.ts` — `hashPassword` (scrypt$<salt>$<hash>), `verifyPassword`, `contentHash`, `signProof`, `newIdempotencyKey`, `safeEqual`.
+  * `src/lib/db.ts` — PrismaClient singleton with `globalForPrisma` cache.
+  * `src/lib/state-machine.ts` — `StateMachine`, `InvalidTransitionError` (codes `INVALID_TRANSITION` / `GUARD_REJECTED` / `GUARD_FAILED`), `defineStateMachine`.
+  * `src/lib/auth/permissions.ts` — 35-permission `PERMISSIONS` catalog, `DEFAULT_ROLE_GRANTS` (9 roles), `roleHasPermission` (cached), `userHasPermission` (checks `status==='active'`), `seedPermissions`, `invalidatePermissionCache`.
+  * `src/lib/auth/session.ts` — `AuthError`, `requireUser` / `requirePermission` / `requireAdmin` (block `suspended`/`locked`).
+  * `src/lib/auth/nextauth.ts` — CredentialsProvider `authorize` flow (demo gate, lockout, suspended, verifyPassword, session row, device fingerprint, audit on success+failure).
+  * `src/lib/payment/wallet-service.ts` (1683 lines) — `WalletService.deposit` / `withdraw` / `transfer` / `lockFunds` / `releaseFunds` / `creditUpkeep` with 3-phase atomic intent pipeline (reserved→validated→transferring→confirmed→finalized), idempotency-key caching, PaySwap branch (async/webhook) vs mock branch (sync), `LedgerEntry` with `balanceAfter`, `WalletTransaction`, outbox events.
+  * `src/lib/payment/errors.ts` — `PaymentError`, `InsufficientFundsError` (422), `IdempotencyConflictError` (409), `WebhookVerificationError` (400), `UnsupportedOperationError` (400).
+  * `src/lib/payment/registry.ts` — provider registry, `getPaymentProvider`, PaySwap conditional registration (env-driven), mock fallback.
+  * `src/lib/payment/mock-provider.ts` — `MockBlockchainPaymentProvider` (synchronous, in-process, 50-150ms simulated latency, mock HMAC signature verification via `sha256(body + 'mock-secret')`).
+  * `src/lib/payment/webhooks.ts` — `processWebhook` (verify→idempotent store→outbox emit), `STALE_THRESHOLD_MS=5min`, `listWebhookEvents`, `reprocessWebhook`.
+  * `src/lib/domain-engine/state-machines.ts` (1293 lines) — `applicationMachine` (draft→submitted→negotiating→accepted|rejected|expired|cancelled), `partnershipMachine`, `advanceApplication` / `advancePartnership` helpers with `NotFoundError`, transition guards (`accept` requires `awardedSlots>0` + `pricePerCycle>0`).
+  * `src/lib/domain-engine/subscription-engine.ts` (1596 lines) — `SubscriptionEngine.createSchedule` (monthly=1 cycle, yearly=12 cycles), `activatePartnership` (saga: accept app→create partnership→increment profile.activePartners→create schedule→process cycle #1), `processCycle` (invoice→transfer holder→owner→split fee/upkeep/reserve/escrow→`paid`; on `InsufficientFundsError`→`failed` + partnership `suspended`), `renew` (pre-check balance, `InsufficientFundsForRenewalError`), `applyMonthlyPayout` (rating-based payout % from `ratingPayoutMap` with linear interpolation), `terminate`, `upgrade`/`downgrade`, `getSchedule`.
+  * `src/lib/domain-engine/meeting-service.ts` (1188 lines) — `MeetingVerificationService.initiateMeeting` (pending + challenge + expiresAt), `beginHandshake` (pending→handshaking + adapter.exchangeChallenge), `beginMeasurement` (handshaking→measuring), `submitProof` (validates distanceM≤1, durationSec≥180, proofHash, signature; valid→verified→syncing→synced; invalid→failed with fraudFlags; idempotent on already-verified/failed), `detectFraud`, `syncMeeting`, `expireMeetings`, `getAuditLog`, `getProof`. Env-overridable `AppConfig` (`meetingMinDistanceM`, `meetingMinDurationSec`, `meetingProofTtlHours`) + `MEETING_PROOF_SECRET`.
+  * `src/lib/audit.ts` — `auditLog` (best-effort, never throws, optional tx + relations), `withAudit`, `listAuditLogs`.
+  * `src/lib/config/demo.ts` — `DEMO_ENVIRONMENT` flag (defaults true).
+  * `seed/index.ts` — demo seed structure (21 users, DEMO_PASSWORD='demo1234', per-role accounts).
+
+- Installed dev dependencies: `vitest@4.1.10` + `@vitest/coverage-v8@4.1.10` via `bun add -d vitest @vitest/coverage-v8`.
+
+- Created `vitest.config.ts` at the repo root:
+  * `resolve.alias`: `@` → `./src` (matches `tsconfig.json` paths).
+  * `test.globals: true` — `describe`/`it`/`expect`/`beforeEach`/`beforeAll`/`afterAll` available without imports.
+  * `test.environment: 'node'` — server-side tests, no DOM.
+  * `test.setupFiles: ['./tests/set-env.ts', './tests/setup.ts']` — ORDER MATTERS: `set-env.ts` runs first to set `DATABASE_URL` before `@/lib/db` is imported (see "Critical env-var fix" below).
+  * `test.globalSetup: ['./tests/global-setup.ts']` — runs once before all test files to push the Prisma schema to the test DB.
+  * `test.pool: 'forks'` — isolates each test file in its own subprocess (Prisma client per file).
+  * `test.testTimeout: 30000` — 30s per test (wallet operations have 50-150ms mock latency × multiple phases).
+
+- Created `tests/set-env.ts` — env-var bootstrap with NO `@/lib/*` imports:
+  * Sets `DATABASE_URL=file:./db/test.db` (separate from dev `db/custom.db`).
+  * Sets `NEXTAUTH_SECRET`, `NEXTAUTH_URL`, `DEMO_ENVIRONMENT=true`.
+  * Sets `MEETING_MIN_DISTANCE_M=1`, `MEETING_MIN_DURATION_SEC=180`, `MEETING_PROOF_TTL_HOURS=24`, `MEETING_PROOF_SECRET=test-meeting-proof-secret` (the meeting-service reads these env vars with code defaults of 5m/60s — the spec requires 1m/180s).
+  * **Critical env-var fix**: ES module imports are hoisted to the top of each file. If `process.env.DATABASE_URL = '...'` is written in the same file as `import { db } from '@/lib/db'`, the import (and PrismaClient construction) runs BEFORE the env assignment — PrismaClient binds to the `.env` DATABASE_URL (the dev `custom.db`) and every test pollutes dev data. By keeping env-setting in a separate file listed FIRST in `setupFiles`, vitest evaluates it before `setup.ts` imports `@/lib/db`. Verified the fix: after re-running tests, `custom.db` has 0 test users (was 4 before the fix).
+
+- Created `tests/global-setup.ts` — runs once before all test files:
+  * Deletes `db/test.db` (+ WAL/SHM/journal sidecars) to ensure a clean slate.
+  * Runs `bunx prisma db push --skip-generate --accept-data-loss` with `DATABASE_URL=file:./db/test.db` to create the schema.
+
+- Created `tests/setup.ts` — per-file setup:
+  * Imports `db` from `@/lib/db` (AFTER `set-env.ts` has set the env vars).
+  * `await db.$connect()` — surfaces schema/file issues early.
+  * `beforeAll`: `cleanDb()` + `seedTestData()` — each test file starts from a clean minimal state.
+  * `afterAll`: `db.$disconnect()`.
+  * Re-exports `testDb`, `cleanDb`, `seedTestData`, `loginAs`, `TEST_USER_PASSWORD`, `SeedResult`.
+
+- Created `tests/helpers/seed.ts`:
+  * `seedTestData()` — idempotent (upserts): calls `seedPermissions()` + `invalidatePermissionCache()`; upserts `AppConfig` singleton (10/60/15/15 fee split, mock provider, 1m/180s meeting thresholds, rating→payout map 1★=40%…5★=80%); creates 4 users (`test-super-admin` SUPER_ADMIN, `test-admin` ADMIN, `test-verified-user` VERIFIED_USER, `test-regular-user` USER) with `hashPassword(TEST_USER_PASSWORD)`; creates 1 profile owned by admin (monthlyPrice=100, yearlyPrice=1000). Returns `{ superAdminId, adminId, verifiedUserId, regularUserId, profileId, appConfigId }`.
+  * `cleanDb()` — `PRAGMA foreign_keys=OFF` then `DELETE FROM "<table>"` for all 54 tables in dependency order (events/audit/saga/idempotency → verification → meetings → ratings → comms → swaps/lotteries → wallet/payments → partnership domain → notifications → admin/config → auth), then `PRAGMA foreign_keys=ON`. AppConfig is NOT preserved (re-created by `seedTestData`). Each `DELETE` is wrapped in try/catch to ignore missing tables on a fresh DB.
+  * `loginAs(userId, role, status)` — returns a mock `CurrentUser`-shaped object for testing auth-gated logic without going through NextAuth.
+
+- Created 6 test files (81 tests total):
+
+  **`tests/auth.test.ts` (18 tests)**:
+  * Password hashing: scrypt format, non-deterministic salt.
+  * Login flow: success (verifyPassword accepts correct password), failure (wrong password→false), non-existent email (throws), suspended account (throws), locked account (throws).
+  * Permissions: ADMIN has `admin.config.edit`, USER doesn't; SUPER_ADMIN has all 35 permissions; USER has subset (no `admin.*`); `userHasPermission` returns false for inactive users; `roleHasPermission` returns false for unknown keys.
+  * Session tokens: `newIdempotencyKey` generates 100 unique tokens; prefix namespace; persisted session tokens are unique.
+  * Cache invalidation: promoting USER→ADMIN is reflected after `invalidatePermissionCache()`.
+
+  **`tests/partnerships.test.ts` (13 tests)**:
+  * Application creation: draft→submitted, `submittedAt` set, `ApplicationSubmitted` outbox event emitted.
+  * Acceptance: `activatePartnership` creates active partnership + MonthlyCycle, application state=accepted.
+  * Rejection: state=rejected, no partnership, `ApplicationRejected` outbox event.
+  * Counter offer: submitted→negotiating→activatePartnership→active (slots=2, pricePerCycle=90); CounterOffer row persisted.
+  * Slot allocation: `awardedSlots=2 < slotsRequested=5` → partnership.slots=2; awardedSlots persisted via `advanceApplication` accept.
+  * Exclusive application: `exclusiveAll=true` preserved through submit + accept.
+  * State machine: `InvalidTransitionError` on submit-from-submitted, accept-from-rejected, negotiate-from-draft, accept-with-awardedSlots=0, accept-with-pricePerCycle=0; `NotFoundError` on non-existent id; `applicationMachine.canTransition` reports legal events.
+
+  **`tests/payments.test.ts` (14 tests)**:
+  * Deposit: creates PaymentIntent + DepositIntent + LedgerEntry; balance increases by deposit amount.
+  * Deposit idempotency: same key returns cached result (no double-credit); reusing key for different operation throws `IdempotencyConflictError`.
+  * Withdrawal: debits balance; insufficient funds throws `InsufficientFundsError`; idempotent.
+  * Transfer: moves funds sender→recipient; transfer-to-self rejected; insufficient funds throws.
+  * Ledger auditability: every operation creates a LedgerEntry with numeric `balanceAfter`; first deposit ledger has `balanceAfter=200`.
+  * Webhook duplicates: same event processed twice → 1 row, no double-create; bad signature throws `WebhookVerificationError`; two distinct events → 2 rows.
+
+  **`tests/subscriptions.test.ts` (11 tests)**:
+  * Monthly cycle creation: `activatePartnership` creates ≥1 MonthlyCycle (cycleNumber=1).
+  * Yearly cycle creation: 12 cycles, cycleNumber 1-12.
+  * Payout distribution: gross=100, platformFee=10, upkeep=60, reserve=15, escrow=15 (sum=100); holder debited 100; owner locked=90 (upkeep+reserve+escrow); treasury balance=10.
+  * Rating-based payout: 1★→40% (released=24 of 60 upkeep), 5★→80% (released=48); 3.5★→65% (released=39) via interpolation.
+  * Cycle processing: `processCycle` idempotent (re-run on `paid` cycle is no-op); non-existent id throws.
+  * Insufficient funds: holder with 0 funds → cycle `failed`, partnership `suspended`, `MonthlyPaymentFailed` + `PartnershipSuspended` outbox events; renewal with insufficient balance throws `InsufficientFundsForRenewalError`.
+  * `getSchedule`: returns all 12 cycles with distribution breakdown matching AppConfig percentages.
+
+  **`tests/meetings.test.ts` (11 tests)**:
+  * Meeting creation: `initiateMeeting` creates pending meeting with challenge + expiresAt; rejects initiatorId===receiverId.
+  * Verification happy path: valid proof (distance=0.5m, duration=200s, correct proofHash + signature) → measuring→verified→syncing→synced; meeting fields persisted (distanceM, durationSec, verifiedAt, syncedAt).
+  * Fraud rejection: distance>1m→failed (`distance_exceeded` flag); duration<180s→failed (`duration_too_short`); invalid signature→failed (`signature_invalid`); proofHash mismatch→failed (`proof_hash_mismatch`).
+  * Idempotent submission: same proof twice → no duplicate `verified` audit rows, no duplicate meeting; re-submitting failed proof returns existing failed state (1 `fraud_detected` row).
+  * Audit log: `created` on initiate; `handshake` + `proximity_ok` + `verified` + `sync_started` + `sync_completed` on full flow.
+
+  **`tests/admin.test.ts` (12 tests)**:
+  * Permission enforcement: non-admin can't access `admin.config.edit` (403); admin can; super-admin has all `admin.*`; `roleHasPermission` checks FINANCE/MODERATOR/SUPPORT grants.
+  * Audit log: every admin action creates an AuditLog entry (action, actorId, before/after JSON, outcome=success); relations create AuditLogRelation rows; failure outcome recorded with reason.
+  * Config update: admin updates AppConfig (platformFeePct 10→12, blockchain→Ethereum) inside a transaction with auditLog; changes persisted; audit row recorded; non-admin blocked at permission layer (AppConfig unchanged).
+  * User suspension: admin suspends user (status active→suspended) with auditLog; `userHasPermission` returns false for suspended users (even with granted permission); non-admin can't suspend (403); admin can re-activate (suspended→active restores permissions).
+
+- Added scripts to `package.json`:
+  ```json
+  "test": "vitest run",
+  "test:watch": "vitest",
+  "test:coverage": "vitest run --coverage"
+  ```
+
+- **Critical env-var fix** (discovered during first test run): The initial test run wrote test data to `db/custom.db` (the DEV database) because ES module import hoisting caused `@/lib/db` to be imported (and PrismaClient constructed with the `.env` DATABASE_URL) BEFORE `process.env.DATABASE_URL = 'file:./db/test.db'` ran. Fixed by splitting env-setting into `tests/set-env.ts` (listed FIRST in `setupFiles`, no `@/lib/*` imports). After the fix, verified `custom.db` has 0 test users. Also cleaned up the polluted `custom.db` by deleting it, re-pushing the schema, and re-seeding via `bun run db:seed` (21 demo users restored).
+
+- **Partnership test fix**: Initial partnership tests failed because `activatePartnership` calls `processCycle` which transfers the gross amount from holder→owner. The holder had no funds → `InsufficientFundsError` → cycle `failed` → partnership `suspended`. Fixed by funding the holder (10,000 tUSD deposit) in `createSubmittedApplication` before calling `activatePartnership`.
+
+- **Audit log actorId FK fix**: Initial admin test used `actorId: 'test-finance'` which doesn't exist as a User row → FK violation on `AuditLog.actorId` → `auditLog` silently swallowed the error (best-effort, never throws) → no row created → `findFirstOrThrow` failed. Fixed by using `actorId: 'test-admin'` (a valid seeded user). Also fixed `actorId: 'x'` in partnership state-machine tests (which caused FK violations on `OutboxEvent.actorId` during `emitApplicationEvent`) by using valid seeded user IDs.
+
+Verification:
+- `cd /home/z/my-project && npx vitest run 2>&1 | tail -40` → **Test Files 6 passed (6) | Tests 81 passed (81) | Duration 45s**.
+- `cd /home/z/my-project && bun run lint 2>&1 | tail -10` → **EXIT=0** (0 errors, 0 warnings).
+- `custom.db` (dev DB) verified clean: 21 demo users, 0 test users after test run.
+- `prisma/db/test.db` (test DB) has all test data, isolated from dev.
+
+Stage Summary:
+- Artifacts (all server-side, no DOM, no test code in src/):
+  * `vitest.config.ts` — Vitest config with `@` alias, node env, globals, forks pool, 30s timeout, globalSetup + setupFiles.
+  * `tests/set-env.ts` — env-var bootstrap (DATABASE_URL=file:./db/test.db, NEXTAUTH_SECRET, DEMO_ENVIRONMENT, MEETING_MIN_DISTANCE_M=1, MEETING_MIN_DURATION_SEC=180, MEETING_PROOF_SECRET). NO @/lib/* imports — MUST be first setupFile.
+  * `tests/global-setup.ts` — one-shot schema push to test DB (deletes test.db, runs `prisma db push`).
+  * `tests/setup.ts` — per-file: connect, beforeAll(cleanDb+seedTestData), afterAll(disconnect). Re-exports testDb, seedTestData, cleanDb, loginAs.
+  * `tests/helpers/seed.ts` — `seedTestData()` (AppConfig + permissions + 4 users + 1 profile), `cleanDb()` (delete all 54 tables in dependency order), `loginAs()` (mock session), `TEST_USER_PASSWORD`.
+  * `tests/auth.test.ts` — 18 tests (password hashing, login flow, permissions, role hierarchy, session tokens, cache invalidation).
+  * `tests/partnerships.test.ts` — 13 tests (application lifecycle, counter offer, slot allocation, exclusive flag, state machine illegal transitions).
+  * `tests/payments.test.ts` — 14 tests (deposit/withdraw/transfer, idempotency, ledger auditability, webhook duplicate handling).
+  * `tests/subscriptions.test.ts` — 11 tests (cycle creation monthly/yearly, payout distribution, rating-based payout reduction, cycle processing, insufficient funds).
+  * `tests/meetings.test.ts` — 11 tests (meeting creation, verification happy path, fraud rejection by distance/duration/signature/proofHash, idempotent submission, audit log).
+  * `tests/admin.test.ts` — 12 tests (permission enforcement, audit log creation, config update, user suspension).
+  * `package.json` — added `test`, `test:watch`, `test:coverage` scripts.
+- Test isolation: each test file runs in its own fork (subprocess) with its own PrismaClient; `beforeAll` cleans + reseeds the test DB; tests never touch `db/custom.db` (the dev DB).
+- Coverage: 81 tests across 6 files covering auth, partnerships, payments, subscriptions, meetings, admin — the 6 core domains of the Coterie platform.
+- Lint: 0 errors, 0 warnings. Dev server healthy (`GET / 200`).

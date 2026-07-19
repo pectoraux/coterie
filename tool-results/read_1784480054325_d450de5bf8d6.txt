@@ -1,0 +1,1516 @@
+     1→'use client'
+     2→
+     3→import { useEffect, useState, useCallback, useMemo } from 'react'
+     4→import { useApp, api } from '@/lib/store'
+     5→import { DesktopHeader } from '@/components/app-shell'
+     6→import { Card } from '@/components/ui/card'
+     7→import { Button } from '@/components/ui/button'
+     8→import { Badge } from '@/components/ui/badge'
+     9→import { Input } from '@/components/ui/input'
+    10→import { Label } from '@/components/ui/label'
+    11→import { Skeleton } from '@/components/ui/skeleton'
+    12→import { Switch } from '@/components/ui/switch'
+    13→import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+    14→import {
+    15→  Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
+    16→} from '@/components/ui/table'
+    17→import {
+    18→  Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
+    19→} from '@/components/ui/select'
+    20→import { toast } from 'sonner'
+    21→import { fmtMoney, timeAgo } from '@/lib/domain'
+    22→import { cn } from '@/lib/utils'
+    23→import {
+    24→  ShieldCheck, Users, FileText, Handshake, Wallet, BadgeCheck, Radar,
+    25→  Ticket, SlidersHorizontal, ScrollText, ShieldX, Search, Ban, RotateCcw,
+    26→  Check, X, Trophy, Loader2, Flag, AlertCircle, ArrowUp,
+    27→} from 'lucide-react'
+    28→import type { AppConfig } from '@/lib/types'
+    29→import type { Role } from '@prisma/client'
+    30→
+    31→// ─────────────────────────────────────────────────────────────────────────────
+    32→// Types
+    33→// ─────────────────────────────────────────────────────────────────────────────
+    34→
+    35→interface Overview {
+    36→  kpis: {
+    37→    totalUsers: number
+    38→    activePartnerships: number
+    39→    monthlyVolume: number
+    40→    pendingWithdrawals: number
+    41→    pendingVerifications: number
+    42→    openApplications: number
+    43→  }
+    44→  audit: AuditRow[]
+    45→}
+    46→
+    47→interface AuditRow {
+    48→  id: string
+    49→  actorId: string | null
+    50→  action: string
+    51→  entityType: string
+    52→  entityId: string
+    53→  outcome: string
+    54→  reason: string | null
+    55→  ip: string | null
+    56→  createdAt: string
+    57→}
+    58→
+    59→interface UserRow {
+    60→  id: string
+    61→  name: string
+    62→  email: string
+    63→  handle: string
+    64→  role: Role
+    65→  status: string
+    66→  avatarUrl: string | null
+    67→  isOnboarded: boolean
+    68→  twinBalance: number
+    69→  createdAt: string
+    70→  lastLoginAt: string | null
+    71→}
+    72→
+    73→interface WithdrawalRow {
+    74→  id: string
+    75→  userId: string
+    76→  amount: number
+    77→  currency: string
+    78→  status: string
+    79→  fiatMethod: string | null
+    80→  createdAt: string
+    81→  user: { id: string; name: string; email: string; handle: string }
+    82→  withdrawal: {
+    83→    id: string
+    84→    tokenAmount: number
+    85→    fiatCurrency: string
+    86→    fiatMethod: string
+    87→    walletId: string
+    88→    providerPayoutId: string | null
+    89→  } | null
+    90→}
+    91→
+    92→interface VerificationRow {
+    93→  id: string
+    94→  category: string
+    95→  state: string
+    96→  cost: number
+    97→  provider: string | null
+    98→  createdAt: string
+    99→  expiresAt: string | null
+   100→  user: { id: string; name: string; email: string; handle: string; avatarUrl: string | null }
+   101→  agent: { id: string; name: string; email: string } | null
+   102→}
+   103→
+   104→interface FeatureFlagRow {
+   105→  id: string
+   106→  key: string
+   107→  description: string | null
+   108→  enabled: boolean
+   109→  rolloutPct: number
+   110→  updatedAt: string
+   111→}
+   112→
+   113→interface AdminLottery {
+   114→  id: string
+   115→  creatorId: string
+   116→  creator: { id: string; name: string; avatarUrl: string | null }
+   117→  targetProfileId: string | null
+   118→  targetProfile: { id: string; tagline: string; owner: { name: string; avatarUrl: string | null } } | null
+   119→  title: string
+   120→  description: string
+   121→  ticketPrice: number
+   122→  maxTickets: number
+   123→  ticketsSold: number
+   124→  targetDuration: string
+   125→  targetSlots: number
+   126→  status: 'open' | 'drawing' | 'completed'
+   127→  drawAt: string
+   128→  winnerId: string | null
+   129→  myTickets: number
+   130→  createdAt: string
+   131→}
+   132→
+   133→interface AdminApplication {
+   134→  id: string
+   135→  profileId: string
+   136→  applicantId: string
+   137→  state: string
+   138→  duration: string
+   139→  slotsRequested: number
+   140→  exclusiveAll: boolean
+   141→  offeredPrice: number | null
+   142→  awardedSlots: number | null
+   143→  createdAt: string
+   144→  decidedAt: string | null
+   145→  expiresAt: string | null
+   146→  profile: { id: string; tagline: string; ownerId: string; ownerName: string } | null
+   147→  applicant: { id: string; name: string; email: string; handle: string; avatarUrl: string | null }
+   148→}
+   149→
+   150→interface AdminPartnership {
+   151→  id: string
+   152→  profileId: string
+   153→  profile: { id: string; tagline: string } | null
+   154→  ownerId: string
+   155→  owner: { id: string; name: string; handle: string }
+   156→  holderId: string
+   157→  holder: { id: string; name: string; handle: string }
+   158→  state: string
+   159→  duration: string
+   160→  slots: number
+   161→  pricePerCycle: number
+   162→  active: boolean
+   163→  startDate: string
+   164→  endDate: string
+   165→  meetingsThisMonth: number
+   166→  ratingGiven: number | null
+   167→  createdAt: string
+   168→}
+   169→
+   170→interface AdminWallet {
+   171→  id: string
+   172→  userId: string
+   173→  user: { id: string; name: string; email: string; handle: string; avatarUrl: string | null }
+   174→  currency: string
+   175→  balance: number
+   176→  lockedBalance: number
+   177→  providerWalletId: string | null
+   178→  providerAddress: string | null
+   179→  createdAt: string
+   180→  updatedAt: string
+   181→}
+   182→
+   183→interface AdminMeeting {
+   184→  id: string
+   185→  partnershipId: string | null
+   186→  initiatorId: string
+   187→  initiator: { id: string; name: string; handle: string; avatarUrl: string | null }
+   188→  receiverId: string
+   189→  receiver: { id: string; name: string; handle: string; avatarUrl: string | null }
+   190→  state: string
+   191→  distanceM: number | null
+   192→  durationSec: number | null
+   193→  signature: string | null
+   194→  proofHash: string | null
+   195→  fraudFlags: string
+   196→  verifiedAt: string | null
+   197→  failureReason: string | null
+   198→  createdAt: string
+   199→}
+   200→
+   201→const ROLES: Role[] = [
+   202→  'GUEST', 'USER', 'VERIFIED_USER', 'MODERATOR',
+   203→  'VERIFICATION_AGENT', 'FINANCE', 'SUPPORT', 'ADMIN', 'SUPER_ADMIN',
+   204→]
+   205→
+   206→// ─────────────────────────────────────────────────────────────────────────────
+   207→// Helpers
+   208→// ─────────────────────────────────────────────────────────────────────────────
+   209→
+   210→function statusBadge(status: string): React.ReactNode {
+   211→  const tone: Record<string, string> = {
+   212→    active: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300',
+   213→    suspended: 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300',
+   214→    locked: 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300',
+   215→    deleted: 'border-muted-foreground/30 bg-muted/30 text-muted-foreground',
+   216→  }
+   217→  return (
+   218→    <Badge variant="outline" className={cn('text-[10px]', tone[status] || '')}>
+   219→      {status}
+   220→    </Badge>
+   221→  )
+   222→}
+   223→
+   224→function stateBadge(state: string): React.ReactNode {
+   225→  const tone: Record<string, string> = {
+   226→    active: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300',
+   227→    pending_activation: 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300',
+   228→    paused: 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300',
+   229→    suspended: 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300',
+   230→    expired: 'border-muted-foreground/30 bg-muted/30 text-muted-foreground',
+   231→    terminated: 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300',
+   232→    submitted: 'border-gold/40 bg-gold/10 text-gold-foreground dark:text-gold',
+   233→    accepted: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300',
+   234→    rejected: 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300',
+   235→    negotiating: 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300',
+   236→    verified: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300',
+   237→    failed: 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300',
+   238→    open: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300',
+   239→    completed: 'border-muted-foreground/30 bg-muted/30 text-muted-foreground',
+   240→    drawing: 'border-gold/40 bg-gold/10 text-gold-foreground dark:text-gold',
+   241→    requested: 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300',
+   242→    scheduled: 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300',
+   243→    in_progress: 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300',
+   244→  }
+   245→  return (
+   246→    <Badge variant="outline" className={cn('text-[10px]', tone[state] || '')}>
+   247→      {state}
+   248→    </Badge>
+   249→  )
+   250→}
+   251→
+   252→function roleBadge(role: string): React.ReactNode {
+   253→  const tone =
+   254→    ['SUPER_ADMIN', 'ADMIN'].includes(role)
+   255→      ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+   256→      : ['FINANCE', 'MODERATOR', 'SUPPORT', 'VERIFICATION_AGENT'].includes(role)
+   257→        ? 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+   258→        : role === 'VERIFIED_USER'
+   259→          ? 'border-gold/40 bg-gold/10 text-gold-foreground dark:text-gold'
+   260→          : 'border-border bg-muted/30 text-muted-foreground'
+   261→  return (
+   262→    <Badge variant="outline" className={cn('text-[9px]', tone)}>
+   263→      {role}
+   264→    </Badge>
+   265→  )
+   266→}
+   267→
+   268→// ─────────────────────────────────────────────────────────────────────────────
+   269→// Root AdminView
+   270→// ─────────────────────────────────────────────────────────────────────────────
+   271→
+   272→export function AdminView() {
+   273→  const { refreshKey } = useApp()
+   274→  const [overview, setOverview] = useState<Overview | null>(null)
+   275→  const [loading, setLoading] = useState(true)
+   276→  const [forbidden, setForbidden] = useState(false)
+   277→  const [tab, setTab] = useState('overview')
+   278→
+   279→  useEffect(() => {
+   280→    fetch('/api/admin/overview')
+   281→      .then(async (r) => {
+   282→        if (r.status === 403) {
+   283→          setForbidden(true)
+   284→          return null
+   285→        }
+   286→        if (!r.ok) {
+   287→          const err = await r.json().catch(() => ({}))
+   288→          throw new Error(err.error || 'Failed to load')
+   289→        }
+   290→        return r.json() as Promise<Overview>
+   291→      })
+   292→      .then((d) => { if (d) setOverview(d) })
+   293→      .catch(() => setForbidden(true))
+   294→      .finally(() => setLoading(false))
+   295→  }, [refreshKey])
+   296→
+   297→  if (loading) {
+   298→    return (
+   299→      <>
+   300→        <DesktopHeader title="Admin Portal" subtitle="Loading overview…" />
+   301→        <div className="max-w-7xl mx-auto px-4 md:px-6 lg:px-8 py-5 space-y-4">
+   302→          <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
+   303→            {Array.from({ length: 6 }).map((_, i) => (
+   304→              <Skeleton key={i} className="h-28 rounded-xl" />
+   305→            ))}
+   306→          </div>
+   307→        </div>
+   308→      </>
+   309→    )
+   310→  }
+   311→
+   312→  if (forbidden) {
+   313→    return (
+   314→      <>
+   315→        <DesktopHeader title="Admin Portal" subtitle="Access required" />
+   316→        <div className="max-w-md mx-auto px-4 py-16 text-center">
+   317→          <div className="mx-auto h-14 w-14 flex items-center justify-center rounded-full bg-rose-500/10 ring-1 ring-rose-500/30">
+   318→            <ShieldX className="h-7 w-7 text-rose-500" />
+   319→          </div>
+   320→          <h2 className="mt-4 text-lg font-semibold">You don&apos;t have access to the admin portal.</h2>
+   321→          <p className="mt-1 text-sm text-muted-foreground">
+   322→            Your role does not have the required permissions. Contact a super-admin if you believe this is an error.
+   323→          </p>
+   324→        </div>
+   325→      </>
+   326→    )
+   327→  }
+   328→
+   329→  return (
+   330→    <>
+   331→      <DesktopHeader
+   332→        title="Admin Portal"
+   333→        subtitle="Manage users, payments, verifications, lotteries & platform config"
+   334→      />
+   335→      <div className="max-w-7xl mx-auto px-4 md:px-6 lg:px-8 py-5">
+   336→        <Tabs value={tab} onValueChange={setTab}>
+   337→          <TabsList className="mb-4 flex h-auto flex-wrap gap-1 bg-muted/40 p-1">
+   338→            <TabsTrigger value="overview" className="text-xs"><ShieldCheck className="h-3.5 w-3.5 mr-1.5" />Overview</TabsTrigger>
+   339→            <TabsTrigger value="users" className="text-xs"><Users className="h-3.5 w-3.5 mr-1.5" />Users</TabsTrigger>
+   340→            <TabsTrigger value="applications" className="text-xs"><FileText className="h-3.5 w-3.5 mr-1.5" />Applications</TabsTrigger>
+   341→            <TabsTrigger value="partnerships" className="text-xs"><Handshake className="h-3.5 w-3.5 mr-1.5" />Partnerships</TabsTrigger>
+   342→            <TabsTrigger value="wallets" className="text-xs"><Wallet className="h-3.5 w-3.5 mr-1.5" />Wallets</TabsTrigger>
+   343→            <TabsTrigger value="verifications" className="text-xs"><BadgeCheck className="h-3.5 w-3.5 mr-1.5" />Verifications</TabsTrigger>
+   344→            <TabsTrigger value="meetings" className="text-xs"><Radar className="h-3.5 w-3.5 mr-1.5" />Meetings</TabsTrigger>
+   345→            <TabsTrigger value="lotteries" className="text-xs"><Ticket className="h-3.5 w-3.5 mr-1.5" />Lotteries</TabsTrigger>
+   346→            <TabsTrigger value="config" className="text-xs"><SlidersHorizontal className="h-3.5 w-3.5 mr-1.5" />Config</TabsTrigger>
+   347→            <TabsTrigger value="audit" className="text-xs"><ScrollText className="h-3.5 w-3.5 mr-1.5" />Audit Log</TabsTrigger>
+   348→          </TabsList>
+   349→
+   350→          <TabsContent value="overview">
+   351→            <OverviewTab overview={overview} />
+   352→          </TabsContent>
+   353→          <TabsContent value="users">
+   354→            <UsersTab />
+   355→          </TabsContent>
+   356→          <TabsContent value="applications">
+   357→            <ApplicationsTab />
+   358→          </TabsContent>
+   359→          <TabsContent value="partnerships">
+   360→            <PartnershipsTab />
+   361→          </TabsContent>
+   362→          <TabsContent value="wallets">
+   363→            <WalletsTab />
+   364→          </TabsContent>
+   365→          <TabsContent value="verifications">
+   366→            <VerificationsTab />
+   367→          </TabsContent>
+   368→          <TabsContent value="meetings">
+   369→            <MeetingsTab />
+   370→          </TabsContent>
+   371→          <TabsContent value="lotteries">
+   372→            <LotteriesTab />
+   373→          </TabsContent>
+   374→          <TabsContent value="config">
+   375→            <ConfigTab />
+   376→          </TabsContent>
+   377→          <TabsContent value="audit">
+   378→            <AuditTab />
+   379→          </TabsContent>
+   380→        </Tabs>
+   381→      </div>
+   382→    </>
+   383→  )
+   384→}
+   385→
+   386→// ─────────────────────────────────────────────────────────────────────────────
+   387→// Overview
+   388→// ─────────────────────────────────────────────────────────────────────────────
+   389→
+   390→function OverviewTab({ overview }: { overview: Overview | null }) {
+   391→  if (!overview) return <Skeleton className="h-64 rounded-xl" />
+   392→  const k = overview.kpis
+   393→  const cards = [
+   394→    { label: 'Total users', value: k.totalUsers.toLocaleString(), icon: Users, tone: 'text-emerald-500' },
+   395→    { label: 'Active partnerships', value: k.activePartnerships.toLocaleString(), icon: Handshake, tone: 'text-emerald-500' },
+   396→    { label: '30d volume', value: fmtMoney(k.monthlyVolume), icon: Wallet, tone: 'text-gold' },
+   397→    { label: 'Pending withdrawals', value: k.pendingWithdrawals.toLocaleString(), icon: ArrowUp, tone: k.pendingWithdrawals > 0 ? 'text-amber-500' : 'text-muted-foreground' },
+   398→    { label: 'Pending verifications', value: k.pendingVerifications.toLocaleString(), icon: BadgeCheck, tone: k.pendingVerifications > 0 ? 'text-amber-500' : 'text-muted-foreground' },
+   399→    { label: 'Open applications', value: k.openApplications.toLocaleString(), icon: FileText, tone: k.openApplications > 0 ? 'text-amber-500' : 'text-muted-foreground' },
+   400→  ]
+   401→  return (
+   402→    <div className="space-y-5">
+   403→      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+   404→        {cards.map((c) => (
+   405→          <Card key={c.label} className="p-4">
+   406→            <c.icon className={cn('h-4 w-4 mb-2', c.tone)} />
+   407→            <div className="text-2xl font-semibold tracking-tight">{c.value}</div>
+   408→            <div className="text-[11px] text-muted-foreground mt-0.5">{c.label}</div>
+   409→          </Card>
+   410→        ))}
+   411→      </div>
+   412→
+   413→      <Card className="p-5">
+   414→        <div className="flex items-center gap-2 mb-3">
+   415→          <ScrollText className="h-4 w-4 text-emerald-500" />
+   416→          <h3 className="text-sm font-semibold">Recent activity</h3>
+   417→          <Badge variant="secondary" className="ml-auto text-[10px]">last 20</Badge>
+   418→        </div>
+   419→        {overview.audit.length === 0 ? (
+   420→          <div className="text-xs text-muted-foreground text-center py-6">No recent activity.</div>
+   421→        ) : (
+   422→          <div className="space-y-1.5 max-h-96 overflow-y-auto pr-1 -mr-1">
+   423→            {overview.audit.map((r) => (
+   424→              <div key={r.id} className="flex items-center gap-3 rounded-lg border border-border bg-card/40 px-3 py-2">
+   425→                <div className="flex h-7 w-7 items-center justify-center rounded-md bg-muted/50 shrink-0">
+   426→                  <ActivityIcon action={r.action} />
+   427→                </div>
+   428→                <div className="min-w-0 flex-1">
+   429→                  <div className="flex items-center gap-2 text-xs">
+   430→                    <span className="font-medium text-foreground truncate">{r.action}</span>
+   431→                    {r.outcome !== 'success' && (
+   432→                      <Badge variant="outline" className="text-[9px] border-rose-500/40 text-rose-700 dark:text-rose-300">
+   433→                        {r.outcome}
+   434→                      </Badge>
+   435→                    )}
+   436→                  </div>
+   437→                  <div className="text-[10px] text-muted-foreground truncate">
+   438→                    {r.entityType} · {r.entityId.slice(0, 12)} · {r.actorId ? r.actorId.slice(0, 8) : 'system'}
+   439→                  </div>
+   440→                </div>
+   441→                <div className="text-[10px] text-muted-foreground shrink-0">{timeAgo(r.createdAt)}</div>
+   442→              </div>
+   443→            ))}
+   444→          </div>
+   445→        )}
+   446→      </Card>
+   447→    </div>
+   448→  )
+   449→}
+   450→
+   451→function ActivityIcon({ action }: { action: string }) {
+   452→  if (action.startsWith('user.suspend')) return <Ban className="h-3.5 w-3.5 text-rose-500" />
+   453→  if (action.startsWith('user.reactivate')) return <RotateCcw className="h-3.5 w-3.5 text-emerald-500" />
+   454→  if (action.startsWith('user.role')) return <ShieldCheck className="h-3.5 w-3.5 text-gold" />
+   455→  if (action.startsWith('wallet.withdraw')) return <Wallet className="h-3.5 w-3.5 text-emerald-500" />
+   456→  if (action.startsWith('lottery.draw')) return <Trophy className="h-3.5 w-3.5 text-gold" />
+   457→  if (action.startsWith('featureflag')) return <Flag className="h-3.5 w-3.5 text-amber-500" />
+   458→  return <ShieldCheck className="h-3.5 w-3.5 text-muted-foreground" />
+   459→}
+   460→
+   461→// ArrowUp icon imported above with other lucide-react icons.
+   462→
+   463→// ─────────────────────────────────────────────────────────────────────────────
+   464→// Users
+   465→// ─────────────────────────────────────────────────────────────────────────────
+   466→
+   467→function UsersTab() {
+   468→  const { bumpRefresh } = useApp()
+   469→  const [items, setItems] = useState<UserRow[]>([])
+   470→  const [loading, setLoading] = useState(true)
+   471→  const [q, setQ] = useState('')
+   472→  const [role, setRole] = useState<string>('all')
+   473→  const [status, setStatus] = useState<string>('all')
+   474→  const [busyId, setBusyId] = useState<string | null>(null)
+   475→
+   476→  const load = useCallback(async () => {
+   477→    setLoading(true)
+   478→    const params = new URLSearchParams()
+   479→    if (q) params.set('q', q)
+   480→    if (role !== 'all') params.set('role', role)
+   481→    if (status !== 'all') params.set('status', status)
+   482→    params.set('limit', '100')
+   483→    try {
+   484→      const d = await api<{ items: UserRow[] }>(`/api/admin/users?${params.toString()}`)
+   485→      setItems(d.items)
+   486→    } catch (e) {
+   487→      toast.error((e as Error).message)
+   488→    } finally {
+   489→      setLoading(false)
+   490→    }
+   491→  }, [q, role, status])
+   492→
+   493→  useEffect(() => { void load() }, [load])
+   494→
+   495→  const act = async (id: string, action: 'suspend' | 'reactivate' | 'change-role', newRole?: Role) => {
+   496→    setBusyId(id)
+   497→    try {
+   498→      await api('/api/admin/users', {
+   499→        method: 'PATCH',
+   500→        body: JSON.stringify({ id, action, role: newRole }),
+   501→      })
+   502→      toast.success(`User ${action === 'suspend' ? 'suspended' : action === 'reactivate' ? 'reactivated' : 'role updated'}`)
+   503→      bumpRefresh()
+   504→      void load()
+   505→    } catch (e) {
+   506→      toast.error((e as Error).message)
+   507→    } finally {
+   508→      setBusyId(null)
+   509→    }
+   510→  }
+   511→
+   512→  return (
+   513→    <Card className="p-4">
+   514→      <div className="flex flex-col sm:flex-row gap-2 mb-4">
+   515→        <div className="relative flex-1">
+   516→          <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
+   517→          <Input
+   518→            placeholder="Search by name, email, handle…"
+   519→            value={q}
+   520→            onChange={(e) => setQ(e.target.value)}
+   521→            className="pl-9"
+   522→          />
+   523→        </div>
+   524→        <Select value={role} onValueChange={setRole}>
+   525→          <SelectTrigger className="w-full sm:w-44"><SelectValue placeholder="Role" /></SelectTrigger>
+   526→          <SelectContent>
+   527→            <SelectItem value="all">All roles</SelectItem>
+   528→            {ROLES.map((r) => <SelectItem key={r} value={r}>{r}</SelectItem>)}
+   529→          </SelectContent>
+   530→        </Select>
+   531→        <Select value={status} onValueChange={setStatus}>
+   532→          <SelectTrigger className="w-full sm:w-40"><SelectValue placeholder="Status" /></SelectTrigger>
+   533→          <SelectContent>
+   534→            <SelectItem value="all">All status</SelectItem>
+   535→            <SelectItem value="active">Active</SelectItem>
+   536→            <SelectItem value="suspended">Suspended</SelectItem>
+   537→            <SelectItem value="locked">Locked</SelectItem>
+   538→          </SelectContent>
+   539→        </Select>
+   540→      </div>
+   541→
+   542→      <div className="rounded-lg border border-border overflow-hidden">
+   543→        <Table>
+   544→          <TableHeader>
+   545→            <TableRow>
+   546→              <TableHead className="text-xs">User</TableHead>
+   547→              <TableHead className="text-xs">Role</TableHead>
+   548→              <TableHead className="text-xs">Status</TableHead>
+   549→              <TableHead className="text-xs hidden md:table-cell">Balance</TableHead>
+   550→              <TableHead className="text-xs hidden md:table-cell">Joined</TableHead>
+   551→              <TableHead className="text-xs text-right">Actions</TableHead>
+   552→            </TableRow>
+   553→          </TableHeader>
+   554→          <TableBody>
+   555→            {loading ? (
+   556→              Array.from({ length: 6 }).map((_, i) => (
+   557→                <TableRow key={i}>
+   558→                  <TableCell colSpan={6}><Skeleton className="h-8 w-full" /></TableCell>
+   559→                </TableRow>
+   560→              ))
+   561→            ) : items.length === 0 ? (
+   562→              <TableRow>
+   563→                <TableCell colSpan={6} className="text-center text-xs text-muted-foreground py-8">
+   564→                  No users match your filters.
+   565→                </TableCell>
+   566→              </TableRow>
+   567→            ) : (
+   568→              items.map((u) => (
+   569→                <TableRow key={u.id}>
+   570→                  <TableCell>
+   571→                    <div className="flex flex-col">
+   572→                      <span className="text-sm font-medium">{u.name}</span>
+   573→                      <span className="text-[11px] text-muted-foreground">{u.email} · @{u.handle}</span>
+   574→                    </div>
+   575→                  </TableCell>
+   576→                  <TableCell>
+   577→                    <Select
+   578→                      value={u.role}
+   579→                      onValueChange={(v) => act(u.id, 'change-role', v as Role)}
+   580→                      disabled={busyId === u.id}
+   581→                    >
+   582→                      <SelectTrigger className="h-8 w-36 text-[11px]">{u.role}</SelectTrigger>
+   583→                      <SelectContent>
+   584→                        {ROLES.map((r) => <SelectItem key={r} value={r}>{r}</SelectItem>)}
+   585→                      </SelectContent>
+   586→                    </Select>
+   587→                  </TableCell>
+   588→                  <TableCell>{statusBadge(u.status)}</TableCell>
+   589→                  <TableCell className="hidden md:table-cell text-xs font-mono">
+   590→                    {fmtMoney(u.twinBalance)}
+   591→                  </TableCell>
+   592→                  <TableCell className="hidden md:table-cell text-xs text-muted-foreground">
+   593→                    {timeAgo(u.createdAt)}
+   594→                  </TableCell>
+   595→                  <TableCell className="text-right">
+   596→                    <div className="inline-flex gap-1">
+   597→                      {u.status === 'suspended' || u.status === 'locked' ? (
+   598→                        <Button
+   599→                          size="sm" variant="outline"
+   600→                          disabled={busyId === u.id}
+   601→                          onClick={() => act(u.id, 'reactivate')}
+   602→                          className="h-7 text-[11px]"
+   603→                        >
+   604→                          <RotateCcw className="h-3 w-3" /> Reactivate
+   605→                        </Button>
+   606→                      ) : (
+   607→                        <Button
+   608→                          size="sm" variant="outline"
+   609→                          disabled={busyId === u.id}
+   610→                          onClick={() => act(u.id, 'suspend')}
+   611→                          className="h-7 text-[11px] border-rose-500/30 text-rose-700 dark:text-rose-300 hover:bg-rose-500/10"
+   612→                        >
+   613→                          {busyId === u.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <Ban className="h-3 w-3" />}
+   614→                          Suspend
+   615→                        </Button>
+   616→                      )}
+   617→                    </div>
+   618→                  </TableCell>
+   619→                </TableRow>
+   620→              ))
+   621→            )}
+   622→          </TableBody>
+   623→        </Table>
+   624→      </div>
+   625→    </Card>
+   626→  )
+   627→}
+   628→
+   629→// ─────────────────────────────────────────────────────────────────────────────
+   630→// Applications
+   631→// ─────────────────────────────────────────────────────────────────────────────
+   632→
+   633→function ApplicationsTab() {
+   634→  const [items, setItems] = useState<AdminApplication[]>([])
+   635→  const [loading, setLoading] = useState(true)
+   636→
+   637→  useEffect(() => {
+   638→    api<{ items: AdminApplication[] }>('/api/admin/applications')
+   639→      .then((d) => setItems(d.items))
+   640→      .catch((e) => toast.error((e as Error).message))
+   641→      .finally(() => setLoading(false))
+   642→  }, [])
+   643→
+   644→  return (
+   645→    <Card className="p-4">
+   646→      <div className="rounded-lg border border-border overflow-hidden">
+   647→        <Table>
+   648→          <TableHeader>
+   649→            <TableRow>
+   650→              <TableHead className="text-xs">Applicant</TableHead>
+   651→              <TableHead className="text-xs">Profile</TableHead>
+   652→              <TableHead className="text-xs">State</TableHead>
+   653→              <TableHead className="text-xs hidden md:table-cell">Duration</TableHead>
+   654→              <TableHead className="text-xs hidden md:table-cell">Slots</TableHead>
+   655→              <TableHead className="text-xs hidden md:table-cell">Price</TableHead>
+   656→              <TableHead className="text-xs hidden md:table-cell">Submitted</TableHead>
+   657→            </TableRow>
+   658→          </TableHeader>
+   659→          <TableBody>
+   660→            {loading ? (
+   661→              Array.from({ length: 6 }).map((_, i) => (
+   662→                <TableRow key={i}>
+   663→                  <TableCell colSpan={7}><Skeleton className="h-8 w-full" /></TableCell>
+   664→                </TableRow>
+   665→              ))
+   666→            ) : items.length === 0 ? (
+   667→              <TableRow>
+   668→                <TableCell colSpan={7} className="text-center text-xs text-muted-foreground py-8">
+   669→                  No applications.
+   670→                </TableCell>
+   671→              </TableRow>
+   672→            ) : (
+   673→              items.map((a) => (
+   674→                <TableRow key={a.id}>
+   675→                  <TableCell>
+   676→                    <div className="text-sm font-medium">{a.applicant.name}</div>
+   677→                    <div className="text-[11px] text-muted-foreground">@{a.applicant.handle}</div>
+   678→                  </TableCell>
+   679→                  <TableCell className="text-xs">
+   680→                    {a.profile ? (
+   681→                      <>
+   682→                        <div className="font-medium truncate max-w-[12rem]">{a.profile.tagline}</div>
+   683→                        <div className="text-muted-foreground">{a.profile.ownerName}</div>
+   684→                      </>
+   685→                    ) : '—'}
+   686→                  </TableCell>
+   687→                  <TableCell>{stateBadge(a.state)}</TableCell>
+   688→                  <TableCell className="hidden md:table-cell text-xs capitalize">{a.duration}</TableCell>
+   689→                  <TableCell className="hidden md:table-cell text-xs">
+   690→                    {a.awardedSlots ?? a.slotsRequested}
+   691→                    {a.exclusiveAll && <Badge variant="secondary" className="ml-1 text-[9px]">exclusive</Badge>}
+   692→                  </TableCell>
+   693→                  <TableCell className="hidden md:table-cell text-xs font-mono">
+   694→                    {a.offeredPrice != null ? fmtMoney(a.offeredPrice) : '—'}
+   695→                  </TableCell>
+   696→                  <TableCell className="hidden md:table-cell text-xs text-muted-foreground">
+   697→                    {timeAgo(a.createdAt)}
+   698→                  </TableCell>
+   699→                </TableRow>
+   700→              ))
+   701→            )}
+   702→          </TableBody>
+   703→        </Table>
+   704→      </div>
+   705→    </Card>
+   706→  )
+   707→}
+   708→
+   709→// ─────────────────────────────────────────────────────────────────────────────
+   710→// Partnerships
+   711→// ─────────────────────────────────────────────────────────────────────────────
+   712→
+   713→function PartnershipsTab() {
+   714→  const [items, setItems] = useState<AdminPartnership[]>([])
+   715→  const [loading, setLoading] = useState(true)
+   716→
+   717→  useEffect(() => {
+   718→    api<{ items: AdminPartnership[] }>('/api/admin/partnerships')
+   719→      .then((d) => setItems(d.items))
+   720→      .catch((e) => toast.error((e as Error).message))
+   721→      .finally(() => setLoading(false))
+   722→  }, [])
+   723→
+   724→  return (
+   725→    <Card className="p-4">
+   726→      <div className="rounded-lg border border-border overflow-hidden">
+   727→        <Table>
+   728→          <TableHeader>
+   729→            <TableRow>
+   730→              <TableHead className="text-xs">Profile</TableHead>
+   731→              <TableHead className="text-xs">Owner</TableHead>
+   732→              <TableHead className="text-xs">Holder</TableHead>
+   733→              <TableHead className="text-xs">State</TableHead>
+   734→              <TableHead className="text-xs hidden md:table-cell">Cycle</TableHead>
+   735→              <TableHead className="text-xs hidden md:table-cell">Slots</TableHead>
+   736→              <TableHead className="text-xs hidden md:table-cell">Price</TableHead>
+   737→              <TableHead className="text-xs hidden md:table-cell">Started</TableHead>
+   738→            </TableRow>
+   739→          </TableHeader>
+   740→          <TableBody>
+   741→            {loading ? (
+   742→              Array.from({ length: 6 }).map((_, i) => (
+   743→                <TableRow key={i}>
+   744→                  <TableCell colSpan={8}><Skeleton className="h-8 w-full" /></TableCell>
+   745→                </TableRow>
+   746→              ))
+   747→            ) : items.length === 0 ? (
+   748→              <TableRow>
+   749→                <TableCell colSpan={8} className="text-center text-xs text-muted-foreground py-8">
+   750→                  No partnerships.
+   751→                </TableCell>
+   752→              </TableRow>
+   753→            ) : (
+   754→              items.map((p) => (
+   755→                <TableRow key={p.id}>
+   756→                  <TableCell className="text-xs truncate max-w-[12rem]">
+   757→                    {p.profile?.tagline || '—'}
+   758→                  </TableCell>
+   759→                  <TableCell className="text-xs">{p.owner.name}<div className="text-muted-foreground">@{p.owner.handle}</div></TableCell>
+   760→                  <TableCell className="text-xs">{p.holder.name}<div className="text-muted-foreground">@{p.holder.handle}</div></TableCell>
+   761→                  <TableCell>{stateBadge(p.state)}</TableCell>
+   762→                  <TableCell className="hidden md:table-cell text-xs capitalize">{p.duration}</TableCell>
+   763→                  <TableCell className="hidden md:table-cell text-xs">{p.slots}</TableCell>
+   764→                  <TableCell className="hidden md:table-cell text-xs font-mono">{fmtMoney(p.pricePerCycle)}</TableCell>
+   765→                  <TableCell className="hidden md:table-cell text-xs text-muted-foreground">{timeAgo(p.startDate)}</TableCell>
+   766→                </TableRow>
+   767→              ))
+   768→            )}
+   769→          </TableBody>
+   770→        </Table>
+   771→      </div>
+   772→    </Card>
+   773→  )
+   774→}
+   775→
+   776→// ─────────────────────────────────────────────────────────────────────────────
+   777→// Wallets & Payments
+   778→// ─────────────────────────────────────────────────────────────────────────────
+   779→
+   780→function WalletsTab() {
+   781→  const { bumpRefresh } = useApp()
+   782→  const [wallets, setWallets] = useState<AdminWallet[]>([])
+   783→  const [withdrawals, setWithdrawals] = useState<WithdrawalRow[]>([])
+   784→  const [loading, setLoading] = useState(true)
+   785→  const [busyId, setBusyId] = useState<string | null>(null)
+   786→
+   787→  const load = useCallback(async () => {
+   788→    setLoading(true)
+   789→    try {
+   790→      const [w, wd] = await Promise.all([
+   791→        api<{ items: AdminWallet[] }>('/api/admin/wallets'),
+   792→        api<{ items: WithdrawalRow[] }>('/api/admin/withdrawals'),
+   793→      ])
+   794→      setWallets(w.items)
+   795→      setWithdrawals(wd.items)
+   796→    } catch (e) {
+   797→      toast.error((e as Error).message)
+   798→    } finally {
+   799→      setLoading(false)
+   800→    }
+   801→  }, [])
+   802→
+   803→  useEffect(() => { void load() }, [load])
+   804→
+   805→  const decide = async (id: string, action: 'approve' | 'reject') => {
+   806→    setBusyId(id)
+   807→    try {
+   808→      await api('/api/admin/withdrawals', {
+   809→        method: 'PATCH',
+   810→        body: JSON.stringify({ id, action }),
+   811→      })
+   812→      toast.success(action === 'approve' ? 'Withdrawal approved & finalized' : 'Withdrawal rejected & refunded')
+   813→      bumpRefresh()
+   814→      void load()
+   815→    } catch (e) {
+   816→      toast.error((e as Error).message)
+   817→    } finally {
+   818→      setBusyId(null)
+   819→    }
+   820→  }
+   821→
+   822→  return (
+   823→    <div className="space-y-4">
+   824→      {/* Approval queue */}
+   825→      <Card className="p-4">
+   826→        <div className="flex items-center gap-2 mb-3">
+   827→          <AlertCircle className="h-4 w-4 text-amber-500" />
+   828→          <h3 className="text-sm font-semibold">Withdrawal approval queue</h3>
+   829→          <Badge variant="secondary" className="ml-auto text-[10px]">{withdrawals.length} pending</Badge>
+   830→        </div>
+   831→        {loading ? (
+   832→          <Skeleton className="h-24 w-full" />
+   833→        ) : withdrawals.length === 0 ? (
+   834→          <div className="text-xs text-muted-foreground text-center py-6">No pending withdrawals. 🎉</div>
+   835→        ) : (
+   836→          <div className="space-y-2">
+   837→            {withdrawals.map((w) => (
+   838→              <div key={w.id} className="flex flex-col sm:flex-row sm:items-center gap-3 rounded-lg border border-border bg-card/40 px-3 py-2.5">
+   839→                <div className="flex-1 min-w-0">
+   840→                  <div className="flex items-center gap-2">
+   841→                    <span className="text-sm font-medium">{w.user.name}</span>
+   842→                    <span className="text-[11px] text-muted-foreground">@{w.user.handle}</span>
+   843→                    {stateBadge(w.status)}
+   844→                  </div>
+   845→                  <div className="text-[11px] text-muted-foreground mt-0.5">
+   846→                    {fmtMoney(w.amount, w.currency)} · {w.fiatMethod || '—'} · {timeAgo(w.createdAt)}
+   847→                  </div>
+   848→                </div>
+   849→                <div className="inline-flex gap-1.5 shrink-0">
+   850→                  <Button
+   851→                    size="sm"
+   852→                    disabled={busyId === w.id}
+   853→                    onClick={() => decide(w.id, 'approve')}
+   854→                    className="h-7 text-[11px] bg-emerald-600 hover:bg-emerald-700 text-white"
+   855→                  >
+   856→                    {busyId === w.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <Check className="h-3 w-3" />}
+   857→                    Approve
+   858→                  </Button>
+   859→                  <Button
+   860→                    size="sm" variant="outline"
+   861→                    disabled={busyId === w.id}
+   862→                    onClick={() => decide(w.id, 'reject')}
+   863→                    className="h-7 text-[11px] border-rose-500/30 text-rose-700 dark:text-rose-300 hover:bg-rose-500/10"
+   864→                  >
+   865→                    <X className="h-3 w-3" /> Reject
+   866→                  </Button>
+   867→                </div>
+   868→              </div>
+   869→            ))}
+   870→          </div>
+   871→        )}
+   872→      </Card>
+   873→
+   874→      {/* All wallets */}
+   875→      <Card className="p-4">
+   876→        <div className="flex items-center gap-2 mb-3">
+   877→          <Wallet className="h-4 w-4 text-emerald-500" />
+   878→          <h3 className="text-sm font-semibold">All wallets</h3>
+   879→        </div>
+   880→        <div className="rounded-lg border border-border overflow-hidden">
+   881→          <Table>
+   882→            <TableHeader>
+   883→              <TableRow>
+   884→                <TableHead className="text-xs">User</TableHead>
+   885→                <TableHead className="text-xs">Currency</TableHead>
+   886→                <TableHead className="text-xs">Free</TableHead>
+   887→                <TableHead className="text-xs">Locked</TableHead>
+   888→                <TableHead className="text-xs hidden md:table-cell">Address</TableHead>
+   889→              </TableRow>
+   890→            </TableHeader>
+   891→            <TableBody>
+   892→              {loading ? (
+   893→                Array.from({ length: 5 }).map((_, i) => (
+   894→                  <TableRow key={i}>
+   895→                    <TableCell colSpan={5}><Skeleton className="h-8 w-full" /></TableCell>
+   896→                  </TableRow>
+   897→                ))
+   898→              ) : wallets.length === 0 ? (
+   899→                <TableRow>
+   900→                  <TableCell colSpan={5} className="text-center text-xs text-muted-foreground py-8">No wallets.</TableCell>
+   901→                </TableRow>
+   902→              ) : (
+   903→                wallets.map((w) => (
+   904→                  <TableRow key={w.id}>
+   905→                    <TableCell>
+   906→                      <div className="text-sm font-medium">{w.user.name}</div>
+   907→                      <div className="text-[11px] text-muted-foreground">@{w.user.handle}</div>
+   908→                    </TableCell>
+   909→                    <TableCell className="text-xs">{w.currency}</TableCell>
+   910→                    <TableCell className="text-xs font-mono">{fmtMoney(w.balance, w.currency)}</TableCell>
+   911→                    <TableCell className="text-xs font-mono text-amber-600 dark:text-amber-400">
+   912→                      {fmtMoney(w.lockedBalance, w.currency)}
+   913→                    </TableCell>
+   914→                    <TableCell className="hidden md:table-cell text-[10px] font-mono text-muted-foreground truncate max-w-[12rem]">
+   915→                      {w.providerAddress || '—'}
+   916→                    </TableCell>
+   917→                  </TableRow>
+   918→                ))
+   919→              )}
+   920→            </TableBody>
+   921→          </Table>
+   922→        </div>
+   923→      </Card>
+   924→    </div>
+   925→  )
+   926→}
+   927→
+   928→// ─────────────────────────────────────────────────────────────────────────────
+   929→// Verifications
+   930→// ─────────────────────────────────────────────────────────────────────────────
+   931→
+   932→function VerificationsTab() {
+   933→  const { bumpRefresh } = useApp()
+   934→  const [items, setItems] = useState<VerificationRow[]>([])
+   935→  const [agents, setAgents] = useState<{ id: string; name: string; email: string }[]>([])
+   936→  const [loading, setLoading] = useState(true)
+   937→  const [busyId, setBusyId] = useState<string | null>(null)
+   938→
+   939→  const load = useCallback(async () => {
+   940→    setLoading(true)
+   941→    try {
+   942→      const d = await api<{ items: VerificationRow[]; agents: { id: string; name: string; email: string }[] }>(
+   943→        '/api/admin/verifications',
+   944→      )
+   945→      setItems(d.items)
+   946→      setAgents(d.agents)
+   947→    } catch (e) {
+   948→      toast.error((e as Error).message)
+   949→    } finally {
+   950→      setLoading(false)
+   951→    }
+   952→  }, [])
+   953→
+   954→  useEffect(() => { void load() }, [load])
+   955→
+   956→  const assign = async (id: string, agentId: string) => {
+   957→    setBusyId(id)
+   958→    try {
+   959→      await api('/api/admin/verifications', {
+   960→        method: 'PATCH',
+   961→        body: JSON.stringify({ id, agentId: agentId === 'none' ? null : agentId }),
+   962→      })
+   963→      toast.success('Agent assigned')
+   964→      bumpRefresh()
+   965→      void load()
+   966→    } catch (e) {
+   967→      toast.error((e as Error).message)
+   968→    } finally {
+   969→      setBusyId(null)
+   970→    }
+   971→  }
+   972→
+   973→  return (
+   974→    <Card className="p-4">
+   975→      <div className="flex items-center gap-2 mb-3">
+   976→        <BadgeCheck className="h-4 w-4 text-emerald-500" />
+   977→        <h3 className="text-sm font-semibold">Pending verifications</h3>
+   978→        <Badge variant="secondary" className="ml-auto text-[10px]">{items.length}</Badge>
+   979→      </div>
+   980→      {loading ? (
+   981→        <Skeleton className="h-32 w-full" />
+   982→      ) : items.length === 0 ? (
+   983→        <div className="text-xs text-muted-foreground text-center py-6">No pending verifications.</div>
+   984→      ) : (
+   985→        <div className="space-y-2">
+   986→          {items.map((v) => (
+   987→            <div key={v.id} className="flex flex-col sm:flex-row sm:items-center gap-3 rounded-lg border border-border bg-card/40 px-3 py-2.5">
+   988→              <div className="flex-1 min-w-0">
+   989→                <div className="flex items-center gap-2">
+   990→                  <span className="text-sm font-medium">{v.user.name}</span>
+   991→                  <Badge variant="outline" className="text-[9px] capitalize">{v.category}</Badge>
+   992→                  {stateBadge(v.state)}
+   993→                </div>
+   994→                <div className="text-[11px] text-muted-foreground mt-0.5">
+   995→                  @{v.user.handle} · cost {fmtMoney(v.cost)} · {timeAgo(v.createdAt)}
+   996→                </div>
+   997→              </div>
+   998→              <div className="shrink-0">
+   999→                <Select
+  1000→                  value={v.agent?.id || 'none'}
+  1001→                  onValueChange={(aid) => assign(v.id, aid)}
+  1002→                  disabled={busyId === v.id}
+  1003→                >
+  1004→                  <SelectTrigger className="h-8 w-48 text-[11px]">
+  1005→                    {busyId === v.id ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
+  1006→                    {v.agent ? v.agent.name : 'Assign agent…'}
+  1007→                  </SelectTrigger>
+  1008→                  <SelectContent>
+  1009→                    <SelectItem value="none">— Unassigned —</SelectItem>
+  1010→                    {agents.map((a) => (
+  1011→                      <SelectItem key={a.id} value={a.id}>{a.name}</SelectItem>
+  1012→                    ))}
+  1013→                  </SelectContent>
+  1014→                </Select>
+  1015→              </div>
+  1016→            </div>
+  1017→          ))}
+  1018→        </div>
+  1019→      )}
+  1020→    </Card>
+  1021→  )
+  1022→}
+  1023→
+  1024→// ─────────────────────────────────────────────────────────────────────────────
+  1025→// Meetings
+  1026→// ─────────────────────────────────────────────────────────────────────────────
+  1027→
+  1028→function MeetingsTab() {
+  1029→  const [items, setItems] = useState<AdminMeeting[]>([])
+  1030→  const [loading, setLoading] = useState(true)
+  1031→
+  1032→  useEffect(() => {
+  1033→    api<{ items: AdminMeeting[] }>('/api/admin/meetings')
+  1034→      .then((d) => setItems(d.items))
+  1035→      .catch((e) => toast.error((e as Error).message))
+  1036→      .finally(() => setLoading(false))
+  1037→  }, [])
+  1038→
+  1039→  return (
+  1040→    <Card className="p-4">
+  1041→      <div className="rounded-lg border border-border overflow-hidden">
+  1042→        <Table>
+  1043→          <TableHeader>
+  1044→            <TableRow>
+  1045→              <TableHead className="text-xs">Initiator → Receiver</TableHead>
+  1046→              <TableHead className="text-xs">State</TableHead>
+  1047→              <TableHead className="text-xs hidden md:table-cell">Proof</TableHead>
+  1048→              <TableHead className="text-xs hidden md:table-cell">Distance</TableHead>
+  1049→              <TableHead className="text-xs hidden md:table-cell">Duration</TableHead>
+  1050→              <TableHead className="text-xs hidden md:table-cell">When</TableHead>
+  1051→            </TableRow>
+  1052→          </TableHeader>
+  1053→          <TableBody>
+  1054→            {loading ? (
+  1055→              Array.from({ length: 5 }).map((_, i) => (
+  1056→                <TableRow key={i}>
+  1057→                  <TableCell colSpan={6}><Skeleton className="h-8 w-full" /></TableCell>
+  1058→                </TableRow>
+  1059→              ))
+  1060→            ) : items.length === 0 ? (
+  1061→              <TableRow>
+  1062→                <TableCell colSpan={6} className="text-center text-xs text-muted-foreground py-8">No meetings.</TableCell>
+  1063→              </TableRow>
+  1064→            ) : (
+  1065→              items.map((m) => {
+  1066→                const frauds: string[] = (() => {
+  1067→                  try { return JSON.parse(m.fraudFlags || '[]') } catch { return [] }
+  1068→                })()
+  1069→                return (
+  1070→                  <TableRow key={m.id}>
+  1071→                    <TableCell className="text-xs">
+  1072→                      <div className="font-medium">{m.initiator.name} → {m.receiver.name}</div>
+  1073→                      {frauds.length > 0 && (
+  1074→                        <Badge variant="outline" className="mt-0.5 text-[9px] border-rose-500/40 text-rose-700 dark:text-rose-300">
+  1075→                          <AlertCircle className="h-2.5 w-2.5 mr-1" /> {frauds.length} fraud flag{frauds.length > 1 ? 's' : ''}
+  1076→                        </Badge>
+  1077→                      )}
+  1078→                    </TableCell>
+  1079→                    <TableCell>{stateBadge(m.state)}</TableCell>
+  1080→                    <TableCell className="hidden md:table-cell text-[10px] font-mono text-muted-foreground">
+  1081→                      {m.proofHash ? m.proofHash.slice(0, 14) + '…' : '—'}
+  1082→                    </TableCell>
+  1083→                    <TableCell className="hidden md:table-cell text-xs">
+  1084→                      {m.distanceM != null ? `${m.distanceM}m` : '—'}
+  1085→                    </TableCell>
+  1086→                    <TableCell className="hidden md:table-cell text-xs">
+  1087→                      {m.durationSec != null ? `${m.durationSec}s` : '—'}
+  1088→                    </TableCell>
+  1089→                    <TableCell className="hidden md:table-cell text-xs text-muted-foreground">{timeAgo(m.createdAt)}</TableCell>
+  1090→                  </TableRow>
+  1091→                )
+  1092→              })
+  1093→            )}
+  1094→          </TableBody>
+  1095→        </Table>
+  1096→      </div>
+  1097→    </Card>
+  1098→  )
+  1099→}
+  1100→
+  1101→// ─────────────────────────────────────────────────────────────────────────────
+  1102→// Lotteries
+  1103→// ─────────────────────────────────────────────────────────────────────────────
+  1104→
+  1105→function LotteriesTab() {
+  1106→  const { bumpRefresh } = useApp()
+  1107→  const [items, setItems] = useState<AdminLottery[]>([])
+  1108→  const [loading, setLoading] = useState(true)
+  1109→  const [busyId, setBusyId] = useState<string | null>(null)
+  1110→
+  1111→  const load = useCallback(async () => {
+  1112→    setLoading(true)
+  1113→    try {
+  1114→      const d = await api<{ lotteries: AdminLottery[] }>('/api/lotteries')
+  1115→      setItems(d.lotteries)
+  1116→    } catch (e) {
+  1117→      toast.error((e as Error).message)
+  1118→    } finally {
+  1119→      setLoading(false)
+  1120→    }
+  1121→  }, [])
+  1122→
+  1123→  useEffect(() => { void load() }, [load])
+  1124→
+  1125→  const draw = async (id: string) => {
+  1126→    setBusyId(id)
+  1127→    try {
+  1128→      const res = await api<{ winnerId: string; partnershipId: string | null }>(
+  1129→        '/api/admin/lotteries',
+  1130→        { method: 'POST', body: JSON.stringify({ id }) },
+  1131→      )
+  1132→      toast.success(`Lottery drawn — winner: ${res.winnerId.slice(0, 8)}…`)
+  1133→      bumpRefresh()
+  1134→      void load()
+  1135→    } catch (e) {
+  1136→      toast.error((e as Error).message)
+  1137→    } finally {
+  1138→      setBusyId(null)
+  1139→    }
+  1140→  }
+  1141→
+  1142→  return (
+  1143→    <Card className="p-4">
+  1144→      <div className="flex items-center gap-2 mb-3">
+  1145→        <Ticket className="h-4 w-4 text-gold" />
+  1146→        <h3 className="text-sm font-semibold">All lotteries</h3>
+  1147→      </div>
+  1148→      <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
+  1149→        {loading ? (
+  1150→          Array.from({ length: 4 }).map((_, i) => <Skeleton key={i} className="h-40 rounded-xl" />)
+  1151→        ) : items.length === 0 ? (
+  1152→          <div className="col-span-full text-center text-xs text-muted-foreground py-8">No lotteries.</div>
+  1153→        ) : (
+  1154→          items.map((l) => (
+  1155→            <Card key={l.id} className="p-4 flex flex-col gap-2">
+  1156→              <div className="flex items-start gap-2">
+  1157→                <div className="flex-1 min-w-0">
+  1158→                  <div className="text-sm font-semibold truncate">{l.title}</div>
+  1159→                  <div className="text-[11px] text-muted-foreground line-clamp-2">{l.description}</div>
+  1160→                </div>
+  1161→                {stateBadge(l.status)}
+  1162→              </div>
+  1163→              <div className="grid grid-cols-2 gap-2 text-[11px]">
+  1164→                <div className="rounded border border-border bg-muted/30 px-2 py-1">
+  1165→                  <div className="text-muted-foreground">Sold</div>
+  1166→                  <div className="font-medium">{l.ticketsSold}/{l.maxTickets}</div>
+  1167→                </div>
+  1168→                <div className="rounded border border-border bg-muted/30 px-2 py-1">
+  1169→                  <div className="text-muted-foreground">Price</div>
+  1170→                  <div className="font-medium">{fmtMoney(l.ticketPrice)}</div>
+  1171→                </div>
+  1172→              </div>
+  1173→              {l.targetProfile && (
+  1174→                <div className="text-[11px] text-muted-foreground truncate">
+  1175→                  Target: {l.targetProfile.tagline}
+  1176→                </div>
+  1177→              )}
+  1178→              {l.status === 'completed' && l.winnerId ? (
+  1179→                <div className="flex items-center gap-1.5 text-xs text-emerald-700 dark:text-emerald-300">
+  1180→                  <Trophy className="h-3.5 w-3.5" /> Winner: {l.winnerId.slice(0, 10)}…
+  1181→                </div>
+  1182→              ) : l.status === 'open' ? (
+  1183→                <Button
+  1184→                  size="sm"
+  1185→                  disabled={busyId === l.id}
+  1186→                  onClick={() => draw(l.id)}
+  1187→                  className="h-8 text-xs bg-gold text-gold-foreground hover:bg-gold/90"
+  1188→                >
+  1189→                  {busyId === l.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trophy className="h-3.5 w-3.5" />}
+  1190→                  Draw winner now
+  1191→                </Button>
+  1192→              ) : null}
+  1193→            </Card>
+  1194→          ))
+  1195→        )}
+  1196→      </div>
+  1197→    </Card>
+  1198→  )
+  1199→}
+  1200→
+  1201→// ─────────────────────────────────────────────────────────────────────────────
+  1202→// Config (existing AppConfig editor + Feature Flags)
+  1203→// ─────────────────────────────────────────────────────────────────────────────
+  1204→
+  1205→function ConfigTab() {
+  1206→  const { bumpRefresh } = useApp()
+  1207→  const [config, setConfig] = useState<AppConfig | null>(null)
+  1208→  const [form, setForm] = useState<Record<string, unknown> | null>(null)
+  1209→  const [flags, setFlags] = useState<FeatureFlagRow[]>([])
+  1210→  const [loading, setLoading] = useState(true)
+  1211→  const [saving, setSaving] = useState(false)
+  1212→  const [busyFlag, setBusyFlag] = useState<string | null>(null)
+  1213→
+  1214→  useEffect(() => {
+  1215→    Promise.all([
+  1216→      api<{ config: AppConfig }>('/api/config'),
+  1217→      api<{ items: FeatureFlagRow[] }>('/api/admin/feature-flags').catch(() => ({ items: [] })),
+  1218→    ]).then(([c, f]) => {
+  1219→      setConfig(c.config)
+  1220→      setForm({
+  1221→        maxProfilesSubscribed: c.config.maxProfilesSubscribed,
+  1222→        maxPartnersPerProfile: c.config.maxPartnersPerProfile,
+  1223→        platformFeePct: c.config.platformFeePct,
+  1224→        upkeepPct: c.config.upkeepPct,
+  1225→        reservePct: c.config.reservePct,
+  1226→        escrowPct: c.config.escrowPct,
+  1227→        blockchain: c.config.blockchain,
+  1228→      })
+  1229→      setFlags(f.items)
+  1230→    }).finally(() => setLoading(false))
+  1231→  }, [])
+  1232→
+  1233→  const feeSum = useMemo(() => {
+  1234→    if (!form) return 0
+  1235→    return (
+  1236→      (Number(form.platformFeePct) || 0) +
+  1237→      (Number(form.upkeepPct) || 0) +
+  1238→      (Number(form.reservePct) || 0) +
+  1239→      (Number(form.escrowPct) || 0)
+  1240→    )
+  1241→  }, [form])
+  1242→
+  1243→  const dirty = useMemo(() => {
+  1244→    if (!form || !config) return false
+  1245→    return (
+  1246→      Number(form.maxProfilesSubscribed) !== config.maxProfilesSubscribed ||
+  1247→      Number(form.maxPartnersPerProfile) !== config.maxPartnersPerProfile ||
+  1248→      Number(form.platformFeePct) !== config.platformFeePct ||
+  1249→      Number(form.upkeepPct) !== config.upkeepPct ||
+  1250→      Number(form.reservePct) !== config.reservePct ||
+  1251→      Number(form.escrowPct) !== config.escrowPct ||
+  1252→      String(form.blockchain) !== config.blockchain
+  1253→    )
+  1254→  }, [form, config])
+  1255→
+  1256→  const setField = (k: string, v: unknown) => setForm((f) => (f ? { ...f, [k]: v } : f))
+  1257→
+  1258→  const save = async () => {
+  1259→    if (!form) return
+  1260→    setSaving(true)
+  1261→    try {
+  1262→      const res = await api<{ config: AppConfig }>('/api/config', {
+  1263→        method: 'PATCH',
+  1264→        body: JSON.stringify(form),
+  1265→      })
+  1266→      setConfig(res.config)
+  1267→      toast.success('Configuration saved')
+  1268→      bumpRefresh()
+  1269→    } catch (e) {
+  1270→      toast.error((e as Error).message)
+  1271→    } finally {
+  1272→      setSaving(false)
+  1273→    }
+  1274→  }
+  1275→
+  1276→  const toggleFlag = async (key: string, enabled: boolean) => {
+  1277→    setBusyFlag(key)
+  1278→    try {
+  1279→      await api('/api/admin/feature-flags', {
+  1280→        method: 'PATCH',
+  1281→        body: JSON.stringify({ key, enabled }),
+  1282→      })
+  1283→      setFlags((arr) => arr.map((f) => (f.key === key ? { ...f, enabled } : f)))
+  1284→      toast.success(`Flag "${key}" ${enabled ? 'enabled' : 'disabled'}`)
+  1285→      bumpRefresh()
+  1286→    } catch (e) {
+  1287→      toast.error((e as Error).message)
+  1288→    } finally {
+  1289→      setBusyFlag(null)
+  1290→    }
+  1291→  }
+  1292→
+  1293→  if (loading || !form) {
+  1294→    return <Skeleton className="h-96 rounded-xl" />
+  1295→  }
+  1296→
+  1297→  const sumOk = feeSum === 100
+  1298→
+  1299→  return (
+  1300→    <div className="space-y-4">
+  1301→      <Card className="p-5">
+  1302→        <div className="flex items-center gap-2 mb-4">
+  1303→          <SlidersHorizontal className="h-4 w-4 text-emerald-500" />
+  1304→          <h3 className="text-sm font-semibold">Platform configuration</h3>
+  1305→          <Badge variant="secondary" className="ml-auto text-[10px]">Admin</Badge>
+  1306→        </div>
+  1307→
+  1308→        <div className="space-y-4">
+  1309→          <div className="grid sm:grid-cols-2 gap-4">
+  1310→            <div className="space-y-1.5">
+  1311→              <Label className="text-xs">Max profiles a user may subscribe to</Label>
+  1312→              <Input
+  1313→                type="number" min={1}
+  1314→                value={String(form.maxProfilesSubscribed)}
+  1315→                onChange={(e) => setField('maxProfilesSubscribed', parseInt(e.target.value) || 0)}
+  1316→              />
+  1317→            </div>
+  1318→            <div className="space-y-1.5">
+  1319→              <Label className="text-xs">Max partners per profile</Label>
+  1320→              <Input
+  1321→                type="number" min={1}
+  1322→                value={String(form.maxPartnersPerProfile)}
+  1323→                onChange={(e) => setField('maxPartnersPerProfile', parseInt(e.target.value) || 0)}
+  1324→              />
+  1325→            </div>
+  1326→          </div>
+  1327→
+  1328→          <div className="space-y-2.5">
+  1329→            <div className="flex items-center justify-between">
+  1330→              <Label className="text-xs">Fee split</Label>
+  1331→              <Badge className={cn('text-[10px]', sumOk
+  1332→                ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
+  1333→                : 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30')}>
+  1334→                Sum: {feeSum}%
+  1335→              </Badge>
+  1336→            </div>
+  1337→            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+  1338→              {([
+  1339→                ['platformFeePct', 'Platform'],
+  1340→                ['upkeepPct', 'Upkeep'],
+  1341→                ['reservePct', 'Reserve'],
+  1342→                ['escrowPct', 'Escrow'],
+  1343→              ] as const).map(([k, label]) => (
+  1344→                <div key={k} className="space-y-1">
+  1345→                  <Label className="text-[11px] text-muted-foreground">{label}</Label>
+  1346→                  <Input
+  1347→                    type="number" min={0} max={100}
+  1348→                    value={String(form[k])}
+  1349→                    onChange={(e) => setField(k, parseInt(e.target.value) || 0)}
+  1350→                    className="pr-7"
+  1351→                  />
+  1352→                </div>
+  1353→              ))}
+  1354→            </div>
+  1355→          </div>
+  1356→
+  1357→          <div className="space-y-1.5">
+  1358→            <Label className="text-xs">Settlement blockchain</Label>
+  1359→            <Select value={String(form.blockchain)} onValueChange={(v) => setField('blockchain', v)}>
+  1360→              <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
+  1361→              <SelectContent>
+  1362→                {['Stellar', 'Ethereum', 'Polygon', 'BNB', 'Base', 'Solana'].map((b) => (
+  1363→                  <SelectItem key={b} value={b}>{b}</SelectItem>
+  1364→                ))}
+  1365→              </SelectContent>
+  1366→            </Select>
+  1367→          </div>
+  1368→
+  1369→          <Button onClick={save} disabled={saving || !dirty}>
+  1370→            {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShieldCheck className="h-4 w-4" />}
+  1371→            {saving ? 'Saving…' : 'Save changes'}
+  1372→          </Button>
+  1373→        </div>
+  1374→      </Card>
+  1375→
+  1376→      <Card className="p-5">
+  1377→        <div className="flex items-center gap-2 mb-3">
+  1378→          <Flag className="h-4 w-4 text-amber-500" />
+  1379→          <h3 className="text-sm font-semibold">Feature flags</h3>
+  1380→          <Badge variant="secondary" className="ml-auto text-[10px]">{flags.length}</Badge>
+  1381→        </div>
+  1382→        {flags.length === 0 ? (
+  1383→          <div className="text-xs text-muted-foreground text-center py-6">No feature flags configured.</div>
+  1384→        ) : (
+  1385→          <div className="rounded-lg border border-border divide-y divide-border">
+  1386→            {flags.map((f) => (
+  1387→              <div key={f.id} className="flex items-center gap-3 px-3 py-2.5">
+  1388→                <div className="flex-1 min-w-0">
+  1389→                  <div className="text-sm font-mono text-foreground truncate">{f.key}</div>
+  1390→                  {f.description && (
+  1391→                    <div className="text-[11px] text-muted-foreground truncate">{f.description}</div>
+  1392→                  )}
+  1393→                </div>
+  1394→                <Switch
+  1395→                  checked={f.enabled}
+  1396→                  disabled={busyFlag === f.key}
+  1397→                  onCheckedChange={(v) => toggleFlag(f.key, v)}
+  1398→                />
+  1399→              </div>
+  1400→            ))}
+  1401→          </div>
+  1402→        )}
+  1403→      </Card>
+  1404→    </div>
+  1405→  )
+  1406→}
+  1407→
+  1408→// ─────────────────────────────────────────────────────────────────────────────
+  1409→// Audit Log
+  1410→// ─────────────────────────────────────────────────────────────────────────────
+  1411→
+  1412→function AuditTab() {
+  1413→  const [items, setItems] = useState<AuditRow[]>([])
+  1414→  const [loading, setLoading] = useState(true)
+  1415→  const [actor, setActor] = useState('')
+  1416→  const [action, setAction] = useState('')
+  1417→  const [entity, setEntity] = useState('')
+  1418→
+  1419→  const load = useCallback(async () => {
+  1420→    setLoading(true)
+  1421→    const params = new URLSearchParams()
+  1422→    if (actor) params.set('actor', actor)
+  1423→    if (action) params.set('action', action)
+  1424→    if (entity) params.set('entity', entity)
+  1425→    params.set('limit', '100')
+  1426→    try {
+  1427→      const d = await api<{ items: AuditRow[] }>(`/api/admin/audit?${params.toString()}`)
+  1428→      setItems(d.items)
+  1429→    } catch (e) {
+  1430→      toast.error((e as Error).message)
+  1431→    } finally {
+  1432→      setLoading(false)
+  1433→    }
+  1434→  }, [actor, action, entity])
+  1435→
+  1436→  useEffect(() => { void load() }, [load])
+  1437→
+  1438→  return (
+  1439→    <Card className="p-4">
+  1440→      <div className="flex flex-col sm:flex-row gap-2 mb-4">
+  1441→        <Input placeholder="Actor id (filter)" value={actor} onChange={(e) => setActor(e.target.value)} />
+  1442→        <Input placeholder="Action (filter)" value={action} onChange={(e) => setAction(e.target.value)} />
+  1443→        <Select value={entity || 'all'} onValueChange={(v) => setEntity(v === 'all' ? '' : v)}>
+  1444→          <SelectTrigger className="w-full sm:w-44"><SelectValue placeholder="Entity" /></SelectTrigger>
+  1445→          <SelectContent>
+  1446→            <SelectItem value="all">All entities</SelectItem>
+  1447→            {['User', 'Partnership', 'Application', 'Wallet', 'PaymentIntent', 'Lottery', 'FeatureFlag', 'VerificationRequest', 'Meeting'].map((e) => (
+  1448→              <SelectItem key={e} value={e}>{e}</SelectItem>
+  1449→            ))}
+  1450→          </SelectContent>
+  1451→        </Select>
+  1452→      </div>
+  1453→
+  1454→      <div className="rounded-lg border border-border overflow-hidden">
+  1455→        <Table>
+  1456→          <TableHeader>
+  1457→            <TableRow>
+  1458→              <TableHead className="text-xs">Action</TableHead>
+  1459→              <TableHead className="text-xs hidden md:table-cell">Entity</TableHead>
+  1460→              <TableHead className="text-xs hidden md:table-cell">Actor</TableHead>
+  1461→              <TableHead className="text-xs hidden md:table-cell">IP</TableHead>
+  1462→              <TableHead className="text-xs">Outcome</TableHead>
+  1463→              <TableHead className="text-xs text-right">Time</TableHead>
+  1464→            </TableRow>
+  1465→          </TableHeader>
+  1466→          <TableBody>
+  1467→            {loading ? (
+  1468→              Array.from({ length: 8 }).map((_, i) => (
+  1469→                <TableRow key={i}>
+  1470→                  <TableCell colSpan={6}><Skeleton className="h-8 w-full" /></TableCell>
+  1471→                </TableRow>
+  1472→              ))
+  1473→            ) : items.length === 0 ? (
+  1474→              <TableRow>
+  1475→                <TableCell colSpan={6} className="text-center text-xs text-muted-foreground py-8">No audit log entries.</TableCell>
+  1476→              </TableRow>
+  1477→            ) : (
+  1478→              items.map((r) => (
+  1479→                <TableRow key={r.id}>
+  1480→                  <TableCell>
+  1481→                    <div className="text-xs font-medium font-mono">{r.action}</div>
+  1482→                    {r.reason && (
+  1483→                      <div className="text-[10px] text-muted-foreground truncate max-w-[16rem]">{r.reason}</div>
+  1484→                    )}
+  1485→                  </TableCell>
+  1486→                  <TableCell className="hidden md:table-cell text-[11px]">
+  1487→                    {r.entityType}<div className="text-muted-foreground font-mono">{r.entityId.slice(0, 12)}</div>
+  1488→                  </TableCell>
+  1489→                  <TableCell className="hidden md:table-cell text-[11px] font-mono text-muted-foreground">
+  1490→                    {r.actorId ? r.actorId.slice(0, 10) : 'system'}
+  1491→                  </TableCell>
+  1492→                  <TableCell className="hidden md:table-cell text-[11px] text-muted-foreground font-mono">
+  1493→                    {r.ip || '—'}
+  1494→                  </TableCell>
+  1495→                  <TableCell>
+  1496→                    <Badge variant="outline" className={cn('text-[9px]',
+  1497→                      r.outcome === 'success'
+  1498→                        ? 'border-emerald-500/40 text-emerald-700 dark:text-emerald-300'
+  1499→                        : r.outcome === 'failure'
+  1500→                          ? 'border-amber-500/40 text-amber-700 dark:text-amber-300'
+  1501→                          : 'border-rose-500/40 text-rose-700 dark:text-rose-300',
+  1502→                    )}>
+  1503→                      {r.outcome}
+  1504→                    </Badge>
+  1505→                  </TableCell>
+  1506→                  <TableCell className="text-right text-[11px] text-muted-foreground">{timeAgo(r.createdAt)}</TableCell>
+  1507→                </TableRow>
+  1508→              ))
+  1509→            )}
+  1510→          </TableBody>
+  1511→        </Table>
+  1512→      </div>
+  1513→    </Card>
+  1514→  )
+  1515→}
+  1516→

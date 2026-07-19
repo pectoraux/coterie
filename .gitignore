@@ -30,8 +30,19 @@ yarn-debug.log*
 yarn-error.log*
 .pnpm-debug.log*
 
-# env files (can opt-in for committing if needed)
-.env*
+# env files — ignore real secrets, allow templates + dev defaults.
+.env
+.env.local
+.env.*.local
+.env.production
+.env.staging
+.env.test.local
+# Templates + dev defaults ARE committed (no real secrets in them):
+!.env.example
+!.env.development
+!.env.test
+!.env.staging.example
+!.env.production.example
 
 # vercel
 .vercel
@@ -52,3 +63,5 @@ prompt
 server.log
 # Skills directory
 /skills/
+# Local media storage (dev / self-hosted)
+/storage/

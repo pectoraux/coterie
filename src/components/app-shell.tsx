@@ -2,7 +2,7 @@
 
 import {
   Compass, Handshake, Wallet, Radar, BadgeCheck, Star,
-  RefreshCw, Ticket, MessageCircle, Settings, Sparkles, ShieldCheck,
+  RefreshCw, Ticket, MessageCircle, Settings, Sparkles, ShieldCheck, ShieldAlert,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useApp, type ViewId } from '@/lib/store'
@@ -16,7 +16,7 @@ interface NavItem {
   id: ViewId
   label: string
   icon: typeof Compass
-  group: 'main' | 'trust' | 'market' | 'admin'
+  group: 'main' | 'trust' | 'market' | 'account' | 'admin'
   roles?: Role[]
 }
 
@@ -32,7 +32,8 @@ const NAV: NavItem[] = [
   { id: 'wallet', label: 'Wallet', icon: Wallet, group: 'market' },
   { id: 'swaps', label: 'Swaps', icon: RefreshCw, group: 'market' },
   { id: 'lotteries', label: 'Lotteries', icon: Ticket, group: 'market' },
-  { id: 'settings', label: 'Settings', icon: Settings, group: 'market' },
+  { id: 'settings', label: 'Settings', icon: Settings, group: 'account' },
+  { id: 'security', label: 'Security', icon: ShieldAlert, group: 'account' },
   { id: 'admin', label: 'Admin', icon: ShieldCheck, group: 'admin', roles: ADMIN_ROLES },
 ]
 
@@ -40,6 +41,7 @@ const GROUPS: { id: NavItem['group']; label: string }[] = [
   { id: 'main', label: 'Circle' },
   { id: 'trust', label: 'Trust' },
   { id: 'market', label: 'Marketplace' },
+  { id: 'account', label: 'Account' },
   { id: 'admin', label: 'Administration' },
 ]
 

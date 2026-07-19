@@ -1,7 +1,7 @@
 'use client'
 
-import { useState, useRef, useCallback } from 'react'
-import { useRouter } from 'next/navigation'
+import { useState, useRef, useCallback, useEffect } from 'react'
+import { useRouter, useSearchParams } from 'next/navigation'
 import { signIn } from 'next-auth/react'
 import Link from 'next/link'
 import { Sparkles, Mail, Lock, Loader2, ArrowRight, KeyRound, AlertCircle, CheckCircle2 } from 'lucide-react'
@@ -16,6 +16,12 @@ import { DEMO_ACCOUNTS } from '@/lib/auth/demo-accounts'
 import type { DemoAccount } from '@/lib/auth/demo-accounts'
 
 type Provider = 'google' | 'apple' | 'github'
+
+interface ProviderConfig {
+  id: string
+  label: string
+  enabled: boolean
+}
 
 const PROVIDER_META: Record<Provider, { label: string; icon: React.ReactNode }> = {
   google: {
@@ -74,6 +80,7 @@ interface Props {
 
 export function SignInForm({ devMode }: Props) {
   const router = useRouter()
+  const searchParams = useSearchParams()
   const [mode, setMode] = useState<'password' | 'magic'>('password')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
@@ -82,34 +89,93 @@ export function SignInForm({ devMode }: Props) {
   const [oauthBusy, setOauthBusy] = useState<Provider | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [magicSent, setMagicSent] = useState(false)
+  const [enabledProviders, setEnabledProviders] = useState<ProviderConfig[] | null>(null)
   const passwordRef = useRef<HTMLInputElement>(null)
   const formRef = useRef<HTMLFormElement>(null)
+  const [csrfToken, setCsrfToken] = useState('')
+
+  // Fetch the NextAuth CSRF token (sets the csrf cookie + gives us the token
+  // to include in the hidden form). We use a traditional HTML form POST
+  // instead of next-auth/react's signIn() because signIn() uses fetch(), and
+  // some browsers (especially headless / Chromium) don't reliably process
+  // Set-Cookie headers from fetch responses. A native form POST causes a full
+  // page navigation, and the browser always processes the 302 Set-Cookie.
+  useEffect(() => {
+    fetch('/api/auth/csrf', { cache: 'no-store' })
+      .then((r) => r.json())
+      .then((d: { csrfToken?: string }) => setCsrfToken(d.csrfToken ?? ''))
+      .catch(() => {})
+  }, [])
+
+  // Surface NextAuth redirect-back errors (e.g. CredentialsSignin).
+  useEffect(() => {
+    const errParam = searchParams.get('error')
+    if (errParam) {
+      const messages: Record<string, string> = {
+        CredentialsSignin: 'Invalid email or password.',
+        Configuration: 'Authentication configuration error. Contact support.',
+        AccessDenied: 'Access denied. Your account may be suspended.',
+        Verification: 'The sign-in link is invalid or has expired.',
+      }
+      setError(messages[errParam] || `Sign-in failed: ${errParam}`)
+    }
+  }, [searchParams])
+
+  // Fetch the runtime-enabled auth provider list (one-time). The signin UI
+  // renders OAuth + magic-link buttons only when their env vars are configured.
+  useEffect(() => {
+    let cancelled = false
+    fetch('/api/auth/providers', { cache: 'no-store' })
+      .then((r) => r.json())
+      .then((d: { providers?: ProviderConfig[] }) => {
+        if (!cancelled && Array.isArray(d.providers)) {
+          setEnabledProviders(d.providers)
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setEnabledProviders([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  const providerEnabled = useCallback(
+    (id: string): boolean => {
+      if (!enabledProviders) return false
+      return enabledProviders.some((p) => p.id === id && p.enabled)
+    },
+    [enabledProviders],
+  )
+
+  const magicEnabled = providerEnabled('email')
+  const anyOauthEnabled =
+    providerEnabled('google') || providerEnabled('apple') || providerEnabled('github')
+  const enabledOauthList = (['google', 'apple', 'github'] as Provider[]).filter((p) =>
+    providerEnabled(p),
+  )
 
   const submit = useCallback(
-    async (e: React.FormEvent) => {
+    (e: React.FormEvent) => {
       e.preventDefault()
+      if (!csrfToken) {
+        setError('Security token not loaded yet. Please try again.')
+        return
+      }
       setError(null)
       setBusy(true)
-      try {
-        const res = await signIn('credentials', {
-          email,
-          password,
-          remember: String(remember),
-          redirect: false,
-        })
-        if (!res || res.error) {
-          setError(res?.error || 'Sign-in failed. Check your credentials.')
-          return
-        }
-        router.push('/')
-        router.refresh()
-      } catch (err) {
-        setError(err instanceof Error ? err.message : 'Sign-in failed.')
-      } finally {
-        setBusy(false)
+      // Native form submission — the browser POSTs to
+      // /api/auth/callback/credentials as a full page navigation (not fetch).
+      // The server's 302 response includes Set-Cookie for the session token,
+      // which the browser reliably processes during a full navigation.
+      // On failure, NextAuth redirects back to /auth/signin?error=...
+      if (formRef.current) {
+        formRef.current.action = '/api/auth/callback/credentials'
+        formRef.current.method = 'POST'
+        formRef.current.submit()
       }
     },
-    [email, password, remember, router],
+    [csrfToken],
   )
 
   const submitMagic = useCallback(
@@ -152,10 +218,15 @@ export function SignInForm({ devMode }: Props) {
     setError(null)
     setMode('password')
     setMagicSent(false)
-    // Auto-submit next tick after state flushes.
-    setTimeout(() => {
-      formRef.current?.requestSubmit()
-    }, 0)
+    // Wait two animation frames to ensure React has flushed the email/password
+    // state into the DOM <input> values before the native form.submit() reads
+    // them. requestSubmit() triggers our onSubmit handler which calls the
+    // native form.submit().
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        formRef.current?.requestSubmit()
+      })
+    })
   }, [])
 
   return (
@@ -171,33 +242,37 @@ export function SignInForm({ devMode }: Props) {
 
       {/* Card */}
       <Card className="p-6 bg-card/80 backdrop-blur border-border/70 shadow-xl">
-        {/* Mode toggle */}
-        <div className="flex rounded-lg bg-muted/50 p-1 mb-5">
-          <button
-            type="button"
-            onClick={() => { setMode('password'); setMagicSent(false); setError(null) }}
-            className={cn(
-              'flex-1 flex items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors',
-              mode === 'password'
-                ? 'bg-background text-foreground shadow-sm'
-                : 'text-muted-foreground hover:text-foreground',
+        {/* Mode toggle — hide magic-link tab when SMTP isn't configured */}
+        {(magicEnabled || enabledProviders === null) && (
+          <div className="flex rounded-lg bg-muted/50 p-1 mb-5">
+            <button
+              type="button"
+              onClick={() => { setMode('password'); setMagicSent(false); setError(null) }}
+              className={cn(
+                'flex-1 flex items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors',
+                mode === 'password'
+                  ? 'bg-background text-foreground shadow-sm'
+                  : 'text-muted-foreground hover:text-foreground',
+              )}
+            >
+              <Lock className="h-3.5 w-3.5" /> Password
+            </button>
+            {magicEnabled && (
+              <button
+                type="button"
+                onClick={() => { setMode('magic'); setMagicSent(false); setError(null) }}
+                className={cn(
+                  'flex-1 flex items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors',
+                  mode === 'magic'
+                    ? 'bg-background text-foreground shadow-sm'
+                    : 'text-muted-foreground hover:text-foreground',
+                )}
+              >
+                <KeyRound className="h-3.5 w-3.5" /> Magic link
+              </button>
             )}
-          >
-            <Lock className="h-3.5 w-3.5" /> Password
-          </button>
-          <button
-            type="button"
-            onClick={() => { setMode('magic'); setMagicSent(false); setError(null) }}
-            className={cn(
-              'flex-1 flex items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors',
-              mode === 'magic'
-                ? 'bg-background text-foreground shadow-sm'
-                : 'text-muted-foreground hover:text-foreground',
-            )}
-          >
-            <KeyRound className="h-3.5 w-3.5" /> Magic link
-          </button>
-        </div>
+          </div>
+        )}
 
         {error && (
           <div className="mb-4 flex items-start gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
@@ -208,12 +283,17 @@ export function SignInForm({ devMode }: Props) {
 
         {mode === 'password' ? (
           <form ref={formRef} onSubmit={submit} className="space-y-4">
+            {/* Hidden fields for native form POST to NextAuth credentials callback */}
+            <input type="hidden" name="csrfToken" value={csrfToken} />
+            <input type="hidden" name="callbackUrl" value="/" />
+            <input type="hidden" name="remember" value={String(remember)} />
             <div className="space-y-1.5">
               <Label htmlFor="email" className="text-xs">Email</Label>
               <div className="relative">
                 <Mail className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
                 <Input
                   id="email"
+                  name="email"
                   type="email"
                   autoComplete="email"
                   required
@@ -239,6 +319,7 @@ export function SignInForm({ devMode }: Props) {
                 <Lock className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
                 <Input
                   id="password"
+                  name="password"
                   ref={passwordRef}
                   type="password"
                   autoComplete="current-password"
@@ -306,30 +387,34 @@ export function SignInForm({ devMode }: Props) {
           </form>
         )}
 
-        {/* Divider */}
-        <div className="my-5 flex items-center gap-3">
-          <div className="h-px flex-1 bg-border" />
-          <span className="text-[10px] uppercase tracking-widest text-muted-foreground">or continue with</span>
-          <div className="h-px flex-1 bg-border" />
-        </div>
+        {/* Divider — only when at least one OAuth provider is enabled */}
+        {anyOauthEnabled && (
+          <div className="my-5 flex items-center gap-3">
+            <div className="h-px flex-1 bg-border" />
+            <span className="text-[10px] uppercase tracking-widest text-muted-foreground">or continue with</span>
+            <div className="h-px flex-1 bg-border" />
+          </div>
+        )}
 
-        {/* OAuth */}
-        <div className="grid grid-cols-3 gap-2">
-          {(Object.keys(PROVIDER_META) as Provider[]).map((p) => (
-            <Button
-              key={p}
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={oauthBusy !== null}
-              onClick={() => oauth(p)}
-              className="gap-1.5"
-            >
-              {oauthBusy === p ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : PROVIDER_META[p].icon}
-              <span className="text-[11px]">{PROVIDER_META[p].label}</span>
-            </Button>
-          ))}
-        </div>
+        {/* OAuth — only render buttons for providers enabled via env vars */}
+        {anyOauthEnabled && (
+          <div className={cn('grid gap-2', enabledOauthList.length === 1 ? 'grid-cols-1' : enabledOauthList.length === 2 ? 'grid-cols-2' : 'grid-cols-3')}>
+            {enabledOauthList.map((p) => (
+              <Button
+                key={p}
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={oauthBusy !== null}
+                onClick={() => oauth(p)}
+                className="gap-1.5"
+              >
+                {oauthBusy === p ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : PROVIDER_META[p].icon}
+                <span className="text-[11px]">{PROVIDER_META[p].label}</span>
+              </Button>
+            ))}
+          </div>
+        )}
       </Card>
 
       {/* Footer */}

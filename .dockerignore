@@ -1,0 +1,53 @@
+# Build artefacts
+node_modules
+.next
+out
+build
+dist
+
+# Version control
+.git
+.gitignore
+.gitattributes
+
+# Local databases & logs (never bake into an image)
+db/*.db
+db/*.db-journal
+db/*.sqlite
+db/*.sqlite-journal
+dev.log
+server.log
+*.log
+
+# Editor / OS
+.DS_Store
+.idea
+.vscode
+*.swp
+
+# Sandbox / preview artefacts
+agent-ctx
+download
+examples
+mini-services
+.zscripts
+preview-*
+*.png
+tool-results
+
+# Docker
+Dockerfile
+.dockerignore
+docker-compose*.yml
+
+# Environment files (secrets must never enter the image)
+.env
+.env.*
+!.env.example
+
+# Misc
+README.md
+DEPLOYMENT.md
+worklog.md
+docs
+migrations

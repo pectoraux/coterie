@@ -67,26 +67,30 @@ export async function POST(req: Request) {
       data: { conversationId, senderId: me.id, body: text, kind },
     })
 
-    // Simulated reply (kept identical to the legacy behaviour).
-    const conv = await db.conversation.findUnique({
-      where: { id: conversationId },
-    })
-    if (conv) {
-      const partnerId = conv.userAId === me.id ? conv.userBId : conv.userAId
-      setTimeout(async () => {
-        try {
-          await db.message.create({
-            data: {
-              conversationId,
-              senderId: partnerId,
-              body: 'Understood. Talk soon.',
-              kind: 'text',
-            },
-          })
-        } catch {
-          /* best-effort */
-        }
-      }, 1200)
+    // Simulated reply — only in DEMO_ENVIRONMENT mode. In production,
+    // messages are delivered to the partner via WebSocket/push and the partner
+    // responds themselves. This auto-reply makes the demo feel alive.
+    if (process.env.DEMO_ENVIRONMENT !== 'false') {
+      const conv = await db.conversation.findUnique({
+        where: { id: conversationId },
+      })
+      if (conv) {
+        const partnerId = conv.userAId === me.id ? conv.userBId : conv.userAId
+        setTimeout(async () => {
+          try {
+            await db.message.create({
+              data: {
+                conversationId,
+                senderId: partnerId,
+                body: 'Understood. Talk soon.',
+                kind: 'text',
+              },
+            })
+          } catch {
+            /* best-effort */
+          }
+        }, 1200)
+      }
     }
 
     return NextResponse.json({

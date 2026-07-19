@@ -1,0 +1,300 @@
+  * Appendix B — glossary (Twin Token, Holder, Owner, Upkeep, Reserve, Escrow, Platform fee, ProximityAdapter, PaymentProvider, OutboxEvent, Saga, IdempotencyKey, RecommendationSnapshot).
+  * Revision history table.
+- Used Mermaid-style diagrams in fenced code blocks where helpful (layer diagram, deposit flow sequence, apply→accept→activate→cycle-paid sequence). Used tables extensively for transition tables, model groups, demo accounts, fee splits, scorers, admin tabs, env vars. Included code examples for the FSM interface, `PaymentProvider` interface, `WalletService` API, `notify` flow, password hashing.
+- Ran `cd /home/z/my-project && bun run lint 2>&1 | tail -10` → exit 0, clean (only the `$ eslint .` line printed, no errors). Docs are not linted (`.md` files are outside the ESLint source scope) — confirming the project's lint baseline is preserved.
+
+Stage Summary:
+- Artifact: `/home/z/my-project/docs/ARCHITECTURE.md` (~2613 lines, ~150KB) — single comprehensive architecture document covering all 21 required sections + 2 appendices + revision history.
+- All field names, state enums, transition tables, event types, permission keys, demo accounts, and API route paths verified against the actual source code (not just the worklog narrative).
+- Lint clean (`bun run lint` exits 0). No source files modified — this task was documentation-only.
+- Worklog entry appended (this section). Agent-ctx work record written to `/home/z/my-project/agent-ctx/P13-docs.md`.
+
+---
+Task ID: P14
+Agent: full-stack-developer (security hardening + API middleware)
+Task: Build production security hardening + composable API middleware infrastructure (7 files) without rewriting existing routes.
+
+Work Log:
+- Read shared worklog (P2–P12) + agent-ctx files for architecture context: `@/lib/auth/session` (AuthError with statusCode, requireUser/requirePermission/getCurrentUser), `@/lib/auth/permissions` (userHasPermission), `@/lib/crypto` (sha256, newRequestId), `@/lib/audit` (auditLog), `@/lib/payment/errors` (PaymentError/InsufficientFundsError/IdempotencyConflictError), `@/lib/state-machine` (InvalidTransitionError), `@/lib/domain-engine/state-machines` (NotFoundError), `@/lib/domain-engine/meeting-service` (meetingService.detectFraud → FraudDetectionResult), `@/lib/notifications` (notify), `@/lib/types.ts` (existing UI DTO shapes), `prisma/schema.prisma` (Device/Session/User/WalletTransaction/AuditLog models). Confirmed no existing `src/middleware.ts`, `src/lib/api/`, or `src/lib/security/` dirs.
+
+Files created (7):
+
+1. `src/lib/api/errors.ts` — Centralized error hierarchy.
+   - `ApiError` base class (statusCode + code + details, prototype chain restored).
+   - New: `ForbiddenError` (403), `ValidationError` (400, carries `fieldErrors` map), `ConflictError` (409), `RateLimitError` (429, carries `retryAfter`).
+   - Re-exports (coordination — avoids duplication): `AuthError` from `@/lib/auth/session`, `NotFoundError` from `@/lib/domain-engine/state-machines`, `PaymentError`/`InsufficientFundsError`/`IdempotencyConflictError` from `@/lib/payment/errors`, `InvalidTransitionError` from `@/lib/state-machine`.
+   - `API_ERROR_CLASSES` bag for runtime instanceof checks.
+
+2. `src/lib/api/validation.ts` — Zod v4 validation.
+   - `validateBody<T>(schema, body)` — safeParse → throws `ValidationError` with per-field error details on failure.
+   - `validateQuery<T>(schema, url)` — parses URLSearchParams (handles repeated keys as arrays) → safeParse.
+   - `parsePagination(url)` — convenience wrapper.
+   - Common schemas: `paginationSchema` ({ cursor?: string, limit: coerce.number 1..100 default 20 }), `idSchema`, `emailSchema` (lowercase+trim), `passwordSchema` (min 8), `moneySchema` (positive, max 1M), `currencySchema` (enum tUSD/tEUR/tGHS/tNGN/tKES).
+   - `zodErrorToValidationError` helper flattens `error.issues` into `{ fieldPath: string[] }`.
+
+3. `src/lib/api/dto.ts` — Typed DTOs + Prisma→DTO mappers.
+   - Interfaces: `ProfileDTO`, `ProfileOwnerDTO`, `ApplicationDTO`, `PartnershipDTO`, `WalletDTO`, `TransactionDTO`, `VerificationDTO`, `RatingDTO`, `MeetingDTO`, `SwapDTO`, `LotteryDTO`, `MessageDTO`, `NotificationDTO`, `PaginatedResult<T>`.
+   - Mappers (`toProfileDTO`, `toApplicationDTO`, `toPartnershipDTO`, `toTransactionDTO`, `toVerificationDTO`, `toRatingDTO`, `toMeetingDTO`, `toSwapDTO`, `toLotteryDTO`, `toMessageDTO`, `toNotificationDTO`, `toWalletDTO`) — all defensively default missing relations to `null`/`[]`/`0` so callers don't need a specific include-set.
+   - State→status mapping helpers (single point of change for UI compat): `applicationStateToStatus` (draft/submitted→pending, negotiating→countered, accepted→accepted, rejected/expired/cancelled→rejected), `meetingStateToStatus` (handshaking/measuring/pending→pending, syncing/synced→synced, failed/expired→failed), `swapStateToStatus` (accepted/effective→accepted, rejected/expired/cancelled→rejected), `lotteryStateToStatus` (cancelled→completed).
+   - Partnership exposes `pricePaid` (mapped from `pricePerCycle`) + `status` (mapped from `state`) + `active` (backward compat) + optional `role`.
+   - MessageDTO carries `mine: boolean` (chat-view expects `Message & { mine }`).
+   - All Date fields → ISO strings; all JSON `data` fields parsed where applicable.
+
+4. `src/lib/api/middleware.ts` — Composable Koa-style middleware system.
+   - Types: `ApiContext` ({ req, user, requestId, correlationId, ip, userAgent, body }), `Handler`, `Middleware`.
+   - `withMiddleware(...middlewares)` → `(handler) => (req) => Promise<Response>` — composes via reduceRight so leftmost middleware runs outermost.
+   - `problemJson(status, title, detail, ctx, extra?)` — builds RFC 7807 problem+json Response with requestId+correlationId.
+   - `requestContext()` — extracts requestId (x-request-id header or newRequestId), correlationId (x-correlation-id or same as requestId), ip (x-forwarded-for first hop or x-real-ip), userAgent; parses JSON body for non-GET/HEAD (via `req.clone().json()` so original body stays available).
+   - `rateLimit({ windowMs, max, keyFn? })` — in-memory sliding-window limiter (Map<key, number[]>), keyed by `ip::userId` by default; returns 429 problem+json with `retryAfter` (seconds) when exceeded. Exports `apiRateLimit` (100/min) + `authRateLimit` (10/min).
+   - `errorBoundary()` — catches all errors, logs with requestId+correlationId, maps to problem+json: AuthError→its statusCode (401|403), ForbiddenError→403, NotFoundError→404, InvalidTransitionError/IdempotencyConflictError→409, InsufficientFundsError/PaymentError→422, ValidationError→400 (with fieldErrors), RateLimitError→429, ApiError→its statusCode, others→500.
+   - `auditMiddleware()` — for non-GET/HEAD/OPTIONS requests with 2xx response, writes an AuditLog entry (action=`api.{method}.{path}`, entityType=`ApiRequest`, entityId=requestId, actorId, ip, userAgent, requestId, correlationId, outcome=success). Best-effort.
+   - `authMiddleware()` — attaches `ctx.user` from getCurrentUser; throws 401/403 (AuthError) on failure.
+   - `permissionMiddleware(key)` — checks userHasPermission; throws 403 on denial.
+   - `apiHandler(handler, { middlewares?, auth?, permission? })` — wires the standard stack: requestContext → errorBoundary → [auth if auth/permission] → [permission if set] → [custom middlewares] → apiRateLimit → auditMiddleware → handler. THE one function routes should use.
+
+5. `src/lib/security/device.ts` — Device fingerprinting + session security.
+   - `computeFingerprint(req)` — sha256 of `userAgent | accepted-language | /24-ip-prefix` (IPv4 /24, IPv6 /64 for stability across DHCP reassignments).
+   - `recordDevice(userId, fingerprint, label?, platform?)` — upserts Device row (trusted=false on create, updates lastSeenAt + optional label/platform).
+   - `listDevices(userId)` — newest-first for device management UI.
+   - `revokeDevice(deviceId, userId)` — marks trusted=false + revokes sessions linked via Session.deviceId; throws NotFoundError if device doesn't belong to user.
+   - `revokeAllSessions(userId, exceptSessionToken?)` — "logout everywhere"; updateMany with NOT clause to preserve the current session.
+
+6. `src/lib/security/fraud.ts` — Fraud detection hooks.
+   - `recordFailedAttempt(userId)` / `recordSuccessfulAttempt(userId)` — in-memory Map<userId, number[]> tracking failure timestamps.
+   - `checkAccountLockout(userId)` — if 5+ failures in 15 min, sets User.status='locked' (updateMany with `status: { not: 'locked' }` for idempotency), fires `account.locked` notification, clears the counter. Returns `{ locked, reason? }`. Never throws.
+   - `detectPaymentFraud(userId, amount)` — queries last 20 completed deposits; flags if amount > 10× historical average, or >3 deposits in last hour, or large first deposit (>5000) with no history. Returns `{ risk: 'low'|'medium'|'high', reasons: string[] }` (2+ reasons=high, 1=medium).
+   - `detectMeetingFraud(meetingId)` — thin re-export of `meetingService.detectFraud` (GPS/BLE/duration/signature/duplicate-day checks). Re-exports `FraudDetectionResult` type.
+
+7. `src/middleware.ts` — Next.js edge middleware (edge-runtime compatible, no Node built-ins/Prisma).
+   - Security headers on every response: X-Content-Type-Options: nosniff, X-Frame-Options: DENY, Referrer-Policy: strict-origin-when-cross-origin, Permissions-Policy: geolocation=(self), camera=(), microphone=(). Strict-Transport-Security (max-age=63072000; includeSubDomains; preload) in production only.
+   - CSRF guard: for non-GET/HEAD/OPTIONS requests to /api/* (except /api/auth/*), if Origin header is present, it must match Host (parsed via `new URL(origin).host`). Returns 403 problem+json on mismatch. Absent Origin (non-browser clients) allowed through — not a CSRF vector.
+   - Rate-limit POST /api/auth/callback/credentials: 10/min per IP via edge-compatible in-memory sliding-window limiter (Map<ip, number[]>). Returns 429 problem+json with Retry-After header.
+   - `config.matcher` excludes _next/static, _next/image, favicon, icon-, manifest, robots.
+   - Note: Next.js 16 emits a deprecation warning ("middleware" → "proxy" convention) but the middleware works correctly; kept as `src/middleware.ts` per task spec.
+
+Verification (end-to-end):
+- `bun run lint` → 0 errors (clean).
+- Dev server compiles cleanly after adding all 7 files (no compilation errors in dev.log).
+- Security headers verified: `curl -sI /api/config` returns all 4 security headers (x-content-type-options, x-frame-options, referrer-policy, permissions-policy).
+- CSRF verified: POST /api/wallet with `Origin: http://evil.example.com` → 403 `{"detail":"CSRF check failed: origin mismatch."}`; POST /api/wallet with same-origin Origin → passes through to route handler (returns 400 "Invalid amount" from the route, proving middleware didn't block).
+- Rate limit verified: 12 rapid POSTs to /api/auth/callback/credentials → requests 1-10 return 302 (NextAuth redirect on failed login), requests 11-12 return 429 (rate limited).
+- Existing routes unaffected: GET /auth/signin → 200, GET /api/config → 200, GET /api/auth/providers → 200, GET /api/auth/csrf → 200, GET /api/me → 200, GET /api/discovery → 200, etc. All pre-existing routes continue to work — the middleware only adds headers + CSRF + rate-limit, and the CSRF check passes for same-origin browser requests (which include Origin automatically).
+- No existing API routes were rewritten (per task constraint) — the new middleware infrastructure is available for future route migrations.
+
+Notes / hand-offs:
+- The `src/middleware.ts` file triggers a Next.js 16 deprecation warning suggesting `src/proxy.ts` instead. The middleware convention still works correctly in v16.1.3. A future task can rename to `proxy.ts` if desired (the API is identical).
+- `apiHandler` is the recommended entry point for new routes: `export const POST = apiHandler(async (ctx) => Response.json({...}), { auth: true, permission: 'wallet.deposit' })`. New routes get requestContext + errorBoundary + auth + permission + rateLimit + auditMiddleware for free.
+- The CSRF check allows requests with no Origin header (non-browser clients like curl). This is intentional — CSRF targets browsers, and browser POSTs always include Origin. If stricter checking is needed, a future task can require a NextAuth CSRF token for absent-Origin requests.
+- `revokeDevice` revokes sessions via `Session.deviceId` — but the current NextAuth credentials provider (nextauth.ts) doesn't populate `deviceId` on session creation. A future task can set `deviceId` during sign-in to make per-device revocation fully functional. `revokeAllSessions` works today (matches by userId).
+- `detectPaymentFraud` uses simple heuristics (10× average, >3/hour frequency). Wallet routes can call it and require admin approval when `risk === 'high'`.
+- All new files are server-only (no `'use client'`). The edge middleware (`src/middleware.ts`) uses only Web APIs (Headers, URL, Map) — no Node built-ins, no Prisma.
+
+---
+Task ID: root-prod
+Agent: main (Z.ai Code)
+Task: Convert Coterie prototype into production-grade application
+
+Work Log:
+- Extended Prisma schema from ~12 to 40+ models: auth (User/Account/Session/Device/VerificationToken/Permission/RolePermission), wallet/payments (Wallet/LedgerEntry/PaymentIntent/Deposit/Withdrawal/Transfer/WebhookEvent), events (OutboxEvent/Saga/IdempotencyKey), partnership domain (Application/Offer/CounterOffer/Partnership/MonthlyCycle/PaymentSchedule), verification (Request/Appointment/Evidence/Result/Badge/Provider/Agent), ratings (Rating/RatingConfig), meetings (Meeting/AuditLog), swaps/lotteries (state fields), comms (Message/TypingIndicator/Report), notifications (Notification/Preference), admin (AuditLog/AuditLogRelation/FeatureFlag/AppConfig/RecommendationSnapshot/ApiKey)
+- Built auth: NextAuth v4 (credentials+magic+Google/Apple/GitHub), JWT sessions, device tracking, database-driven Role+Permission catalog (9 roles, 35 permissions), session.ts helpers (requireUser/requirePermission/requireRole/requireAdmin), comprehensive seed with 21 demo accounts across all roles
+- Built payment abstraction: PaymentProvider interface (9 methods) + MockBlockchainPaymentProvider + registry + WalletService (sole business entry point, atomic+idempotent+audited, ledger entries) + webhook handler. Blockchain never leaks into business layer.
+- Built event-driven core: 37 domain event types, transactional OutboxEvent, EventBus dispatcher, Saga manager, withIdempotency, 5 cross-aggregate handlers
+- Built generic StateMachine engine + 7 domain machines (Application/Partnership/VerificationRequest/Meeting/Swap/Lottery/MonthlyCycle) with guards + onEnter hooks + outbox emission
+- Built subscription engine (cycles/schedule/revenue distribution/activate saga/processCycle/renew/terminate/monthly payout gated by rating)
+- Built rating engine (subscriber + owner, configurable weights, payout %, acceptance probability) + recommendation engine (9 scorers, weighted blend, snapshot cache, replaceable for ML)
+- Built verification service (full lifecycle, evidence hashing, private medical reports, expiration) + meeting service (ProximityAdapter interface for native BLE, WebAdapter fallback, fraud detection, signed proofs, offline sync, audit log)
+- Built audit logging (who/what/when/before/after/IP/device/requestId/correlationId) + notification service (5 channels, preferences, pluggable adapters)
+- Migrated all 14 API routes to auth + new schema + event-driven services (preserved UI response shapes)
+- Built Demo Login screen (dev mode, 16 one-click accounts) + Admin Portal (10 tabs: overview/users/applications/partnerships/wallets/verifications/meetings/lotteries/config/audit) + 11 admin API routes
+- Built security: edge middleware (security headers + CSRF same-origin + rate limit on auth), API middleware (requestContext/rateLimit/errorBoundary/audit/problem+json), zod validation, DTOs, device fingerprinting, fraud detection, account lockout
+- Wrote 2613-line ARCHITECTURE.md covering all 21 sections
+- Verified E2E: login as Alex→discover→apply→partnerships→wallet deposit (atomic pipeline)→admin portal (KPIs+audit log). CSRF blocks cross-origin (403), security headers applied, all 8 views render with 0 errors.
+
+Stage Summary:
+- 37 lib files, 28 API routes, 40+ Prisma models, 9 roles, 35 permissions, 37 event types, 7 state machines, 16 demo accounts
+- Lint clean, dev server running, all golden paths browser-verified
+- UI unchanged; production architecture lives underneath
+
+---
+Task ID: D5-D7
+Agent: full-stack-developer (PaySwap integration)
+Task: Integrate PaySwap as an external blockchain-backed payment provider — REST client, webhook infrastructure, wallet reconciliation. The app must NOT mint/burn tokens, sign transactions, or touch Stellar directly; all blockchain work is PaySwap's job, delivered via REST + webhooks.
+
+Work Log:
+- Read the existing payment abstraction to understand the contracts: `provider.ts` (PaymentProvider interface — 9 methods: createWallet, getBalance, chargeFiat, mintTokens, burnTokens, payoutFiat, transfer, verifyWebhook, getTransaction), `mock-provider.ts` (synchronous in-process impl), `registry.ts` (provider map + AppConfig-driven resolution), `wallet-service.ts` (1591-line business entry point — deposit/withdraw/transfer/lock/release with 3-phase atomic intent pipeline + idempotency + outbox events), `webhooks.ts` (generic processWebhook), `errors.ts` (PaymentError hierarchy). Confirmed WalletService is the SOLE business entry point; PaySwap must slot in via the PaymentProvider interface + registry without breaking the mock path.
+
+- Created `src/lib/payment/providers/payswap/` (canonical implementation lives in src so `@/lib/...` path aliases work) + `services/payments/README.md` + `services/payments/providers/payswap/README.md` documenting the structure.
+
+- `errors.ts` (payswap): `PaySwapNotConfiguredError` (env missing — registry catches + falls back to mock), `PaySwapApiError` (statusCode, code, details, requestId).
+
+- `client.ts` (PaySwapClient): low-level REST client using Node 20+ built-in `fetch` (no axios). Reads `PAYSWAP_API_URL`, `PAYSWAP_API_KEY`, `PAYSWAP_ENVIRONMENT`, `PAYSWAP_WEBHOOK_SECRET` from env. `request<T>()` helper with 30s AbortController timeout, 3-attempt exponential backoff on 5xx/429/network errors, structured logging (`[PaySwap] METHOD path status durMs reqId`), Bearer auth + `X-PaySwap-Environment` + `Idempotency-Key` headers. Methods: createCustomerWallet, getWallet, getBalance, createDepositIntent, getDepositIntent, confirmDeposit, createWithdrawalRequest, transfer, getTransaction, getTransactionHistory, createPaymentSession — each JSDoc'd with the PaySwap REST contract. `createPaySwapClient()` factory throws `PaySwapNotConfiguredError` if env missing; `isPaySwapConfigured()` probe for the registry.
+
+- `webhook-handler.ts` (PaySwapWebhookHandler): `verifySignature()` — HMAC-SHA256 of raw body with `PAYSWAP_WEBHOOK_SECRET`, compared via `timingSafeEqual` (documented signing scheme). `parseWebhook()` — verify + parse into typed `PaySwapWebhookEvent` ({ id, type, createdAt, data }). `handleWebhookEvent()` dispatcher → 8 typed handlers (deposit.completed/failed, withdrawal.completed/failed, transfer.completed, wallet.balance_updated, payout.completed/failed), each IDEMPOTENT (re-checks target intent status before mutating). deposit.completed credits wallet + LedgerEntry + WalletTransaction + DepositCompleted outbox + notification + twinBalance sync. withdrawal.completed debits lockedBalance. withdrawal.failed releases reserved funds (locked→free) + refund LedgerEntry. wallet.balance_updated triggers reconciliation.
+
+- `provider.ts` (PaySwapPaymentProvider implements PaymentProvider): `name='payswap'`, `supportedChains=['Stellar']`. createWallet→client.createCustomerWallet, getBalance→client.getBalance, chargeFiat→client.createDepositIntent, payoutFiat→client.createWithdrawalRequest, transfer→client.transfer, verifyWebhook→parseWebhook, getTransaction→client.getTransaction. **mintTokens + burnTokens THROW `UnsupportedOperationError`** — documented why (PaySwap mints/burns as a side-effect of deposit/withdrawal webhooks; the app must never mint/burn directly — breaks the audit invariant). Lazy client construction (singleton never throws at import time). Exported `paySwapPaymentProvider` singleton.
+
+- `wallet-provider.ts` (PaySwapWalletProvider): higher-level facade. `ensurePaySwapWallet()` — find-or-create Wallet row + provision PaySwap customer wallet, stores providerWalletId/providerAddress/network/lastSyncedAt. `initiateDeposit()` — Phase 1 (idempotency + PaymentIntent reserved→validated + DepositIntent) + Phase 2 (client.createDepositIntent, store payswapIntentId on providerChargeId) + Phase 3 (mark transferring, NO wallet credit — webhook does that). Returns `{ status:'pending', hostedUrl?, balanceAfter }`. `initiateWithdrawal()` — reserve funds (free→locked) + create intent + client.createWithdrawalRequest, mark transferring, NO locked debit (webhook does that). `getDepositStatus()`/`getWithdrawalStatus()` polling fallback.
+
+- `index.ts`: barrel re-exporting client, errors, webhook handler, provider, wallet-provider. Renamed client's `PaySwapWithdrawalResult` → `PaySwapWithdrawalResponse` to avoid a name collision with wallet-provider's `PaySwapWithdrawalResult`.
+
+- Added `UnsupportedOperationError` to `src/lib/payment/errors.ts` (code 'UNSUPPORTED_OPERATION', HTTP 400) — documented the PaySwap mint/burn invariant.
+
+- Edited `registry.ts`: static import of `paySwapPaymentProvider` + `isPaySwapConfigured`; registration wrapped in try/catch — if env missing, logs warning + skips registration (mock stays registered always). `resolveProviderName` enhanced: if configured provider is 'payswap' but not registered, falls back to 'mock' with console.warn. Added `isProviderRegistered()` helper.
+
+- Created `src/app/api/webhooks/payswap/route.ts`: POST handler — reads raw body (`await req.text()`), extracts `X-PaySwap-Signature`, calls `parseWebhook`, returns 401 on verification failure. Idempotent on `WebhookEvent.externalId` (duplicate → 200). Stores WebhookEvent row (processed=false), calls `handleWebhookEvent` synchronously (returns 500 on handler error so PaySwap retries; handler is idempotent so retries are safe), marks processed=true on success. `export const dynamic = 'force-dynamic'`. GET health probe too.
+
+- Edited `src/middleware.ts`: added `/api/webhooks/` to the CSRF exclusion (webhooks are server-to-server, no Origin, no session — they carry their own HMAC signature).
+
+- Enhanced `webhooks.ts`: added replay protection (parses `createdAt` from payload; if >5min old, flags `stale=true` on WebhookEvent row but still processes). Added `listWebhookEvents(filter)` for admin UI (paginated, filterable by provider/eventType/processed/stale/since). Added `reprocessWebhook(eventId)` for manual retry (re-dispatches via provider-specific handler; idempotent at data layer).
+
+- Edited `prisma/schema.prisma`: extended `Wallet` model with `network String?`, `externalCustomerId String?`, `lastSyncedAt DateTime?` + relations to new models + `@@index([providerWalletId])`. Added 4 new models: `WalletAddress` (per-network deposit address), `SupportedNetwork` (catalog), `BalanceSnapshot` (point-in-time app vs provider balance comparison), `ReconciliationJob` (reconciliation run state). Added `stale Boolean @default(false)` + `@@index([stale])` to `WebhookEvent`. Ran `bun run db:push` — schema synced cleanly (all nullable/defaulted additions, no data loss).
+
+- Created `src/lib/payment/reconciliation.ts`: `reconcileWallet(walletId)` — reads app balance (Wallet.balance + lockedBalance), reads PaySwap balance via `paySwapWalletProvider.getPaySwapBalance()`, creates ReconciliationJob + BalanceSnapshot, marks matched/mismatched (tolerance 0.01). On mismatch: creates admin Notifications (type='reconciliation_mismatch' to ADMIN/SUPER_ADMIN/FINANCE users) + AuditLog entry. `reconcileAllWallets()` — iterates all PaySwap-linked wallets (for the worker). `getReconciliationJobs(filter)` admin view. Graceful skip if PaySwap not configured.
+
+- Wired PaySwap into `WalletService.deposit()` + `withdraw()`: minimal branch — resolve provider once at the top; if `provider.name === 'payswap'`, delegate to `paySwapWalletProvider.initiateDeposit/Withdrawal` (async, webhook-driven, returns `status:'pending'`) and return early WITHOUT calling mintTokens/burnTokens (the webhook handler credits/debits when `deposit.completed`/`withdrawal.completed` arrives). If `provider.name === 'mock'`, keep the existing synchronous chargeFiat+mint / burn+payout flow unchanged. Extended `DepositResult`/`WithdrawalResult` types: `status: 'confirmed' | 'pending'` + `hostedUrl?` on DepositResult. Documented the branch with a clear comment block. Removed the now-duplicate `getProvider()` call in the mock path (reuses the one resolved at the top).
+
+- Updated `src/app/api/wallet/route.ts` POST: returns `{ ok, intentId, hostedUrl?, status, steps, amount }` — `hostedUrl` is undefined for mock (UI ignores), present for PaySwap (UI would redirect to hosted checkout).
+
+Verification:
+- `bun run lint` — passes clean (0 errors). Fixed one parsing error (`const { type X } = await import(...)` is invalid syntax — split into separate `import type`).
+- `bun run db:push` — schema synced ("Your database is now in sync with your Prisma schema").
+- `curl /api/health` → 200 (monitoring agent's route, now reachable).
+- `curl /api/config` → 200, returns `paymentProvider: "mock"` (correct — PaySwap env not set, registry fell back to mock).
+- `curl GET /api/webhooks/payswap` → 200 `{"ok":true,"provider":"payswap",...}`.
+- `curl POST /api/webhooks/payswap` (no signature) → 401 `{"error":"Signature verification failed"}` — HMAC verification working.
+- Mock provider flow unchanged — existing wallet UI / dev experience intact.
+
+Key design decisions:
+1. **PaySwap never mints/burns from the app** — `mintTokens`/`burnTokens` throw `UnsupportedOperationError`. PaySwap mints as a side-effect of `deposit.completed` and burns as a side-effect of `withdrawal.completed`. The webhook handler credits/debits the local ledger when those events arrive. This preserves the audit invariant: app ledger = authoritative for *intent*, PaySwap = authoritative for *execution*.
+2. **WalletService public API unchanged** — only an internal branch added. Existing callers (wallet route, subscription engine, etc.) keep working. `DepositResult`/`WithdrawalResult` extended (not broken) — `status` widened to `'confirmed' | 'pending'`, `hostedUrl?` added.
+3. **Registry fallback** — PaySwap registered only when env present; `resolveProviderName` falls back to mock if configured provider isn't registered. Local dev without PaySwap credentials works end-to-end.
+4. **Webhook route is synchronous** — returns 500 on handler error so PaySwap retries with backoff. Handlers are idempotent (re-check intent status before mutating) so retries are safe. Duplicates (same externalId) return 200 immediately.
+5. **Reconciliation is best-effort** — if PaySwap isn't configured, reconcileWallet marks the job `failed` with a clear reason and does NOT raise mismatch alerts (config issue ≠ drift issue).
+
+---
+Task ID: D2-D4
+Agent: main (Z.ai Code)
+Task: Deployment portability, Docker, database portability
+
+Work Log:
+
+1. Audit & remove Z.ai assumptions
+   - Searched repo for `localhost`, `127.0.0.1`, `:3000`, `21.0.7.241`, `/home/z/`, `z-ai-web-dev-sdk`.
+   - No hardcoded sandbox IP / Z.ai paths in source code (all matches were in `tool-results/`, `agent-ctx/`, `worklog.md` — sandbox artefacts).
+   - The three `localhost` references in `src/lib/api/middleware.ts` and `src/lib/api/validation.ts` are `new URL(url, 'http://localhost')` base-URL parsers for relative URLs — not real host contacts. Left as-is (standard JS pattern).
+   - `nextauth.ts` EmailProvider default `{ host: 'localhost', port: 1025 }` is the dev fallback for a local mailcatcher; in prod `SMTP_HOST` env drives it. Documented in `.env.example`.
+   - `z-ai-web-dev-sdk` dependency: confirmed via grep that NO application code imports it (only present in `package.json` + `bun.lock`). Removed from `package.json` dependencies.
+   - `download/`, `examples/`, `mini-services/`, `.zscripts/`, `agent-ctx/` are sandbox artefacts — left on disk but excluded from the Docker image via `.dockerignore` and not referenced in any deployment doc.
+
+2. `.env.example` (root)
+   - Created with EVERY env var the app reads (DATABASE_URL, NEXTAUTH_SECRET/URL, DEMO_ENVIRONMENT, OAuth providers, SMTP_*, PAYSWAP_*, STORAGE_PROVIDER + S3/GCS/Firebase vars, REDIS_URL/QUEUE_PROVIDER/WORKER_MODE, MEETING_PROOF_*, LOG_LEVEL, SENTRY_DSN, NODE_ENV, PORT) plus the forward-looking PaySwitch / storage / queue vars from the spec template.
+   - Grouped with section-header comments; each var has a one-line description + default.
+   - Verified to parse cleanly via a Python regex check.
+
+3. `docker-compose.yml` (root) — production-like, complete stack
+   - `db` service: `postgres:16-alpine` with named volume `pgdata`, healthcheck (`pg_isready`), env vars (`POSTGRES_USER/PASSWORD/DB` with `${VAR:-default}` interpolation).
+   - `app` service: built from `Dockerfile`, `depends_on: db (service_healthy)`, full env wiring (DATABASE_URL points to postgres with `?schema=public&connection_limit=10&pool_timeout=10`), ports `3000:3000`, healthcheck hitting `/api/health`, `NEXTAUTH_SECRET` is required (`${NEXTAUTH_SECRET:?...}`).
+   - Commented-out `redis` + `worker` services for production queue/scale-out.
+4. `docker-compose.dev.yml` (root) — zero-config SQLite override
+   - Disables the `db` service via `profiles: ["dont-start"]`.
+   - `app` uses `DATABASE_URL=file:/app/db/custom.db`, mounts `./db:/app/db`, runs `prisma db push` instead of `migrate deploy`, sets `DEMO_ENVIRONMENT=true` + a dev `NEXTAUTH_SECRET` default.
+   - Use: `docker compose -f docker-compose.yml -f docker-compose.dev.yml up`.
+   - Both YAMLs validated via Python `yaml.safe_load`.
+
+5. `Dockerfile` (root) — multi-stage production build
+   - Stage 1 `deps`: `node:20-alpine` + `libc6-compat openssl`, installs bun (for seed) + runs `npm ci` (falls back to `npm install` if no lockfile).
+   - Stage 2 `builder`: copies source, runs `npx prisma generate` then `npm run build` (Next.js standalone output).
+   - Stage 3 `runner`: `node:20-alpine` + `tini`/`dumb-init`/`curl`, non-root `nextjs:nodejs` user (uid 1001), copies standalone bundle + `public` + `prisma` + `seed` + `.prisma` client, exposes 3000, `ENTRYPOINT ["/sbin/tini","--"]`, `CMD` runs `prisma migrate deploy && node server.js`, `HEALTHCHECK` curls `/api/health`.
+6. `.dockerignore` (root) — excludes `node_modules`, `.next`, `.git`, `db/*.db*`, `dev.log`, `server.log`, `*.png`, `agent-ctx`, `download`, `examples`, `mini-services`, `.zscripts`, `preview-*`, `tool-results`, `.env`/`.env.*` (but keeps `.env.example`), `Dockerfile`, `docker-compose*.yml`, docs.
+
+7. Database portability — dual-provider schema
+   - Kept `prisma/schema.prisma` as **SQLite** (default dev — `bun run db:push` continues to work unchanged).
+   - Created `prisma/schema.postgres.prisma` as a complete copy with `provider = "postgresql"`. The two files differ ONLY in the provider line (verified via `diff`). Comment headers cross-reference each other.
+   - Prisma emulates `enum` (the `Role` enum) and `Json` (`gpsInitiator`/`gpsReceiver`) on SQLite, so the same model definitions work on both providers. No model changes needed.
+   - Validated the postgres schema with `npx prisma validate --schema prisma/schema.postgres.prisma` → "valid 🚀".
+   - `package.json` scripts:
+     * `db:push` → SQLite (dev, unchanged)
+     * `db:push:prod` → `prisma db push --schema prisma/schema.postgres.prisma`
+     * `db:migrate:deploy` → `prisma migrate deploy --schema prisma/schema.postgres.prisma` (production)
+     * `db:migrate` → `prisma migrate dev` (SQLite dev)
+   - `migrations/README.md` documents: location (`prisma/migrations/` — Prisma convention, not configurable), dev (`db:push`) vs prod (`migrate deploy`) workflow, backward-compatibility rules (additive migrations, split destructive changes across two releases), index review guidance, connection pooling (`?connection_limit=10&pool_timeout=10` + PgBouncer `?pgbouncer=true`).
+8. `seed/` directory
+   - Moved `prisma/seed.ts` → `seed/index.ts` (import paths `../src/lib/...` still resolve since `seed/` is at the same depth as `prisma/`).
+   - Updated the file's "Run with" comment to `npm run db:seed`.
+   - Updated `package.json` `prisma.seed` config → `"bun run seed/index.ts"`.
+   - Added `seed/README.md` with the full 16-account demo table (email/password/role/notes), the seeding contents summary, and the `DEMO_ENVIRONMENT=false` kill-switch note.
+9. `migrations/` directory (root)
+   - Contains `README.md` documenting that Prisma migrations live in `prisma/migrations/` (Prisma convention — no configurable path), with the root `migrations/` dir holding supplementary docs/scripts. Includes the workflow, backward-compat, index review, and PgBouncer sections.
+10. `scripts/` directory — 7 executable bash scripts (all `#!/usr/bin/env bash` + `set -e`):
+    - `dev.sh` — copies `.env.example` → `.env` if missing, runs `prisma db push`, starts `npm run dev`.
+    - `build.sh` — runs `prisma generate` then `npm run build`.
+    - `start.sh` — sets `NODE_ENV=production` + `PORT` (default 3000), runs `prisma migrate deploy` if DATABASE_URL is postgres, then `node .next/standalone/server.js` (falls back to `next start` if standalone missing).
+    - `seed.sh` — `bun run seed/index.ts`.
+    - `migrate.sh` — `prisma migrate deploy --schema prisma/schema.postgres.prisma` (refuses to run if DATABASE_URL is not `postgresql://`).
+    - `setup-dev.sh` — clone-and-run: copies `.env.example` → `.env`, generates `NEXTAUTH_SECRET` via `openssl rand -hex 32` (fallback to `node -e crypto`), pushes SQLite schema, seeds, starts dev server. Idempotent.
+    - `healthcheck.sh` — `curl -fsS --max-time 5 http://${HOST:-127.0.0.1}:${PORT:-3000}/api/health` (used by Docker).
+11. `README.md` (root) — rewritten
+    - Project name + one-line description + "exclusive paid partnerships PWA".
+    - Quick start: `git clone` → `cp .env.example .env` → `./scripts/setup-dev.sh` → open localhost:3000.
+    - Demo accounts table (primary + link to seed/README.md for the full list).
+    - Tech stack (Next.js 16, TS, Prisma, Tailwind 4, shadcn/ui, NextAuth, PaySwitch).
+    - Architecture summary + link to docs/ARCHITECTURE.md.
+    - Deployment one-liners per target (Vercel / Docker / Cloud Run / Firebase / AWS) → DEPLOYMENT.md.
+    - Scripts table (npm run dev / build / start / db:push / db:seed / worker / healthcheck + the 7 bash scripts).
+    - Project structure tree (top-level dirs).
+    - License placeholder.
+12. `DEPLOYMENT.md` (root)
+    - Prerequisites (Node 20+, npm/bun, Docker optional).
+    - Required-for-production env vars table.
+    - **Vercel**: `vercel` deploy, external Postgres, `npm run build`, `vercel env pull && npx prisma migrate deploy`.
+    - **Docker**: `docker compose up` (includes postgres + app), dev override for SQLite, health check at /api/health.
+    - **Google Cloud Run**: exact `gcloud artifacts repositories create` + `gcloud builds submit` + `gcloud sql instances create` + `gcloud run deploy` commands with `--add-cloudsql-instances` and `--set-secrets`.
+    - **Firebase App Hosting**: `firebaseapphosting.yaml` example + `firebase deploy --only apphosting`.
+    - **AWS ECS Fargate**: ECR push, RDS Postgres, Secrets Manager, full task definition JSON sketch with healthCheck + logConfiguration, ALB guidance.
+    - Database migration process (never `migrate dev` in prod; seed is idempotent).
+    - Storage configuration per provider (local / s3 / gcs / firebase) with IAM guidance.
+    - Worker deployment (in-process by default; separate container with `WORKER_MODE=true` for scale; commented-out example in docker-compose.yml).
+    - Health checks: `/api/health` (liveness) + `/api/readiness` (readiness, checks DB via `SELECT 1`).
+    - Rollback strategy (redeploy previous image; migrations MUST be backward-compatible).
+    - Security checklist (NEXTAUTH_SECRET rotated, PAYSWITCH_WEBHOOK_SECRET set, DEMO_ENVIRONMENT=false, HTTPS, least-priv DB user, LOG_LEVEL=info, rate-limit, CSRF, SENTRY_DSN, backups).
+13. `package.json` updates
+    - Renamed package `nextjs_tailwind_shadcn_ts` → `coterie`, bumped version `0.2.0` → `0.3.0`.
+    - Added `engines.node: ">=20"`.
+    - Added scripts: `start` (uses `node` + standalone bundle, honours PORT env), `db:push:prod`, `db:migrate:deploy`, `db:seed`, `worker` (`WORKER_MODE=true node .next/standalone/server.js`), `healthcheck`.
+    - Added `prisma.seed` config → `"bun run seed/index.ts"`.
+    - Removed `z-ai-web-dev-sdk` from dependencies.
+    - Existing scripts preserved: `dev` (port 3000 + tee dev.log), `build`, `lint`, `db:push`, `db:generate`, `db:migrate`, `db:reset`.
+14. Graceful shutdown + instrumentation hook
+    - `src/lib/runtime/shutdown.ts`: SIGTERM/SIGINT handler with idempotent once-only registration, FIFO task list (`registerShutdownTask`), 25s drain timeout, Prisma `$disconnect` always runs, `unhandledRejection` logger.
+    - `src/lib/runtime/worker.ts`: `startBackgroundWorkers()` calls `registerCoreHandlers()` (the cross-aggregate event handlers — previously exported but never invoked) + starts a `setInterval` that drains the outbox via `eventBus.dispatchPending(50)` every 5s (configurable via `WORKER_TICK_MS`/`WORKER_BATCH`). `timer.unref()` so it doesn't keep the event loop alive on its own. Registers a shutdown task that clears the timer + does one final drain.
+    - `src/instrumentation.ts`: Next.js instrumentation hook. Gated on `process.env.NEXT_RUNTIME === 'nodejs'` (Edge runtime cannot host `process.on`, `setInterval`, or Prisma). Skips during `phase-production-build`. Dynamically imports `./lib/runtime/shutdown` + `./lib/runtime/worker` (relative paths so Node ESM can resolve them at runtime; dynamic imports so the Edge bundle doesn't statically include them). Honours `WORKER_MODE=false` to disable workers.
+    - **Pre-existing bug discovered & fixed**: `src/lib/payment/providers/payswap/index.ts` had a duplicate `export { type PaySwapWithdrawalResult }` (line 34 from `./client` + line 70 from `./wallet-provider`). The barrel compiled fine per-route (tree-shaking hid the conflict) but became a fatal error when the instrumentation hook statically imported the full chain (`worker.ts` → `handlers.ts` → `subscription-engine.ts` → `wallet-service.ts` → `registry.ts` → `payswap/index.ts`). Removed the duplicate re-export from the `./wallet-provider` block (kept the original `./client` one); added a comment explaining the intentional omission. No consumer imports `PaySwapWithdrawalResult` from the barrel, so this is safe.
+15. Health & readiness endpoints
+    - `src/app/api/health/route.ts`: liveness probe — returns 200 + uptime + timestamp. No DB touch. `force-dynamic`.
+    - `src/app/api/readiness/route.ts`: readiness probe — runs `db.$queryRaw\`SELECT 1\``, returns 200 + `database: "connected"` + latency, or 503 + error. `force-dynamic`.
+16. `DEMO_ENVIRONMENT` wiring
+    - `src/app/auth/signin/page.tsx`: changed `devMode` from `process.env.NODE_ENV === 'development'` to `process.env.NODE_ENV !== 'production' && process.env.DEMO_ENVIRONMENT !== 'false'`. This lets staging environments (NODE_ENV=production + DEMO_ENVIRONMENT=true) expose demo accounts, while production (DEMO_ENVIRONMENT=false) hides them even if NODE_ENV is misconfigured.
+    - Home page (`src/app/page.tsx`) demo banner kept as `process.env.NODE_ENV === 'development'` (client component — `DEMO_ENVIRONMENT` isn't inlined into client bundles; NODE_ENV is the right gate there).
+
+Verification (end-to-end):
+- `bun run lint` → 0 errors (clean exit 0).
+- `bun run db:push` → "The database is already in sync with the Prisma schema." (SQLite dev works unchanged).
+- `npx prisma validate --schema prisma/schema.postgres.prisma` → "The schema at prisma/schema.postgres.prisma is valid 🚀".
+- `docker-compose.yml` + `docker-compose.dev.yml` → both valid YAML (Python `yaml.safe_load`); services: `db` + `app` (postgres default), `db` disabled + `app` SQLite-overridden (dev).
+- `.env.example` → parses cleanly (every non-comment line matches `^[A-Za-z_][A-Za-z0-9_]*=.*$`).
+- `diff` of the two Prisma schemas → differ ONLY in the `provider` line (`sqlite` vs `postgresql`) and the comment header.
+- Dev server (auto-restarted by the system): `[worker] background workers started (tick=5000ms, batch=50)` + `[worker] dispatched 2 outbox events` — instrumentation hook + worker + shutdown all wired correctly.
+- HTTP probes:
+  * `GET /api/health` → 200 `{"status":"ok","uptime":11,"timestamp":"..."}`
+  * `GET /api/readiness` → 200 `{"status":"ready","database":"connected","latencyMs":1,"timestamp":"..."}`
+  * `GET /` → 200
+  * `GET /api/config` → 200
+  * All pre-existing routes (`/api/me`, `/api/discovery`, `/api/wallet`, `/api/auth/*`, `/auth/signin`, admin routes) continue to work — no existing route was rewritten.
+
+Notes / hand-offs:
+- The Next.js 16 "middleware → proxy" deprecation warning continues to fire (pre-existing). The `src/middleware.ts` convention still works in v16.1.3. Renaming to `src/proxy.ts` is a future task.
+- The instrumentation hook currently bundles the worker + shutdown for BOTH Edge and Node runtimes; the `NEXT_RUNTIME === 'nodejs'` gate makes the Edge bundle a no-op at runtime. If Turbopack ever drops support for runtime-gated dynamic imports, the fallback is to split into `instrumentation.node.ts` + `instrumentation.edge.ts` files.
+- The payswap barrel fix (`PaySwapWithdrawalResult` duplicate export) is a real bug fix, not a workaround. Future agents adding types to the payswap provider should ensure no name collisions between `./client` and `./wallet-provider` re-exports.
+- `prisma/migrations/` is empty — the project uses `prisma db push` for dev. When the first production deploy is planned, run `npx prisma migrate dev --name init --schema prisma/schema.postgres.prisma` against a throwaway Postgres to generate the initial migration SQL, commit it, then `prisma migrate deploy` in CI/CD.
+- The Dockerfile uses `npm ci` (lockfile-driven) for reproducibility. The repo currently has `bun.lock` but no `package-lock.json`. The Dockerfile falls back to `npm install` if `package-lock.json` is absent. For full reproducibility, generate `package-lock.json` via `npm install` once and commit it.
+- The `start` script in `package.json` runs `node .next/standalone/server.js` directly (no `tee server.log`). For production log shipping, rely on Docker / systemd journald / Cloud Logging.

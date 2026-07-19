@@ -107,6 +107,8 @@ export async function POST(req: Request) {
       return NextResponse.json({
         ok: true,
         intentId: result.intentId,
+        hostedUrl: result.hostedUrl,
+        status: result.status,
         steps,
         amount,
       })
@@ -126,6 +128,7 @@ export async function POST(req: Request) {
       return NextResponse.json({
         ok: true,
         intentId: result.intentId,
+        status: result.status,
         steps,
         amount,
       })

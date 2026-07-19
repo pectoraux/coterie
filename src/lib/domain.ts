@@ -46,7 +46,7 @@ export const VERIFICATION_META: Record<
 }
 
 export async function loadVerifications(userId: string): Promise<VerificationBadge[]> {
-  const rows = await db.verification.findMany({ where: { userId } })
+  const rows = await db.verificationBadge.findMany({ where: { userId } })
   return rows.map((v) => ({
     category: v.category as VerificationCategory,
     status: v.status as VerificationBadge['status'],

@@ -1,0 +1,192 @@
+  * `GET /` → 200
+  * `GET /api/config` → 200
+  * All pre-existing routes (`/api/me`, `/api/discovery`, `/api/wallet`, `/api/auth/*`, `/auth/signin`, admin routes) continue to work — no existing route was rewritten.
+
+Notes / hand-offs:
+- The Next.js 16 "middleware → proxy" deprecation warning continues to fire (pre-existing). The `src/middleware.ts` convention still works in v16.1.3. Renaming to `src/proxy.ts` is a future task.
+- The instrumentation hook currently bundles the worker + shutdown for BOTH Edge and Node runtimes; the `NEXT_RUNTIME === 'nodejs'` gate makes the Edge bundle a no-op at runtime. If Turbopack ever drops support for runtime-gated dynamic imports, the fallback is to split into `instrumentation.node.ts` + `instrumentation.edge.ts` files.
+- The payswap barrel fix (`PaySwapWithdrawalResult` duplicate export) is a real bug fix, not a workaround. Future agents adding types to the payswap provider should ensure no name collisions between `./client` and `./wallet-provider` re-exports.
+- `prisma/migrations/` is empty — the project uses `prisma db push` for dev. When the first production deploy is planned, run `npx prisma migrate dev --name init --schema prisma/schema.postgres.prisma` against a throwaway Postgres to generate the initial migration SQL, commit it, then `prisma migrate deploy` in CI/CD.
+- The Dockerfile uses `npm ci` (lockfile-driven) for reproducibility. The repo currently has `bun.lock` but no `package-lock.json`. The Dockerfile falls back to `npm install` if `package-lock.json` is absent. For full reproducibility, generate `package-lock.json` via `npm install` once and commit it.
+- The `start` script in `package.json` runs `node .next/standalone/server.js` directly (no `tee server.log`). For production log shipping, rely on Docker / systemd journald / Cloud Logging.
+
+---
+Task ID: D11-D14
+Agent: full-stack-developer (storage + workers + observability + demo flag)
+Task: Build provider-agnostic media storage abstraction, background worker architecture (7 workers + queue + runner), monitoring/observability stack, and demo-environment flag.
+
+Work Log:
+- Read the shared worklog (root + 10-a/b/c + P3 + P4 + P5-P9 + P6-P7 + P8 + P11 + P10-P12-API + P13 + P14 + root-prod + D5-D7 + D2-D4) for full context. Read existing `src/instrumentation.ts`, `src/lib/runtime/worker.ts`, `src/lib/runtime/shutdown.ts`, `src/lib/auth/nextauth.ts`, `src/lib/auth/demo-accounts.ts`, `src/lib/auth/session.ts`, `src/lib/audit.ts`, `src/lib/api/middleware.ts`, `src/app/auth/signin/page.tsx`, `src/components/auth/signin-form.tsx`, `src/app/api/health/route.ts`, `src/app/api/readiness/route.ts`. Verified the schema models (Wallet, MonthlyCycle, PaymentIntent, Partnership, Notification, VerificationBadge, VerificationRequest, RecommendationSnapshot, Conversation, Message, ReconciliationJob, OutboxEvent, AuditLog) and engine exports (`subscriptionEngine.processCycle`, `recommendationEngine.recomputeSnapshot`, `verificationService.expireVerifications`, `reconcileAllWallets` / `reconcileWallet`, `notify` + `getChannelAdapter`, `NotificationChannelAdapter` interface from `@/lib/notifications/adapters`).
+- Installed deps: `@aws-sdk/client-s3`, `@aws-sdk/s3-request-presigner`, `@aws-sdk/client-sqs`, `bullmq`, `ioredis`, `@google-cloud/storage`, `firebase-admin`. (sharp already present.)
+
+1. Storage abstraction (`src/lib/storage/`):
+  - `provider.ts` — `interface StorageProvider` with `name` property + `upload / uploadFromStream / download / getSignedUrl / delete / exists / list` methods, plus `UploadOptions`, `UploadResult`, `ListOptions`, `ListResult` types.
+  - `providers/local-storage.ts` — `LocalStorageProvider` writing to `./storage/` (gitignored). Public URLs served by the Next.js `/storage/[...path]` route. Private URLs are HMAC-signed with `?expires=...&sig=...` (constant-time `crypto.timingSafeEqual`). Exports `verifySignedToken` + `contentTypeForExtension` helpers used by the serve route.
+  - `providers/s3-storage.ts` — `S3StorageProvider` using AWS SDK v3 (`S3Client`, `PutObjectCommand`, `GetObjectCommand`, `DeleteObjectCommand`, `HeadObjectCommand`, `ListObjectsV2Command`) + `@aws-sdk/s3-request-presigner` for signed URLs (default 15 min). Reads `S3_BUCKET`, `S3_REGION`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, optional `S3_ENDPOINT` (R2/Minio), `S3_PUBLIC_BASE_URL` (CloudFront).
+  - `providers/gcs-storage.ts` — `GCSStorageProvider` using `@google-cloud/storage`. Reads `GCS_BUCKET`, `GCS_PROJECT_ID`, `GOOGLE_APPLICATION_CREDENTIALS` (file) or `GCS_CREDENTIALS_JSON` (inline). Public objects → `https://storage.googleapis.com/${bucket}/${key}`; private → v4 signed URL.
+  - `providers/firebase-storage.ts` — `FirebaseStorageProvider` extends `GCSStorageProvider` (Firebase Storage IS GCS under the hood). Reads `FIREBASE_STORAGE_BUCKET` + `FIREBASE_PROJECT_ID` (or `GCS_PROJECT_ID` fallback) + `FIREBASE_CREDENTIALS_JSON`. Sets the GCS env vars on `process.env` before `super()` so the parent picks them up.
+  - `registry.ts` — `getStorageProvider()` reads `STORAGE_PROVIDER` env (local|s3|gcs|firebase, default local), caches the instance. Uses lazy `require()` for non-local providers so the AWS/GCS SDKs aren't loaded in dev. Throws on misconfiguration (missing required env). `resetStorageProviderCache()` test-only escape hatch.
+  - `media-service.ts` — `MediaUploadService` (uploadProfileImage / uploadCoverImage / uploadVerificationEvidence [private] / uploadChatAttachment [private]) with key conventions `profiles/{userId}/avatar-{ts}-{rand}.ext`, `verification/{userId}/{requestId}/...`, `chat/{conversationId}/...`. Re-encodes images via `sharp` to webp; generates 200x200 webp thumbnails for avatars + image evidence + chat attachments. `MediaProcessingService` (validate mimetype against image/jpeg|png|webp, video/mp4, application/pdf; size limits 10MB image / 100MB video / 25MB PDF; `processImage` + `generateThumbnail`). `MediaAccessPolicy.canAccess` — profiles public; verification evidence restricted to owner + admins/agents/finance; chat attachments restricted to conversation participants + moderators/admins (returns signed URL when authorized).
+  - `src/app/api/media/upload/route.ts` — multipart POST. Body: `file` + `kind` (avatar|cover|evidence|chat_attachment) + optional `requestId`/`conversationId`. Auth required (`getCurrentUser`). 100MB hard ceiling at the edge. Best-effort audit log on success/failure. Returns `{ url, key, thumbnailUrl?, thumbnailKey? }` 201 on success, 400 on validation, 413 on too-large, 401 unauth.
+  - `src/app/storage/[...path]/route.ts` — GET serves local-storage files. Disabled when `STORAGE_PROVIDER !== 'local'`. Public objects (under `profiles/`) served without auth with `Cache-Control: public, max-age=2592000, immutable`. Private objects require valid `?expires=...&sig=...` HMAC token (verified via `verifySignedToken`). Path-traversal defense: resolves absolute path and checks it stays under `STORAGE_DIR`. Content-type from extension via `contentTypeForExtension`.
+
+2. Background workers (`src/lib/workers/`):
+  - `queue.ts` — `interface JobQueue` (`enqueue / dequeue / ack / nack / size`) + `Job` interface (id, type, payload, attempts, maxAttempts, enqueuedAt, availableAt, idempotencyKey, lastError) + `EnqueueOptions` (delay, idempotencyKey, maxAttempts).
+  - `providers/memory-queue.ts` — `MemoryJobQueue` (default). In-process `Map` with FIFO dequeue by `availableAt`, delay support, 1h idempotency-key dedup window, exponential backoff (1s/2s/4s/8s/16s) on nack, dead-letter after `maxAttempts` via `auditLog({ action: 'worker.dead_letter', ... })`.
+  - `providers/redis-queue.ts` — `RedisJobQueue` using `bullmq` + `ioredis`. `enqueue` → `queue.add` with `delay`/`jobId`/`attempts`/`backoff: exponential 1s`/`removeOnComplete: 1000`/`removeOnFail: 5000`. `dequeue` returns null (BullMQ workers use the event-emitter pattern via `attachWorker`). `size` aggregates waiting+active+delayed+prioritized. `attachWorker(handler, concurrency)` exposes a `Worker` for the runner.
+  - `providers/sqs-queue.ts` — `SqsJobQueue` using `@aws-sdk/client-sqs`. `enqueue` → `SendMessageCommand` with `MessageDeduplicationId` (FIFO) + idempotency-key message attribute. `dequeue` → `ReceiveMessageCommand` (WaitTimeSeconds=5). `ack` → `DeleteMessageCommand`. `nack` → `ChangeMessageVisibilityCommand` (0 = immediate requeue). Tracks `inflight: Map<jobId, {receiptHandle, attempts}>`.
+  - `factory.ts` — `getQueue()` sync accessor (returns cached or instantiates memory immediately; if a non-memory provider is configured, fires `getQueueAsync()` in the background and swaps the cached instance when it resolves). `getQueueAsync()` async accessor that does the dynamic `import()` of the configured provider. Reads `QUEUE_PROVIDER` env (memory|redis|sqs|cloudtasks, default memory); falls back to memory if the required env is missing (with a dev-mode warning log).
+  - `registry.ts` — `registerWorker(jobType, handler)` + `getWorkerHandler(jobType)` + `listJobTypes()`. Also exports a `JOB_MODULES` array for diagnostics.
+  - 7 workers under `src/lib/workers/jobs/`:
+    * `payment-webhook-worker.ts` — `payment.webhook.retry` (force re-dispatch of a single outbox event by id, or bulk `eventBus.dispatchPending(50)`) + `payment.intent.poll` (find PaymentIntents in `transferring`/`confirmed` whose `updatedAt` is older than `PAYMENT_INTENT_POLL_TIMEOUT_MS` [default 5 min], lazy-import payswap client via `isPaySwapConfigured()` + `createPaySwapClient()`, query `getTransaction`, mark failed if PaySwap reports failed, re-dispatch the WebhookProcessed outbox event if confirmed).
+    * `subscription-cycle-worker.ts` — `subscription.cycle.process` (find MonthlyCycles where `state='scheduled'` AND `periodEnd <= now+24h`, call `subscriptionEngine.processCycle(cycleId)`) + `subscription.renewal.check` (find Partnerships where `state in ['active','paused']` AND `endDate <= now+7d`, mark `expiring`, audit log).
+    * `notification-worker.ts` — `notification.send` (find pending Notifications, dispatch via `getChannelAdapter(n.channel).send(NotificationDeliveryPayload)`, mark `delivered` or `failed`).
+    * `recommendation-worker.ts` — `recommendation.compute` (find RecommendationSnapshots older than 5 min + sample 500 active users with no snapshot, call `recommendationEngine.recomputeSnapshot(userId)`).
+    * `media-processing-worker.ts` — `media.process` (download original via `storage.download(key)`, generate 200x200 webp thumbnail via `mediaProcessingService.generateThumbnail`, upload via `storage.upload(thumbKey, thumb, 'image/webp', { public: false })` if not already present; video transcoding stub emits an audit row).
+    * `verification-expiry-worker.ts` — `verification.expire.check` (call `verificationService.expireVerifications()` for bulk badge expiry; also find overdue VerificationRequests in pre-terminal states with `expiresAt < now` and mark `expired`).
+    * `reconciliation-worker.ts` — `reconciliation.run` (call `reconcileAllWallets({ trigger: 'worker' })` for bulk, or `reconcileWallet(walletId, { trigger: 'worker' })` for single-wallet mode; always emit an audit row proving the worker ran; on mismatch, emit a high-severity `reconciliation.alert.mismatch` audit entry).
+  - `runner.ts` — `class WorkerRunner` with `start()` (kicks off polling loop, default 2s `WORKER_POLL_MS`; drains up to `WORKER_BATCH=5` jobs per tick; `dispatch(job)` looks up handler, calls it inside try/catch, ack on success, nack on throw with exponential backoff; no-handler jobs are dead-lettered immediately via `auditLog({ action: 'worker.no_handler' })`). `stop()` graceful drain (clears timers, waits up to 10s for in-flight). `registerCron(name, { intervalMs }, fn)` simple interval scheduler. Default cron schedules registered: notification-burst 30s, recommendation-refresh 5min, reconciliation-sweep 15min, verification-expiry 1h, subscription-cycle 1h (enqueues both `subscription.cycle.process` AND `subscription.renewal.check`), payment-intent-poll 5min. Worker handlers loaded via `await Promise.all([import('./jobs/...')])` (lazy, no `require()`). Shutdown task registered via `registerShutdownTask('worker-runner', ...)`. Singleton `workerRunner` exported.
+  - Updated `src/lib/runtime/worker.ts` — kept existing outbox dispatcher intact; added `workerRunner.start()` alongside; updated `stopBackgroundWorkers()` to await `workerRunner.stop()`; shutdown task drains outbox then stops the runner.
+
+3. Monitoring & observability (`src/lib/observability/`):
+  - `logger.ts` — zero-dependency structured logger. `logger.debug/info/warn/error(message, meta?)` outputs JSON to stdout: `{ ts, level, message, ...meta, requestId?, userId?, correlationId? }`. Respects `LOG_LEVEL` env (debug|info|warn|error, default info). In dev (`NODE_ENV=development`) pretty-prints `${ts} LEVEL message {...meta}`. Async-safe (never throws on serialization failures — falls back to `{ __unserializable: true, type }`). `logger.withContext({ requestId, userId, correlationId })` returns a child logger. `logRequest({ method, path, status, durationMs, requestId, userId })` helper for HTTP request logging (auto-selects level by status: ≥500 error, ≥400 warn, else info).
+  - `tracing.ts` — `getRequestId(req)` reads `x-request-id` header or generates via `newRequestId()`; `getCorrelationId(req, requestId)` reads `x-correlation-id` or falls back to `requestId`. `withTraceHeaders(init, ctx)` stamps an outbound `fetch` request with `x-request-id` + `x-correlation-id` for cross-service tracing.
+  - `metrics.ts` — in-memory metrics registry with `counter(name, labels?)`, `gauge(name, value, labels?)`, `histogram(name, value, labels?)` (default buckets 5/10/25/50/100/250/500/1000/2500/5000/10000/30000/60000ms). Stored in `Map<string, Map<labelKey, MetricPoint>>`. `getMetrics()` returns Prometheus text snapshot (`# TYPE name counter/gauge/histogram` + `_bucket{le="..."} N` / `_sum` / `_count` for histograms). `snapshot()` returns plain-object form for diagnostics. `metricsMiddleware()` Koa-style onion middleware that records `http_requests_total{method,route,status}` + `http_request_duration_ms{method,route}`. `recordHttpRequest()` helper for non-middleware callers. Singleton `metrics`.
+  - `errors.ts` — `captureError(error, context?)` (alias `captureException`). Three steps: (1) structured `logger.error` with name/message/stack/component; (2) if `SENTRY_DSN` is set AND `@sentry/nextjs` is installed, dynamic-import + `sentry.captureException(err, { extra: context })` (the dependency is optional — not added to package.json; if absent, the probe silently skips); (3) best-effort `auditLog({ action: 'system.error', outcome: 'failure', reason: '${err.name}: ${err.message}' })` so admins see errors in the audit feed. `probeSentry()` is one-shot — checked once per process.
+  - Health endpoints verified + extended: `/api/health` returns `{ status: 'ok', uptime, timestamp }` always 200 (liveness). `/api/readiness` extended to check BOTH DB (`db.$queryRaw\`SELECT 1\``) AND storage provider (`getStorageProvider().list('', { limit: 1 })`); returns `{ status: 'ready'|'unready', checks: { db: 'ok'|'fail', storage: 'ok'|'fail' }, errors: {...}, latencyMs, timestamp }`, 503 if any check fails.
+
+4. Demo environment flag (`src/lib/config/demo.ts`):
+  - `export const DEMO_ENVIRONMENT = process.env.DEMO_ENVIRONMENT !== 'false'` — defaults TRUE (so dev works out-of-the-box). Production must set `DEMO_ENVIRONMENT=false`.
+  - `export function isDemoEnvironment(): boolean` runtime accessor.
+  - Updated `src/app/auth/signin/page.tsx` — replaced the inline `devMode = NODE_ENV !== 'production' && DEMO_ENVIRONMENT !== 'false'` calculation with `const demoEnabled = isDemoEnvironment()` (server component, dynamic=force-dynamic, prop is `demoEnabled`). When `DEMO_ENVIRONMENT=false`, the Demo Login card is hidden entirely (the existing `devMode` prop on `SignInForm` controls this).
+  - Updated `src/lib/auth/nextauth.ts` CredentialsProvider `authorize` — added an early demo-account gate: when `!isDemoEnvironment()`, checks if the supplied email matches any entry in `DEMO_ACCOUNTS` (case-insensitive); if so, throws `"Demo accounts are disabled in this environment."` BEFORE the password is even checked. This means production deployments with `DEMO_ENVIRONMENT=false` reject demo-account sign-ins at the credentials layer even if the demo accounts still exist in the DB (e.g. via seed).
+  - Updated `.gitignore` — added `/storage/` so locally-uploaded media isn't committed.
+
+- Lint: initial run flagged 8 errors + 9 warnings — all `@typescript-eslint/no-require-imports` in `runner.ts` (the 7 `require('./jobs/...')` calls) + `metrics.ts` (the `require('@/lib/api/middleware')` call) + unused `eslint-disable-next-line no-console` directives (since `no-console` is `off` in the project's eslint config). Fixed by: (a) replacing `require()` calls in `runner.ts` with `await Promise.all([import('./jobs/...')])` via a module-level `loadHandlers()` async function; (b) removing the `require()` call in `metrics.ts` and using a type-only `import('@/lib/api/middleware').Middleware` reference instead; (c) replacing `require()` calls in `factory.ts` with `await import()` in a new `getQueueAsync()` (the sync `getQueue()` falls back to memory if a non-memory provider is configured, and triggers the async resolution in the background); (d) removing all unused `eslint-disable-next-line no-console` directives. Final `bun run lint` → exit 0, zero errors, zero warnings.
+
+Stage Summary:
+- Artifacts (all server-only, no 'use client', no test code):
+  * `src/lib/storage/provider.ts` — `StorageProvider` interface + Upload/List result types.
+  * `src/lib/storage/providers/local-storage.ts` — `LocalStorageProvider` + `verifySignedToken` + `contentTypeForExtension`.
+  * `src/lib/storage/providers/s3-storage.ts` — `S3StorageProvider` (AWS SDK v3).
+  * `src/lib/storage/providers/gcs-storage.ts` — `GCSStorageProvider` (`@google-cloud/storage`).
+  * `src/lib/storage/providers/firebase-storage.ts` — `FirebaseStorageProvider extends GCSStorageProvider`.
+  * `src/lib/storage/registry.ts` — `getStorageProvider()` + `resetStorageProviderCache()`.
+  * `src/lib/storage/media-service.ts` — `MediaUploadService` + `MediaProcessingService` + `MediaAccessPolicy` (+ singletons).
+  * `src/app/api/media/upload/route.ts` — multipart POST upload endpoint.
+  * `src/app/storage/[...path]/route.ts` — local-storage serve route (dev only).
+  * `src/lib/workers/queue.ts` — `JobQueue` interface + `Job` type.
+  * `src/lib/workers/providers/memory-queue.ts` — `MemoryJobQueue` (default, in-process, exponential backoff, dead-letter via audit log).
+  * `src/lib/workers/providers/redis-queue.ts` — `RedisJobQueue` (BullMQ-backed).
+  * `src/lib/workers/providers/sqs-queue.ts` — `SqsJobQueue` (AWS SQS-backed).
+  * `src/lib/workers/factory.ts` — `getQueue()` sync + `getQueueAsync()` async accessor.
+  * `src/lib/workers/registry.ts` — `registerWorker` + `getWorkerHandler` + `listJobTypes` + `JOB_MODULES`.
+  * `src/lib/workers/jobs/payment-webhook-worker.ts` — `payment.webhook.retry` + `payment.intent.poll`.
+  * `src/lib/workers/jobs/subscription-cycle-worker.ts` — `subscription.cycle.process` + `subscription.renewal.check`.
+  * `src/lib/workers/jobs/notification-worker.ts` — `notification.send`.
+  * `src/lib/workers/jobs/recommendation-worker.ts` — `recommendation.compute`.
+  * `src/lib/workers/jobs/media-processing-worker.ts` — `media.process`.
+  * `src/lib/workers/jobs/verification-expiry-worker.ts` — `verification.expire.check`.
+  * `src/lib/workers/jobs/reconciliation-worker.ts` — `reconciliation.run`.
+  * `src/lib/workers/runner.ts` — `WorkerRunner` + `workerRunner` singleton (polling loop + cron scheduler + dispatch + dead-letter + graceful drain).
+  * `src/lib/runtime/worker.ts` — extended to also start/stop `workerRunner` alongside the existing outbox dispatcher.
+  * `src/lib/observability/logger.ts` — zero-dep structured JSON logger + `withContext` + `logRequest`.
+  * `src/lib/observability/tracing.ts` — `getRequestId` / `getCorrelationId` / `withTraceHeaders`.
+  * `src/lib/observability/metrics.ts` — in-memory counter/gauge/histogram registry + Prometheus text snapshot + `metricsMiddleware`.
+  * `src/lib/observability/errors.ts` — `captureError` / `captureException` (structured log + optional Sentry + audit row).
+  * `src/lib/config/demo.ts` — `DEMO_ENVIRONMENT` constant + `isDemoEnvironment()` accessor.
+  * `src/app/api/readiness/route.ts` — extended to also check storage provider.
+  * `src/app/auth/signin/page.tsx` — uses `isDemoEnvironment()` for the demoEnabled prop.
+  * `src/lib/auth/nextauth.ts` — CredentialsProvider rejects demo-account emails when `DEMO_ENVIRONMENT=false`.
+  * `.gitignore` — added `/storage/`.
+- Integration: storage providers and queue providers are lazy-loaded via `await import()` so the AWS/GCS/BullMQ SDKs only load when their provider is configured. The existing `src/instrumentation.ts` (which calls `startBackgroundWorkers()` from `src/lib/runtime/worker.ts`) continues to work unchanged — it now starts BOTH the outbox dispatcher AND the WorkerRunner. The 7 cron schedules enqueue jobs into the queue; the WorkerRunner polls every 2s and dispatches to registered handlers. Worker failures are wrapped in try/catch and nacked with exponential backoff; dead-lettered jobs land in the AuditLog as `worker.dead_letter` entries. Health/readiness endpoints respond correctly; readiness returns 503 if either DB or storage is unreachable.
+- Lint: 0 errors, 0 warnings introduced (`bun run lint` exit 0). Dev server compiles cleanly; latest signin page renders 200 OK.
+
+---
+Task ID: D8-D10
+Agent: full-stack-developer (auth completion, security page, user onboarding)
+Task: Complete the authentication lifecycle (session & device management APIs, sign-out everywhere), build the Account Security page, wire env-configured auth providers, and build the user onboarding flow for new signups.
+
+Work Log:
+- Read the shared worklog (D2-D4, D5-D7, D11-D14, root-prod, P-series) plus existing code: `src/lib/auth/{nextauth,session,permissions,demo-accounts}.ts`, `src/components/{app-shell,auth-guard,auth/signin-form}.tsx`, `src/lib/{audit,crypto,store,domain}.ts`, `src/app/{api/me,api/auth/signup,api/auth/verify-email,page,layout,onboarding/page}.tsx`, `prisma/schema.prisma` (Session, Device, VerificationToken, VerificationRequest, VerificationBadge, Profile models). Verified the demo seed marks every account `isOnboarded=true` so existing logins skip onboarding; only NEW signups trigger it.
+- **Discovery**: many of the required API routes already existed (sessions/devices/signout-everywhere/login-history/security-events/providers/signup/verify-email) — verified each matches the spec (`requireUser` from `@/lib/auth/session`, problem+json errors, `force-dynamic`, `auditLog` on mutations, current-session detection via `next-auth.session-token`/`__Secure-...` cookie, masked device fingerprints). Did NOT rewrite them.
+
+1. **Auth providers env-configured** — verified `getEnabledAuthProviders()` already exists in `nextauth.ts` (returns credentials/email/google/apple/github with their env-driven `enabled` flags), and `/api/auth/providers` already returns the catalogue. Updated `src/components/auth/signin-form.tsx`:
+   - Added `useEffect` to fetch `/api/auth/providers` (no-store) → `enabledProviders: ProviderConfig[] | null`.
+   - Added `providerEnabled(id)` + `magicEnabled` + `anyOauthEnabled` + `enabledOauthList` derived state.
+   - Gated the magic-link tab (only rendered when `magicEnabled`).
+   - Gated the OAuth divider + grid (only rendered when `anyOauthEnabled`); grid is responsive (1/2/3 cols based on enabled count).
+   - Demo login card left untouched (still gated by the `devMode` prop).
+   - While `enabledProviders === null` (loading), the toggle still renders with only Password visible, OAuth hidden — no layout flash.
+
+2. **Auth completion — sign-out everywhere wiring**:
+   - `src/lib/crypto.ts` — added `export { randomBytes }` re-export (was imported from Node `crypto` but never re-exported; pre-existing `signup` route was hitting a TS2459 error). Now `import { randomBytes } from '@/lib/crypto'` works for both old and new code.
+   - `src/components/auth/use-signout.ts` ('use client') — exports `useSignout()` returning `{ signOutCurrent, signOutEverywhere }`:
+     * `signOutCurrent()` → `signOut({ redirect: false, callbackUrl: '/auth/signin' })`, toast, push to returned URL.
+     * `signOutEverywhere()` → POST `/api/auth/signout-everywhere` → toast with revoked count → `signOut({ redirect: false })` → push to `/auth/signin`. Server-side already revoked the current session, so the client signOut just clears the JWT cookie.
+
+3. **Account Security view**:
+   - `src/lib/store.ts` — added `'security'` to the `ViewId` union.
+   - `src/components/app-shell.tsx` — added a new `'account'` nav group (label "Account") with `Settings` + `Security` (ShieldAlert icon). Visible to all authenticated users (no role restriction).
+   - `src/app/page.tsx` — added `{view === 'security' && <SecurityView />}` and the import.
+   - `src/components/views/security-view.tsx` ('use client') — five sections inside a max-w-3xl container:
+     * **Danger-zone card** at the top: rose-tinted "Sign out everywhere" with an `AlertDialog` (Cancel / Confirm destructive action) → `useSignout().signOutEverywhere()`.
+     * **Active Sessions** — fetches `/api/auth/sessions`; per-session row showing device label, IP, last-used time, started time; "Current" emerald badge for the active session; "Revoke" ghost button (rose) on non-current sessions, calls `DELETE /api/auth/sessions/:id`; busy spinner per-row; max-h-96 overflow-y-auto. Skeleton + empty states.
+     * **Login History** — `/api/auth/login-history`; success/failure icons + outcome badge; IP + UA + time-ago; max-h-80 scroll.
+     * **Trusted Devices** — `/api/auth/devices`; platform + masked fingerprint + trusted/untrusted badge + last-seen; "Remove" button → `DELETE /api/auth/devices/:id`.
+     * **Security Events** — `/api/auth/security-events`; vertical timeline (border-l + dot markers, emerald/rose by outcome); EVENT_LABELS map for the 8 actions; reason + IP + time-ago.
+     * **Password & MFA** — placeholder card: "Change password" button (disabled, "Coming soon") + "Two-factor authentication" Switch (disabled, "coming soon") + explanatory footnote.
+   - Uses `useApp().refreshKey` + `bumpRefresh()` for refetch after mutations, sonner `toast` for feedback, `DesktopHeader` for the title bar.
+
+4. **Auth completion — supporting API routes**:
+   - `src/app/api/auth/resend-verification/route.ts` POST — generates a new 24h-long-token + 1h-6-digit-OTP for the supplied email. Idempotent: burns prior `email_verify` tokens for the identifier before issuing new ones. Returns generic `{ ok: true }` for unknown emails (no enumeration leak); 409 if already verified. Dev: logs the OTP + verify link. Audit: `user.email.verification_resent`.
+
+5. **Onboarding flow**:
+   - `src/app/onboarding/page.tsx` (server component, `force-dynamic`) — checks session; if `isOnboarded=true` redirect `/`; if no session OR `isOnboarded=false`, render `<OnboardingWizard user={user|null}>` inside the emerald-gradient backdrop. Selects only the fields the wizard needs (id/email/name/handle/bio/location/lat/lng/avatarUrl/coverUrl/emailVerified/isOnboarded).
+   - `src/components/onboarding/onboarding-wizard.tsx` ('use client') — 7-step wizard with a numbered-circle stepper + Progress bar at the top:
+     * **Step 1 — Create account**: only rendered when `user === null`. Fields: full name / email / password (min 8). Validates → POST `/api/auth/signup` → `signIn('credentials', { remember: 'true', redirect: false })` → `router.refresh()` → goNext. Captures `devOtp` from the signup response to auto-hint the next step.
+     * **Step 2 — Verify email**: shows `We sent a 6-digit code to {email}` + `InputOTP` (6 slots). POST `/api/auth/verify-email` with `{ token: otp, email }`. Resend button (30s cooldown) → POST `/api/auth/resend-verification`. Dev mode shows the OTP in an amber banner.
+     * **Step 3 — Create profile**: name + handle (regex `/^[a-z0-9_]{3,24}$/` + uniqueness enforced server-side) + profile type (subscriber/owner/both, button radio) + tagline (required for owner/both) + bio (Textarea) + city (text). POST `/api/onboarding/profile`. Server derives lat/lng from a static city-coords lookup (12 cities) when not supplied.
+     * **Step 4 — Upload profile media**: avatar (round 20×20 preview + Upload label) + cover (16:9 preview + Upload label). Posts multipart to `/api/media/upload` with `kind=avatar|cover`. Per-upload busy spinner. Skip-allowed (Continue button).
+     * **Step 5 — Partnership preferences**: monthly price slider (0–500, $5 step), yearly price slider (0–5000, $25 step), max partners slider (1–100), min duration (monthly/yearly button radio), haggling switch, exclusivity switch. POST `/api/onboarding/preferences`. Subscriber-only users get `{ ok, skipped: true }` (no Profile row).
+     * **Step 6 — Verification services**: 6 category checkboxes (std/height/weight/photography/video/appearance) with descriptions + price badges. POST `/api/onboarding/verifications` with `selections: [{ category, price }]`. Zero-selection allowed (toast: "you can add them later").
+     * **Step 7 — Discovery + complete**: 24 interest chips (multi-select), "you're all set" summary card. "Enter Coterie" → POST `/api/onboarding/interests` (if any) → POST `/api/onboarding/complete` → `router.replace('/')` + `router.refresh()`.
+     * Back navigation everywhere (except step 1); each step validates before advancing; busy spinner on Next; toast for success/error.
+   - Supporting APIs:
+     * `/api/onboarding/profile/route.ts` POST — updates user name/handle/bio/location/lat/lng; upserts Profile row for owner/both (defaults monthly=50, yearly=500, max=20, monthly min-duration, haggling+exclusivity on). Handle uniqueness check excludes the user's own row. Audit `onboarding.profile`.
+     * `/api/onboarding/preferences/route.ts` POST — updates the Profile's prices/maxPartners/minDuration/haggling/exclusivity. Returns `{ ok, skipped: true }` for subscriber-only users with no Profile. Audit `onboarding.preferences`.
+     * `/api/onboarding/verifications/route.ts` POST — burns prior `requested` VerificationRequests for the supplied categories (idempotent), then creates new ones with `state='requested'` + `cost`. Validates categories against the 6 allowed. Audit `onboarding.verifications`.
+     * `/api/onboarding/interests/route.ts` POST — sets `user.interests = JSON.stringify(cleaned[])` (dedup, trim, 2–32 chars, max 24). Audit `onboarding.interests`.
+     * `/api/onboarding/complete/route.ts` POST — sets `user.isOnboarded = true`. Audit `onboarding.complete`.
+
+6. **Auth guard update**:
+   - `src/components/auth-guard.tsx` — added `/onboarding` to `PUBLIC_PATHS` (so it bypasses the unauth-redirect). Added a second `useEffect` that, when `status === 'authenticated'` AND not on a public path, fetches `/api/me` (no-store) and `router.replace('/onboarding')` if `me.isOnboarded === false`. Uses `onboardedChecked` state to keep showing the FullScreenSkeleton until the check resolves — so authenticated-but-not-onboarded users never see the app shell flash. The async setState (in the `.then` callback) avoids the `react-hooks/set-state-in-effect` lint rule. Confirmed `/api/me` already returns `isOnboarded` (no need to extend it). Existing demo accounts have `isOnboarded=true` so they skip onboarding and log in normally.
+
+Verification:
+- `bun run lint` → exit 0, zero errors, zero warnings. (Fixed: `set-state-in-effect` in auth-guard by moving the setState out of the synchronous effect body into the async `.then`/`.catch`; removed two unused `eslint-disable-next-line @next/next/no-img-element` directives in the onboarding wizard — the linter doesn't flag `<img>` for non-`next/image` static preview usage in this config.)
+- `bunx tsc --noEmit` → zero errors in any file I created or edited. (Pre-existing TS errors in `nextauth.ts`, `domain.ts`, `payswap/*`, `middleware.ts` were NOT introduced by this task — left untouched.) Fixed: `crypto.ts` re-exports `randomBytes` (resolves a pre-existing TS2459 in `signup/route.ts` and prevents it in `resend-verification/route.ts`). Fixed: empty-array inference `never[]` in `/api/onboarding/verifications` by adding an explicit `Array<{ id, category }>` type annotation + `select` clause.
+- Dev server log shows `/api/auth/providers` returning 200 in ~10ms and `/auth/signin` rendering 200 OK with the gated OAuth buttons. Pre-existing `devMode is not defined` ReferenceError in the log was a transient stale-build issue from before this run — the current `signin/page.tsx` passes `devMode={demoEnabled}` correctly and the latest renders return 200.
+- Existing demo logins (Alex Hart, Ada Owusu, etc.) continue to work: `isOnboarded=true` in the seed → auth-guard's `/api/me` check returns `isOnboarded=true` → no redirect to `/onboarding` → app shell loads. The `newbie@coterie.app` demo account (`Priya Nair`) has `isOnboarded=false` per the seed comment, so signing in as her will (correctly) redirect to the onboarding wizard — a useful manual test path.
+
+Stage Summary — Artifacts (all server-only unless marked 'use client'; no test code):
+- New API routes:
+  * `src/app/api/auth/resend-verification/route.ts` POST
+  * `src/app/api/onboarding/profile/route.ts` POST
+  * `src/app/api/onboarding/preferences/route.ts` POST
+  * `src/app/api/onboarding/verifications/route.ts` POST
+  * `src/app/api/onboarding/interests/route.ts` POST
+  * `src/app/api/onboarding/complete/route.ts` POST
+- New client components:
+  * `src/components/auth/use-signout.ts` — `useSignout()` hook
+  * `src/components/views/security-view.tsx` — 5-section Account Security page
+  * `src/components/onboarding/onboarding-wizard.tsx` — 7-step onboarding wizard
+- New server component:
+  * `src/app/onboarding/page.tsx` — auth + isOnboarded gate
+- Edited:
+  * `src/lib/crypto.ts` — re-export `randomBytes`
+  * `src/lib/store.ts` — added `'security'` to `ViewId`
+  * `src/components/app-shell.tsx` — added `'account'` nav group with Settings + Security
+  * `src/app/page.tsx` — Security view router
+  * `src/components/auth-guard.tsx` — `/onboarding` is public; authenticated-not-onboarded → redirect to `/onboarding`
+  * `src/components/auth/signin-form.tsx` — fetch `/api/auth/providers` and gate magic-link tab + OAuth buttons by enabled state
+- Integration: the security page consumes the existing (verified) sessions/devices/login-history/security-events APIs and the new `useSignout` helper. The onboarding wizard consumes the existing `/api/auth/{signup,verify-email}` + `/api/media/upload` + the 5 new `/api/onboarding/*` routes. The auth-guard consumes `/api/me`'s `isOnboarded` flag (already returned). Existing demo logins are unaffected (seeded `isOnboarded=true`).

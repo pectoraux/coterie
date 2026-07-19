@@ -142,11 +142,15 @@ export function middleware(req: NextRequest) {
     }
   }
 
-  // 2. CSRF guard for non-GET/HEAD requests to /api/* (except /api/auth/*).
+  // 2. CSRF guard for non-GET/HEAD requests to /api/* (except /api/auth/*
+  //    and /api/webhooks/* — webhooks are server-to-server callers with no
+  //    Origin header and no session cookie; they carry their own signature
+  //    verification in the route handler).
   if (
     (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') &&
     pathname.startsWith('/api/') &&
-    !pathname.startsWith('/api/auth/')
+    !pathname.startsWith('/api/auth/') &&
+    !pathname.startsWith('/api/webhooks/')
   ) {
     const origin = req.headers.get('origin')
     const host = req.headers.get('host')
@@ -176,6 +180,8 @@ export function middleware(req: NextRequest) {
 
 export const config = {
   matcher: [
-    '/((?!_next/static|_next/image|favicon|icon-|manifest|robots).*)',
+    // Exclude static assets, NextAuth callbacks (the middleware must not
+    // interfere with Set-Cookie headers on auth responses), and webhooks.
+    '/((?!_next/static|_next/image|favicon|icon-|manifest|robots|api/auth|api/webhooks).*)',
   ],
 }

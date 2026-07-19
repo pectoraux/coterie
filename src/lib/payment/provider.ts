@@ -148,6 +148,18 @@ export interface PaymentProvider {
    * Mint `amount` twin tokens (1:1 with the confirmed fiat charge) into the
    * provider wallet. Must only be called after `chargeFiat` returned
    * `'succeeded'`; `chargeId` links the mint to its backing charge.
+   *
+   * @deprecated for PaySwap and any real blockchain provider. The application
+   *   must NEVER call this method on a production provider — token minting is
+   *   a *side effect* of a completed deposit intent, performed by the provider
+   *   itself (PaySwap mints server-side and reports `deposit.completed` via
+   *   webhook). The wallet-service NEVER calls `mintTokens` for providers
+   *   whose name starts with `payswap`. The {@link PaySwapPaymentProvider}
+   *   overrides this method to throw {@link UnsupportedOperationError}. The
+   *   ONLY implementation that actually mints is `MockBlockchainPaymentProvider`
+   *   (local dev / tests). If you are writing a new provider, throw
+   *   `UnsupportedOperationError` here and let the webhook handler credit the
+   *   wallet instead.
    */
   mintTokens(
     providerWalletId: string,
@@ -159,6 +171,16 @@ export interface PaymentProvider {
   /**
    * Burn `amount` twin tokens from the provider wallet. Twin tokens are
    * destroyed before fiat is paid out to the user (withdrawal flow).
+   *
+   * @deprecated for PaySwap and any real blockchain provider. The application
+   *   must NEVER call this method on a production provider — token burning is
+   *   a *side effect* of a completed withdrawal request, performed by the
+   *   provider itself (PaySwap burns server-side and reports
+   *   `withdrawal.completed` / `withdrawal.failed` via webhook). The
+   *   wallet-service NEVER calls `burnTokens` for providers whose name starts
+   *   with `payswap`. The {@link PaySwapPaymentProvider} overrides this method
+   *   to throw {@link UnsupportedOperationError}. The ONLY implementation that
+   *   actually burns is `MockBlockchainPaymentProvider` (local dev / tests).
    */
   burnTokens(
     providerWalletId: string,

@@ -24,9 +24,9 @@ import { newRequestId } from '@/lib/crypto'
 import { auditLog } from '@/lib/audit'
 import {
   getCurrentUser,
-  userHasPermission,
   AuthError,
 } from '@/lib/auth/session'
+import { userHasPermission } from '@/lib/auth/permissions'
 import {
   ApiError,
   ForbiddenError,

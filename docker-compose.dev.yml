@@ -1,0 +1,32 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Coterie — docker-compose DEV override.
+#
+# Zero-config SQLite stack. Use as:
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up
+#
+# What this does:
+#   - Removes the postgres service (app uses a local SQLite file instead).
+#   - Mounts the repo's ./db directory so the SQLite database persists across
+#     container restarts.
+#   - Replaces the production entrypoint with one that runs `prisma db push`
+#     (SQLite has no migration history — schema is pushed in-place) and seeds
+#     the demo data.
+# ─────────────────────────────────────────────────────────────────────────────
+
+services:
+  db:
+    # Override: disable the postgres service in dev.
+    profiles: ["dont-start"]
+    restart: "no"
+
+  app:
+    depends_on: []
+    environment:
+      DATABASE_URL: "file:/app/db/custom.db"
+      NODE_ENV: "development"
+      DEMO_ENVIRONMENT: "true"
+      NEXTAUTH_SECRET: ${NEXTAUTH_SECRET:-dev-only-not-secret-please-change}
+      NEXTAUTH_URL: ${NEXTAUTH_URL:-http://localhost:3000}
+    volumes:
+      - ./db:/app/db
+    command: ["sh", "-c", "npx prisma db push --skip-generate && node server.js"]

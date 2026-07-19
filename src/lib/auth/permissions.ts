@@ -106,7 +106,7 @@ const DEFAULT_ROLE_GRANTS: Record<Role, PermissionKey[]> = {
       'admin.verification.assign', 'application.review',
     ]),
   ] as PermissionKey[],
-  SUPER_ADMIN: PERMISSIONS as PermissionKey[],
+  SUPER_ADMIN: [...PERMISSIONS] as PermissionKey[],
 }
 
 /** Seed the permission catalog and default role grants (idempotent). */
