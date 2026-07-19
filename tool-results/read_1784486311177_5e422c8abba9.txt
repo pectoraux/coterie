@@ -1,0 +1,888 @@
+     1→     1→/**
+     2→     2→ * Typed Data-Transfer-Objects + Prisma→DTO mappers.
+     3→     3→ *
+     4→     4→ * Centralizing the response shaping here means every API route returns a
+     5→     5→ * consistent JSON shape regardless of which Prisma relations happen to be
+     6→     6→ * loaded. Field names are kept compatible with the existing UI (e.g.
+     7→     7→ * `Partnership.pricePaid` is mapped from `pricePerCycle`, `status` is mapped
+     8→     8→ * from the internal `state` enum, `Meeting.status` collapses the granular
+     9→     9→ * state machine into the legacy union).
+    10→    10→ *
+    11→    11→ * The mapper inputs are typed loosely (the Prisma entity + whatever relations
+    12→    12→ * the caller loaded). This avoids forcing every caller to load a specific
+    13→    13→ * include-set just to satisfy the type system; the mappers defensively
+    14→    14→ * default missing relations to `null` / `[]`.
+    15→    15→ *
+    16→    16→ * Server-only. No routes. No tests.
+    17→    17→ */
+    18→    18→
+    19→    19→// ─────────────────────────────────────────────────────────────────────────────
+    20→    20→// PaginatedResult
+    21→    21→// ─────────────────────────────────────────────────────────────────────────────
+    22→    22→
+    23→    23→export interface PaginatedResult<T> {
+    24→    24→  items: T[]
+    25→    25→  nextCursor: string | null
+    26→    26→  total: number
+    27→    27→}
+    28→    28→
+    29→    29→// ─────────────────────────────────────────────────────────────────────────────
+    30→    30→// ProfileDTO
+    31→    31→// ─────────────────────────────────────────────────────────────────────────────
+    32→    32→
+    33→    33→export interface ProfileOwnerDTO {
+    34→    34→  id: string
+    35→    35→  name: string
+    36→    36→  handle: string
+    37→    37→  avatarUrl: string | null
+    38→    38→  verifications: VerificationDTO[]
+    39→    39→}
+    40→    40→
+    41→    41→export interface ProfileDTO {
+    42→    42→  id: string
+    43→    43→  ownerId: string
+    44→    44→  owner: ProfileOwnerDTO
+    45→    45→  tagline: string
+    46→    46→  description: string
+    47→    47→  city: string
+    48→    48→  lat: number
+    49→    49→  lng: number
+    50→    50→  distanceKm: number
+    51→    51→  monthlyPrice: number
+    52→    52→  yearlyPrice: number
+    53→    53→  maxPartners: number
+    54→    54→  activePartners: number
+    55→    55→  slotsRemaining: number
+    56→    56→  minDuration: 'monthly' | 'yearly'
+    57→    57→  hagglingEnabled: boolean
+    58→    58→  exclusivityOpen: boolean
+    59→    59→  ratingAvg: number
+    60→    60→  ratingCount: number
+    61→    61→  responseRate: number
+    62→    62→  aiScore: number
+    63→    63→  matchReasons: string[]
+    64→    64→}
+    65→    65→
+    66→    66→/** Map a Prisma Profile (+ owner + verifications + optional aiScore/matchReasons) to ProfileDTO. */
+    67→    67→export function toProfileDTO(p: {
+    68→    68→  id: string
+    69→    69→  ownerId: string
+    70→    70→  tagline: string
+    71→    71→  description: string
+    72→    72→  city: string
+    73→    73→  lat: number
+    74→    74→  lng: number
+    75→    75→  monthlyPrice: number
+    76→    76→  yearlyPrice: number
+    77→    77→  maxPartners: number
+    78→    78→  activePartners: number
+    79→    79→  minDuration: string
+    80→    80→  hagglingEnabled: boolean
+    81→    81→  exclusivityOpen: boolean
+    82→    82→  ratingAvg: number
+    83→    83→  ratingCount: number
+    84→    84→  responseRate: number
+    85→    85→  owner?: {
+    86→    86→    id: string
+    87→    87→    name: string
+    88→    88→    handle: string
+    89→    89→    avatarUrl: string | null
+    90→    90→    verifications?: Array<Parameters<typeof toVerificationDTO>[0]>
+    91→    91→  } | null
+    92→    92→  verifications?: Array<Parameters<typeof toVerificationDTO>[0]>
+    93→    93→  distanceKm?: number
+    94→    94→  aiScore?: number
+    95→    95→  matchReasons?: string[]
+    96→    96→}): ProfileDTO {
+    97→    97→  const owner = p.owner ?? null
+    98→    98→  const verifications =
+    99→    99→    p.verifications ?? owner?.verifications ?? []
+   100→   100→  return {
+   101→   101→    id: p.id,
+   102→   102→    ownerId: p.ownerId,
+   103→   103→    owner: {
+   104→   104→      id: owner?.id ?? p.ownerId,
+   105→   105→      name: owner?.name ?? '',
+   106→   106→      handle: owner?.handle ?? '',
+   107→   107→      avatarUrl: owner?.avatarUrl ?? null,
+   108→   108→      verifications: verifications.map(toVerificationDTO),
+   109→   109→    },
+   110→   110→    tagline: p.tagline,
+   111→   111→    description: p.description,
+   112→   112→    city: p.city,
+   113→   113→    lat: p.lat,
+   114→   114→    lng: p.lng,
+   115→   115→    distanceKm: p.distanceKm ?? 0,
+   116→   116→    monthlyPrice: p.monthlyPrice,
+   117→   117→    yearlyPrice: p.yearlyPrice,
+   118→   118→    maxPartners: p.maxPartners,
+   119→   119→    activePartners: p.activePartners,
+   120→   120→    slotsRemaining: Math.max(0, p.maxPartners - p.activePartners),
+   121→   121→    minDuration: (p.minDuration === 'yearly' ? 'yearly' : 'monthly') as 'monthly' | 'yearly',
+   122→   122→    hagglingEnabled: p.hagglingEnabled,
+   123→   123→    exclusivityOpen: p.exclusivityOpen,
+   124→   124→    ratingAvg: p.ratingAvg,
+   125→   125→    ratingCount: p.ratingCount,
+   126→   126→    responseRate: p.responseRate,
+   127→   127→    aiScore: p.aiScore ?? 0,
+   128→   128→    matchReasons: p.matchReasons ?? [],
+   129→   129→  }
+   130→   130→}
+   131→   131→
+   132→   132→// ─────────────────────────────────────────────────────────────────────────────
+   133→   133→// VerificationDTO
+   134→   134→// ─────────────────────────────────────────────────────────────────────────────
+   135→   135→
+   136→   136→export type VerificationCategoryDTO =
+   137→   137→  | 'std'
+   138→   138→  | 'height'
+   139→   139→  | 'weight'
+   140→   140→  | 'photography'
+   141→   141→  | 'video'
+   142→   142→  | 'appearance'
+   143→   143→
+   144→   144→export type VerificationStatusDTO =
+   145→   145→  | 'pending'
+   146→   146→  | 'verified'
+   147→   147→  | 'expired'
+   148→   148→  | 'rejected'
+   149→   149→
+   150→   150→export interface VerificationDTO {
+   151→   151→  category: VerificationCategoryDTO
+   152→   152→  status: VerificationStatusDTO
+   153→   153→  value: string | null
+   154→   154→  provider: string | null
+   155→   155→  issuedAt: string | null
+   156→   156→  expiresAt: string | null
+   157→   157→}
+   158→   158→
+   159→   159→export function toVerificationDTO(v: {
+   160→   160→  category: string
+   161→   161→  status: string
+   162→   162→  value?: string | null
+   163→   163→  provider?: string | null
+   164→   164→  issuedAt?: Date | null
+   165→   165→  expiresAt?: Date | null
+   166→   166→}): VerificationDTO {
+   167→   167→  return {
+   168→   168→    category: v.category as VerificationCategoryDTO,
+   169→   169→    status: (['pending', 'verified', 'expired', 'rejected'].includes(v.status)
+   170→   170→      ? v.status
+   171→   171→      : 'pending') as VerificationStatusDTO,
+   172→   172→    value: v.value ?? null,
+   173→   173→    provider: v.provider ?? null,
+   174→   174→    issuedAt: v.issuedAt ? v.issuedAt.toISOString() : null,
+   175→   175→    expiresAt: v.expiresAt ? v.expiresAt.toISOString() : null,
+   176→   176→  }
+   177→   177→}
+   178→   178→
+   179→   179→// ─────────────────────────────────────────────────────────────────────────────
+   180→   180→// ApplicationDTO
+   181→   181→// ─────────────────────────────────────────────────────────────────────────────
+   182→   182→
+   183→   183→export type ApplicationStatusDTO =
+   184→   184→  | 'pending'
+   185→   185→  | 'accepted'
+   186→   186→  | 'rejected'
+   187→   187→  | 'countered'
+   188→   188→
+   189→   189→export interface ApplicationDTO {
+   190→   190→  id: string
+   191→   191→  profileId: string
+   192→   192→  applicantId: string
+   193→   193→  applicant: {
+   194→   194→    id: string
+   195→   195→    name: string
+   196→   196→    handle: string
+   197→   197→    avatarUrl: string | null
+   198→   198→    ratingAvg: number
+   199→   199→  }
+   200→   200→  profile?: {
+   201→   201→    id: string
+   202→   202→    tagline: string
+   203→   203→    ownerId: string
+   204→   204→    owner: { name: string; avatarUrl: string | null }
+   205→   205→  } | null
+   206→   206→  duration: 'monthly' | 'yearly'
+   207→   207→  slotsRequested: number
+   208→   208→  exclusiveAll: boolean
+   209→   209→  offeredPrice: number | null
+   210→   210→  message: string | null
+   211→   211→  status: ApplicationStatusDTO
+   212→   212→  awardedSlots: number | null
+   213→   213→  counterPrice: number | null
+   214→   214→  createdAt: string
+   215→   215→}
+   216→   216→
+   217→   217→/** Map the internal Application.state enum to the legacy UI status union. */
+   218→   218→export function applicationStateToStatus(state: string): ApplicationStatusDTO {
+   219→   219→  switch (state) {
+   220→   220→    case 'accepted':
+   221→   221→      return 'accepted'
+   222→   222→    case 'rejected':
+   223→   223→    case 'expired':
+   224→   224→    case 'cancelled':
+   225→   225→      return 'rejected'
+   226→   226→    case 'negotiating':
+   227→   227→      return 'countered'
+   228→   228→    case 'submitted':
+   229→   229→    case 'draft':
+   230→   230→    default:
+   231→   231→      return 'pending'
+   232→   232→  }
+   233→   233→}
+   234→   234→
+   235→   235→export function toApplicationDTO(a: {
+   236→   236→  id: string
+   237→   237→  profileId: string
+   238→   238→  applicantId: string
+   239→   239→  state: string
+   240→   240→  duration: string
+   241→   241→  slotsRequested: number
+   242→   242→  exclusiveAll: boolean
+   243→   243→  offeredPrice?: number | null
+   244→   244→  message?: string | null
+   245→   245→  awardedSlots?: number | null
+   246→   246→  createdAt: Date
+   247→   247→  applicant?: {
+   248→   248→    id: string
+   249→   249→    name: string
+   250→   250→    handle: string
+   251→   251→    avatarUrl: string | null
+   252→   252→    ratingAvg?: number
+   253→   253→  } | null
+   254→   254→  profile?: {
+   255→   255→    id: string
+   256→   256→    tagline: string
+   257→   257→    ownerId: string
+   258→   258→    owner?: { name: string; avatarUrl: string | null } | null
+   259→   259→  } | null
+   260→   260→  counters?: Array<{ amount: number; by: string; createdAt: Date }>
+   261→   261→}): ApplicationDTO {
+   262→   262→  // Derive counterPrice from the latest owner-side CounterOffer.
+   263→   263→  const ownerCounters = (a.counters ?? []).filter((c) => c.by === 'owner')
+   264→   264→  const latestCounter = ownerCounters.sort(
+   265→   265→    (x, y) => y.createdAt.getTime() - x.createdAt.getTime(),
+   266→   266→  )[0]
+   267→   267→  return {
+   268→   268→    id: a.id,
+   269→   269→    profileId: a.profileId,
+   270→   270→    applicantId: a.applicantId,
+   271→   271→    applicant: {
+   272→   272→      id: a.applicant?.id ?? a.applicantId,
+   273→   273→      name: a.applicant?.name ?? '',
+   274→   274→      handle: a.applicant?.handle ?? '',
+   275→   275→      avatarUrl: a.applicant?.avatarUrl ?? null,
+   276→   276→      ratingAvg: a.applicant?.ratingAvg ?? 0,
+   277→   277→    },
+   278→   278→    profile: a.profile
+   279→   279→      ? {
+   280→   280→          id: a.profile.id,
+   281→   281→          tagline: a.profile.tagline,
+   282→   282→          ownerId: a.profile.ownerId,
+   283→   283→          owner: {
+   284→   284→            name: a.profile.owner?.name ?? '',
+   285→   285→            avatarUrl: a.profile.owner?.avatarUrl ?? null,
+   286→   286→          },
+   287→   287→        }
+   288→   288→      : null,
+   289→   289→    duration: (a.duration === 'yearly' ? 'yearly' : 'monthly') as 'monthly' | 'yearly',
+   290→   290→    slotsRequested: a.slotsRequested,
+   291→   291→    exclusiveAll: a.exclusiveAll,
+   292→   292→    offeredPrice: a.offeredPrice ?? null,
+   293→   293→    message: a.message ?? null,
+   294→   294→    status: applicationStateToStatus(a.state),
+   295→   295→    awardedSlots: a.awardedSlots ?? null,
+   296→   296→    counterPrice: latestCounter ? latestCounter.amount : null,
+   297→   297→    createdAt: a.createdAt.toISOString(),
+   298→   298→  }
+   299→   299→}
+   300→   300→
+   301→   301→// ─────────────────────────────────────────────────────────────────────────────
+   302→   302→// PartnershipDTO
+   303→   303→// ─────────────────────────────────────────────────────────────────────────────
+   304→   304→
+   305→   305→export interface PartnershipDTO {
+   306→   306→  id: string
+   307→   307→  profileId: string
+   308→   308→  profile: { id: string; tagline: string; monthlyPrice: number; yearlyPrice: number }
+   309→   309→  ownerId: string
+   310→   310→  owner: { id: string; name: string; handle: string; avatarUrl: string | null }
+   311→   311→  holderId: string
+   312→   312→  holder: { id: string; name: string; handle: string; avatarUrl: string | null }
+   313→   313→  duration: 'monthly' | 'yearly'
+   314→   314→  slots: number
+   315→   315→  /** UI-compatible alias of `pricePerCycle`. */
+   316→   316→  pricePaid: number
+   317→   317→  /** Internal state machine value (new field). */
+   318→   318→  status: string
+   319→   319→  startDate: string
+   320→   320→  endDate: string
+   321→   321→  active: boolean
+   322→   322→  meetingsThisMonth: number
+   323→   323→  ratingGiven: number | null
+   324→   324→  role?: 'subscriber' | 'owner'
+   325→   325→}
+   326→   326→
+   327→   327→export function toPartnershipDTO(
+   328→   328→  p: {
+   329→   329→    id: string
+   330→   330→    profileId: string
+   331→   331→    ownerId: string
+   332→   332→    holderId: string
+   333→   333→    state: string
+   334→   334→    duration: string
+   335→   335→    slots: number
+   336→   336→    pricePerCycle: number
+   337→   337→    startDate: Date
+   338→   338→    endDate: Date
+   339→   339→    active: boolean
+   340→   340→    meetingsThisMonth: number
+   341→   341→    ratingGiven?: number | null
+   342→   342→    profile?: {
+   343→   343→      id: string
+   344→   344→      tagline: string
+   345→   345→      monthlyPrice: number
+   346→   346→      yearlyPrice: number
+   347→   347→    } | null
+   348→   348→    owner?: { id: string; name: string; handle: string; avatarUrl: string | null } | null
+   349→   349→    holder?: { id: string; name: string; handle: string; avatarUrl: string | null } | null
+   350→   350→  },
+   351→   351→  opts?: { role?: 'subscriber' | 'owner' },
+   352→   352→): PartnershipDTO {
+   353→   353→  return {
+   354→   354→    id: p.id,
+   355→   355→    profileId: p.profileId,
+   356→   356→    profile: {
+   357→   357→      id: p.profile?.id ?? p.profileId,
+   358→   358→      tagline: p.profile?.tagline ?? '',
+   359→   359→      monthlyPrice: p.profile?.monthlyPrice ?? 0,
+   360→   360→      yearlyPrice: p.profile?.yearlyPrice ?? 0,
+   361→   361→    },
+   362→   362→    ownerId: p.ownerId,
+   363→   363→    owner: {
+   364→   364→      id: p.owner?.id ?? p.ownerId,
+   365→   365→      name: p.owner?.name ?? '',
+   366→   366→      handle: p.owner?.handle ?? '',
+   367→   367→      avatarUrl: p.owner?.avatarUrl ?? null,
+   368→   368→    },
+   369→   369→    holderId: p.holderId,
+   370→   370→    holder: {
+   371→   371→      id: p.holder?.id ?? p.holderId,
+   372→   372→      name: p.holder?.name ?? '',
+   373→   373→      handle: p.holder?.handle ?? '',
+   374→   374→      avatarUrl: p.holder?.avatarUrl ?? null,
+   375→   375→    },
+   376→   376→    duration: (p.duration === 'yearly' ? 'yearly' : 'monthly') as 'monthly' | 'yearly',
+   377→   377→    slots: p.slots,
+   378→   378→    pricePaid: p.pricePerCycle,
+   379→   379→    status: p.state,
+   380→   380→    startDate: p.startDate.toISOString(),
+   381→   381→    endDate: p.endDate.toISOString(),
+   382→   382→    active: p.active,
+   383→   383→    meetingsThisMonth: p.meetingsThisMonth,
+   384→   384→    ratingGiven: p.ratingGiven ?? null,
+   385→   385→    ...(opts?.role ? { role: opts.role } : {}),
+   386→   386→  }
+   387→   387→}
+   388→   388→
+   389→   389→// ─────────────────────────────────────────────────────────────────────────────
+   390→   390→// WalletDTO
+   391→   391→// ─────────────────────────────────────────────────────────────────────────────
+   392→   392→
+   393→   393→export interface WalletDTO {
+   394→   394→  balance: number
+   395→   395→  currency: string
+   396→   396→  walletAddress: string
+   397→   397→  pendingPayout: number
+   398→   398→  lockedReserve: number
+   399→   399→}
+   400→   400→
+   401→   401→export function toWalletDTO(opts: {
+   402→   402→  balance: number
+   403→   403→  currency: string
+   404→   404→  walletAddress?: string | null
+   405→   405→  pendingPayout?: number
+   406→   406→  lockedReserve?: number
+   407→   407→}): WalletDTO {
+   408→   408→  return {
+   409→   409→    balance: opts.balance,
+   410→   410→    currency: opts.currency,
+   411→   411→    walletAddress: opts.walletAddress ?? '',
+   412→   412→    pendingPayout: opts.pendingPayout ?? 0,
+   413→   413→    lockedReserve: opts.lockedReserve ?? 0,
+   414→   414→  }
+   415→   415→}
+   416→   416→
+   417→   417→// ─────────────────────────────────────────────────────────────────────────────
+   418→   418→// TransactionDTO
+   419→   419→// ─────────────────────────────────────────────────────────────────────────────
+   420→   420→
+   421→   421→export type TransactionTypeDTO =
+   422→   422→  | 'deposit'
+   423→   423→  | 'withdraw'
+   424→   424→  | 'subscription'
+   425→   425→  | 'upkeep'
+   426→   426→  | 'payout'
+   427→   427→  | 'fee'
+   428→   428→  | 'reserve'
+   429→   429→  | 'escrow'
+   430→   430→  | 'refund'
+   431→   431→
+   432→   432→export interface TransactionDTO {
+   433→   433→  id: string
+   434→   434→  type: TransactionTypeDTO
+   435→   435→  amount: number
+   436→   436→  currency: string
+   437→   437→  status: string
+   438→   438→  description: string | null
+   439→   439→  intentId: string | null
+   440→   440→  blockchainHash: string | null
+   441→   441→  createdAt: string
+   442→   442→}
+   443→   443→
+   444→   444→export function toTransactionDTO(t: {
+   445→   445→  id: string
+   446→   446→  type: string
+   447→   447→  amount: number
+   448→   448→  currency: string
+   449→   449→  status: string
+   450→   450→  description?: string | null
+   451→   451→  intentId?: string | null
+   452→   452→  blockchainHash?: string | null
+   453→   453→  createdAt: Date
+   454→   454→}): TransactionDTO {
+   455→   455→  return {
+   456→   456→    id: t.id,
+   457→   457→    type: t.type as TransactionTypeDTO,
+   458→   458→    amount: t.amount,
+   459→   459→    currency: t.currency,
+   460→   460→    status: t.status,
+   461→   461→    description: t.description ?? null,
+   462→   462→    intentId: t.intentId ?? null,
+   463→   463→    blockchainHash: t.blockchainHash ?? null,
+   464→   464→    createdAt: t.createdAt.toISOString(),
+   465→   465→  }
+   466→   466→}
+   467→   467→
+   468→   468→// ─────────────────────────────────────────────────────────────────────────────
+   469→   469→// RatingDTO
+   470→   470→// ─────────────────────────────────────────────────────────────────────────────
+   471→   471→
+   472→   472→export interface RatingDTO {
+   473→   473→  id: string
+   474→   474→  profileId: string | null
+   475→   475→  role: 'subscriber' | 'owner'
+   476→   476→  month: string
+   477→   477→  average: number
+   478→   478→  politeness?: number | null
+   479→   479→  honesty?: number | null
+   480→   480→  reliability?: number | null
+   481→   481→  commitments?: number | null
+   482→   482→  authenticity?: number | null
+   483→   483→  communication?: number | null
+   484→   484→  appointments?: number | null
+   485→   485→  matching?: number | null
+   486→   486→  comment?: string | null
+   487→   487→  counterparty: { id: string; name: string; avatarUrl: string | null }
+   488→   488→  createdAt: string
+   489→   489→}
+   490→   490→
+   491→   491→export function toRatingDTO(
+   492→   492→  r: {
+   493→   493→    id: string
+   494→   494→    profileId: string | null
+   495→   495→    raterId: string
+   496→   496→    rateeId: string
+   497→   497→    role: string
+   498→   498→    month: string
+   499→   499→    average: number
+   500→   500→    politeness?: number | null
+   501→   501→    honesty?: number | null
+   502→   502→    reliability?: number | null
+   503→   503→    commitments?: number | null
+   504→   504→    authenticity?: number | null
+   505→   505→    communication?: number | null
+   506→   506→    appointments?: number | null
+   507→   507→    matching?: number | null
+   508→   508→    comment?: string | null
+   509→   509→    createdAt: Date
+   510→   510→  },
+   511→   511→  counterparty: { id: string; name: string; avatarUrl: string | null },
+   512→   512→): RatingDTO {
+   513→   513→  return {
+   514→   514→    id: r.id,
+   515→   515→    profileId: r.profileId,
+   516→   516→    role: (r.role === 'owner' ? 'owner' : 'subscriber') as 'subscriber' | 'owner',
+   517→   517→    month: r.month,
+   518→   518→    average: r.average,
+   519→   519→    politeness: r.politeness ?? null,
+   520→   520→    honesty: r.honesty ?? null,
+   521→   521→    reliability: r.reliability ?? null,
+   522→   522→    commitments: r.commitments ?? null,
+   523→   523→    authenticity: r.authenticity ?? null,
+   524→   524→    communication: r.communication ?? null,
+   525→   525→    appointments: r.appointments ?? null,
+   526→   526→    matching: r.matching ?? null,
+   527→   527→    comment: r.comment ?? null,
+   528→   528→    counterparty,
+   529→   529→    createdAt: r.createdAt.toISOString(),
+   530→   530→  }
+   531→   531→}
+   532→   532→
+   533→   533→// ─────────────────────────────────────────────────────────────────────────────
+   534→   534→// MeetingDTO
+   535→   535→// ─────────────────────────────────────────────────────────────────────────────
+   536→   536→
+   537→   537→export type MeetingStatusDTO =
+   538→   538→  | 'pending'
+   539→   539→  | 'in_progress'
+   540→   540→  | 'verified'
+   541→   541→  | 'failed'
+   542→   542→  | 'synced'
+   543→   543→
+   544→   544→export interface MeetingDTO {
+   545→   545→  id: string
+   546→   546→  partnershipId: string | null
+   547→   547→  initiatorId: string
+   548→   548→  initiator: { id: string; name: string; avatarUrl: string | null }
+   549→   549→  receiverId: string
+   550→   550→  receiver: { id: string; name: string; avatarUrl: string | null }
+   551→   551→  status: MeetingStatusDTO
+   552→   552→  distanceM: number | null
+   553→   553→  durationSec: number | null
+   554→   554→  signature: string | null
+   555→   555→  verifiedAt: string | null
+   556→   556→  syncedAt: string | null
+   557→   557→  createdAt: string
+   558→   558→}
+   559→   559→
+   560→   560→/** Collapse the granular Meeting.state machine into the legacy UI union. */
+   561→   561→export function meetingStateToStatus(state: string): MeetingStatusDTO {
+   562→   562→  switch (state) {
+   563→   563→    case 'verified':
+   564→   564→      return 'verified'
+   565→   565→    case 'failed':
+   566→   566→    case 'expired':
+   567→   567→      return 'failed'
+   568→   568→    case 'syncing':
+   569→   569→    case 'synced':
+   570→   570→      return 'synced'
+   571→   571→    case 'handshaking':
+   572→   572→    case 'measuring':
+   573→   573→    case 'pending':
+   574→   574→    default:
+   575→   575→      return 'pending'
+   576→   576→  }
+   577→   577→}
+   578→   578→
+   579→   579→export function toMeetingDTO(m: {
+   580→   580→  id: string
+   581→   581→  partnershipId: string | null
+   582→   582→  initiatorId: string
+   583→   583→  receiverId: string
+   584→   584→  state: string
+   585→   585→  distanceM?: number | null
+   586→   586→  durationSec?: number | null
+   587→   587→  signature?: string | null
+   588→   588→  verifiedAt?: Date | null
+   589→   589→  syncedAt?: Date | null
+   590→   590→  createdAt: Date
+   591→   591→  initiator?: { id: string; name: string; avatarUrl: string | null } | null
+   592→   592→  receiver?: { id: string; name: string; avatarUrl: string | null } | null
+   593→   593→}): MeetingDTO {
+   594→   594→  return {
+   595→   595→    id: m.id,
+   596→   596→    partnershipId: m.partnershipId,
+   597→   597→    initiatorId: m.initiatorId,
+   598→   598→    initiator: {
+   599→   599→      id: m.initiator?.id ?? m.initiatorId,
+   600→   600→      name: m.initiator?.name ?? '',
+   601→   601→      avatarUrl: m.initiator?.avatarUrl ?? null,
+   602→   602→    },
+   603→   603→    receiverId: m.receiverId,
+   604→   604→    receiver: {
+   605→   605→      id: m.receiver?.id ?? m.receiverId,
+   606→   606→      name: m.receiver?.name ?? '',
+   607→   607→      avatarUrl: m.receiver?.avatarUrl ?? null,
+   608→   608→    },
+   609→   609→    status: meetingStateToStatus(m.state),
+   610→   610→    distanceM: m.distanceM ?? null,
+   611→   611→    durationSec: m.durationSec ?? null,
+   612→   612→    signature: m.signature ?? null,
+   613→   613→    verifiedAt: m.verifiedAt ? m.verifiedAt.toISOString() : null,
+   614→   614→    syncedAt: m.syncedAt ? m.syncedAt.toISOString() : null,
+   615→   615→    createdAt: m.createdAt.toISOString(),
+   616→   616→  }
+   617→   617→}
+   618→   618→
+   619→   619→// ─────────────────────────────────────────────────────────────────────────────
+   620→   620→// SwapDTO
+   621→   621→// ─────────────────────────────────────────────────────────────────────────────
+   622→   622→
+   623→   623→export type SwapStatusDTO = 'pending' | 'accepted' | 'rejected'
+   624→   624→
+   625→   625→export interface SwapDTO {
+   626→   626→  id: string
+   627→   627→  market: 'subscriber' | 'owner'
+   628→   628→  mode: 'temporary' | 'permanent'
+   629→   629→  requesterId: string
+   630→   630→  requester: { id: string; name: string; avatarUrl: string | null }
+   631→   631→  offererId: string
+   632→   632→  offerer: { id: string; name: string; avatarUrl: string | null }
+   633→   633→  requestProfileId: string | null
+   634→   634→  offerProfileId: string | null
+   635→   635→  status: SwapStatusDTO
+   636→   636→  effectiveAt: string | null
+   637→   637→  createdAt: string
+   638→   638→  isMine?: boolean
+   639→   639→}
+   640→   640→
+   641→   641→export function swapStateToStatus(state: string): SwapStatusDTO {
+   642→   642→  switch (state) {
+   643→   643→    case 'accepted':
+   644→   644→    case 'effective':
+   645→   645→      return 'accepted'
+   646→   646→    case 'rejected':
+   647→   647→    case 'expired':
+   648→   648→    case 'cancelled':
+   649→   649→      return 'rejected'
+   650→   650→    case 'pending':
+   651→   651→    default:
+   652→   652→      return 'pending'
+   653→   653→  }
+   654→   654→}
+   655→   655→
+   656→   656→export function toSwapDTO(
+   657→   657→  s: {
+   658→   658→    id: string
+   659→   659→    market: string
+   660→   660→    mode: string
+   661→   661→    requesterId: string
+   662→   662→    offererId: string
+   663→   663→    requestProfileId: string | null
+   664→   664→    offerProfileId: string | null
+   665→   665→    state: string
+   666→   666→    effectiveAt?: Date | null
+   667→   667→    createdAt: Date
+   668→   668→    requester?: { id: string; name: string; avatarUrl: string | null } | null
+   669→   669→    offerer?: { id: string; name: string; avatarUrl: string | null } | null
+   670→   670→  },
+   671→   671→  opts?: { isMine?: boolean },
+   672→   672→): SwapDTO {
+   673→   673→  return {
+   674→   674→    id: s.id,
+   675→   675→    market: (s.market === 'owner' ? 'owner' : 'subscriber') as 'subscriber' | 'owner',
+   676→   676→    mode: (s.mode === 'permanent' ? 'permanent' : 'temporary') as 'temporary' | 'permanent',
+   677→   677→    requesterId: s.requesterId,
+   678→   678→    requester: {
+   679→   679→      id: s.requester?.id ?? s.requesterId,
+   680→   680→      name: s.requester?.name ?? '',
+   681→   681→      avatarUrl: s.requester?.avatarUrl ?? null,
+   682→   682→    },
+   683→   683→    offererId: s.offererId,
+   684→   684→    offerer: {
+   685→   685→      id: s.offerer?.id ?? s.offererId,
+   686→   686→      name: s.offerer?.name ?? '',
+   687→   687→      avatarUrl: s.offerer?.avatarUrl ?? null,
+   688→   688→    },
+   689→   689→    requestProfileId: s.requestProfileId,
+   690→   690→    offerProfileId: s.offerProfileId,
+   691→   691→    status: swapStateToStatus(s.state),
+   692→   692→    effectiveAt: s.effectiveAt ? s.effectiveAt.toISOString() : null,
+   693→   693→    createdAt: s.createdAt.toISOString(),
+   694→   694→    ...(opts?.isMine !== undefined ? { isMine: opts.isMine } : {}),
+   695→   695→  }
+   696→   696→}
+   697→   697→
+   698→   698→// ─────────────────────────────────────────────────────────────────────────────
+   699→   699→// LotteryDTO
+   700→   700→// ─────────────────────────────────────────────────────────────────────────────
+   701→   701→
+   702→   702→export type LotteryStatusDTO = 'open' | 'drawing' | 'completed'
+   703→   703→
+   704→   704→export interface LotteryDTO {
+   705→   705→  id: string
+   706→   706→  creatorId: string
+   707→   707→  creator: { id: string; name: string; avatarUrl: string | null }
+   708→   708→  targetProfileId: string | null
+   709→   709→  targetProfile: {
+   710→   710→    id: string
+   711→   711→    tagline: string
+   712→   712→    owner: { name: string; avatarUrl: string | null }
+   713→   713→  } | null
+   714→   714→  title: string
+   715→   715→  description: string
+   716→   716→  ticketPrice: number
+   717→   717→  maxTickets: number
+   718→   718→  ticketsSold: number
+   719→   719→  targetDuration: 'monthly' | 'yearly'
+   720→   720→  targetSlots: number
+   721→   721→  status: LotteryStatusDTO
+   722→   722→  drawAt: string
+   723→   723→  winnerId: string | null
+   724→   724→  myTickets: number
+   725→   725→  createdAt: string
+   726→   726→}
+   727→   727→
+   728→   728→export function lotteryStateToStatus(state: string): LotteryStatusDTO {
+   729→   729→  switch (state) {
+   730→   730→    case 'drawing':
+   731→   731→      return 'drawing'
+   732→   732→    case 'completed':
+   733→   733→    case 'cancelled':
+   734→   734→      return 'completed'
+   735→   735→    case 'open':
+   736→   736→    default:
+   737→   737→      return 'open'
+   738→   738→  }
+   739→   739→}
+   740→   740→
+   741→   741→export function toLotteryDTO(
+   742→   742→  l: {
+   743→   743→    id: string
+   744→   744→    creatorId: string
+   745→   745→    targetProfileId: string | null
+   746→   746→    title: string
+   747→   747→    description: string
+   748→   748→    ticketPrice: number
+   749→   749→    maxTickets: number
+   750→   750→    ticketsSold: number
+   751→   751→    targetDuration: string
+   752→   752→    targetSlots: number
+   753→   753→    state: string
+   754→   754→    drawAt: Date
+   755→   755→    winnerId: string | null
+   756→   756→    createdAt: Date
+   757→   757→    creator?: { id: string; name: string; avatarUrl: string | null } | null
+   758→   758→    targetProfile?: {
+   759→   759→      id: string
+   760→   760→      tagline: string
+   761→   761→      owner?: { name: string; avatarUrl: string | null } | null
+   762→   762→    } | null
+   763→   763→  },
+   764→   764→  opts?: { myTickets?: number },
+   765→   765→): LotteryDTO {
+   766→   766→  return {
+   767→   767→    id: l.id,
+   768→   768→    creatorId: l.creatorId,
+   769→   769→    creator: {
+   770→   770→      id: l.creator?.id ?? l.creatorId,
+   771→   771→      name: l.creator?.name ?? '',
+   772→   772→      avatarUrl: l.creator?.avatarUrl ?? null,
+   773→   773→    },
+   774→   774→    targetProfileId: l.targetProfileId,
+   775→   775→    targetProfile: l.targetProfile
+   776→   776→      ? {
+   777→   777→          id: l.targetProfile.id,
+   778→   778→          tagline: l.targetProfile.tagline,
+   779→   779→          owner: {
+   780→   780→            name: l.targetProfile.owner?.name ?? '',
+   781→   781→            avatarUrl: l.targetProfile.owner?.avatarUrl ?? null,
+   782→   782→          },
+   783→   783→        }
+   784→   784→      : null,
+   785→   785→    title: l.title,
+   786→   786→    description: l.description,
+   787→   787→    ticketPrice: l.ticketPrice,
+   788→   788→    maxTickets: l.maxTickets,
+   789→   789→    ticketsSold: l.ticketsSold,
+   790→   790→    targetDuration: (l.targetDuration === 'yearly' ? 'yearly' : 'monthly') as 'monthly' | 'yearly',
+   791→   791→    targetSlots: l.targetSlots,
+   792→   792→    status: lotteryStateToStatus(l.state),
+   793→   793→    drawAt: l.drawAt.toISOString(),
+   794→   794→    winnerId: l.winnerId,
+   795→   795→    myTickets: opts?.myTickets ?? 0,
+   796→   796→    createdAt: l.createdAt.toISOString(),
+   797→   797→  }
+   798→   798→}
+   799→   799→
+   800→   800→// ─────────────────────────────────────────────────────────────────────────────
+   801→   801→// MessageDTO
+   802→   802→// ─────────────────────────────────────────────────────────────────────────────
+   803→   803→
+   804→   804→export interface MessageDTO {
+   805→   805→  id: string
+   806→   806→  conversationId: string
+   807→   807→  senderId: string
+   808→   808→  body: string
+   809→   809→  kind: 'text' | 'photo' | 'video' | 'voice' | 'video_call'
+   810→   810→  createdAt: string
+   811→   811→  mine: boolean
+   812→   812→}
+   813→   813→
+   814→   814→export function toMessageDTO(
+   815→   815→  m: {
+   816→   816→    id: string
+   817→   817→    conversationId: string
+   818→   818→    senderId: string
+   819→   819→    body: string
+   820→   820→    kind: string
+   821→   821→    createdAt: Date
+   822→   822→  },
+   823→   823→  currentUserId: string,
+   824→   824→): MessageDTO {
+   825→   825→  return {
+   826→   826→    id: m.id,
+   827→   827→    conversationId: m.conversationId,
+   828→   828→    senderId: m.senderId,
+   829→   829→    body: m.body,
+   830→   830→    kind: (['text', 'photo', 'video', 'voice', 'video_call'].includes(m.kind)
+   831→   831→      ? m.kind
+   832→   832→      : 'text') as MessageDTO['kind'],
+   833→   833→    createdAt: m.createdAt.toISOString(),
+   834→   834→    mine: m.senderId === currentUserId,
+   835→   835→  }
+   836→   836→}
+   837→   837→
+   838→   838→// ─────────────────────────────────────────────────────────────────────────────
+   839→   839→// NotificationDTO
+   840→   840→// ─────────────────────────────────────────────────────────────────────────────
+   841→   841→
+   842→   842→export interface NotificationDTO {
+   843→   843→  id: string
+   844→   844→  channel: string
+   845→   845→  type: string
+   846→   846→  title: string
+   847→   847→  body: string
+   848→   848→  data: Record<string, unknown> | null
+   849→   849→  readAt: string | null
+   850→   850→  sentAt: string | null
+   851→   851→  state: string
+   852→   852→  createdAt: string
+   853→   853→}
+   854→   854→
+   855→   855→export function toNotificationDTO(n: {
+   856→   856→  id: string
+   857→   857→  channel: string
+   858→   858→  type: string
+   859→   859→  title: string
+   860→   860→  body: string
+   861→   861→  data?: string | null
+   862→   862→  readAt?: Date | null
+   863→   863→  sentAt?: Date | null
+   864→   864→  state: string
+   865→   865→  createdAt: Date
+   866→   866→}): NotificationDTO {
+   867→   867→  let parsed: Record<string, unknown> | null = null
+   868→   868→  if (n.data) {
+   869→   869→    try {
+   870→   870→      parsed = JSON.parse(n.data) as Record<string, unknown>
+   871→   871→    } catch {
+   872→   872→      parsed = null
+   873→   873→    }
+   874→   874→  }
+   875→   875→  return {
+   876→   876→    id: n.id,
+   877→   877→    channel: n.channel,
+   878→   878→    type: n.type,
+   879→   879→    title: n.title,
+   880→   880→    body: n.body,
+   881→   881→    data: parsed,
+   882→   882→    readAt: n.readAt ? n.readAt.toISOString() : null,
+   883→   883→    sentAt: n.sentAt ? n.sentAt.toISOString() : null,
+   884→   884→    state: n.state,
+   885→   885→    createdAt: n.createdAt.toISOString(),
+   886→   886→  }
+   887→   887→}
+   888→   888→

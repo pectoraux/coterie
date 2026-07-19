@@ -1,0 +1,723 @@
+     1→/**
+     2→ * OpenAPI 3.1 specification builder.
+     3→ *
+     4→ * Produces a single canonical `OpenAPIDocument` describing every Coterie
+     5→ * API route, DTO, security scheme, PaySwap webhook, and domain event. The
+     6→ * document is consumed by:
+     7→ *
+     8→ *   - `src/app/api-doc/route.ts` — serves the spec as JSON.
+     9→ *   - `src/app/api-doc/page.tsx` — Swagger UI (CDN) reading that JSON.
+    10→ *   - `src/app/redoc/page.tsx`   — Redoc (CDN) reading that JSON.
+    11→ *   - `scripts/generate-openapi.ts` — writes `docs/openapi.json` for CI.
+    12→ *
+    13→ * Components are derived from the actual DTO definitions in
+    14→ * `@/lib/api/dto` (kept in sync by hand) and the PaySwap webhook envelope
+    15→ * in `@/lib/payment/providers/payswap/webhook-handler`.
+    16→ *
+    17→ * OpenAPI 3.1 is JSON-Schema-2020-12 compatible (so we use `type: object`
+    18→ * with `properties` rather than the legacy `nullable: true` — nullability
+    19→ * is expressed via `type: ["string", "null"]`).
+    20→ *
+    21→ * Server-only. No routes. No tests.
+    22→ */
+    23→
+    24→import { buildRoutes } from './routes'
+    25→import { buildWebhooks, registerWebhookSchema } from './webhooks'
+    26→import { DomainEventSchema, domainEventCatalog } from './events'
+    27→import {
+    28→  type SchemaObject,
+    29→  type ParameterObject,
+    30→  type ResponseObject,
+    31→  type RequestBodyObject,
+    32→  type OperationObject,
+    33→  type PathItemObject,
+    34→  type SecuritySchemeObject,
+    35→  type WebhookObject,
+    36→  type InfoObject,
+    37→  type ServerObject,
+    38→  type TagObject,
+    39→  type OpenAPIDocument,
+    40→  responses,
+    41→  paginationParams,
+    42→} from './helpers'
+    43→
+    44→// Re-export for downstream consumers (api-doc route, page, etc.).
+    45→export type {
+    46→  SchemaObject,
+    47→  ParameterObject,
+    48→  ResponseObject,
+    49→  RequestBodyObject,
+    50→  OperationObject,
+    51→  PathItemObject,
+    52→  SecuritySchemeObject,
+    53→  WebhookObject,
+    54→  InfoObject,
+    55→  ServerObject,
+    56→  TagObject,
+    57→  OpenAPIDocument,
+    58→}
+    59→export { responses, paginationParams } from './helpers'
+    60→
+    61→// ─────────────────────────────────────────────────────────────────────────────
+    62→// Version + metadata
+    63→// ─────────────────────────────────────────────────────────────────────────────
+    64→
+    65→/**
+    66→ * Read the version from package.json at module-eval time. `resolveJsonModule`
+    67→ * is enabled in tsconfig — if it ever gets disabled, fall back to "0.0.0".
+    68→ */
+    69→import pkg from '../../../package.json' with { type: 'json' }
+    70→const APP_VERSION: string = (pkg as { version?: string }).version ?? '0.0.0'
+    71→
+    72→/** Public base URL — defaults to localhost for dev. */
+    73→function serverUrl(): string {
+    74→  return (
+    75→    process.env.NEXTAUTH_URL ||
+    76→    process.env.NEXT_PUBLIC_APP_URL ||
+    77→    'http://localhost:3000'
+    78→  ).replace(/\/$/, '')
+    79→}
+    80→
+    81→// ─────────────────────────────────────────────────────────────────────────────
+    82→// Common schema helpers
+    83→// ─────────────────────────────────────────────────────────────────────────────
+    84→
+    85→/** A nullable string — JSON-Schema 2020-12 form. */
+    86→const nullableString: SchemaObject = { type: ['string', 'null'] }
+    87→const nullableNumber: SchemaObject = { type: ['number', 'null'] }
+    88→const nullableDate: SchemaObject = {
+    89→  type: ['string', 'null'],
+    90→  format: 'date-time',
+    91→}
+    92→
+    93→/** ISO date-time string. */
+    94→const dateTime: SchemaObject = { type: 'string', format: 'date-time' }
+    95→
+    96→/** Standard error envelope (RFC 7807 problem+json). */
+    97→const ProblemSchema: SchemaObject = {
+    98→  type: 'object',
+    99→  description: 'RFC 7807 problem+json error envelope. Every 4xx/5xx response uses this shape.',
+   100→  properties: {
+   101→    type: { type: 'string', description: 'A URI reference identifying the error type.', default: 'about:blank' },
+   102→    title: { type: 'string', description: 'Short, human-readable summary of the problem.' },
+   103→    status: { type: 'integer', description: 'HTTP status code.' },
+   104→    detail: { type: 'string', description: 'Human-readable explanation specific to this occurrence.' },
+   105→    code: { type: 'string', description: 'Machine-readable error code (e.g. VALIDATION_ERROR, INSUFFICIENT_FUNDS).' },
+   106→    requestId: { type: 'string', description: 'Internal request id — echo of the X-Request-Id response header.' },
+   107→    correlationId: { type: 'string', description: 'Cross-service correlation id (echo of X-Correlation-Id).' },
+   108→    retryAfter: { type: 'integer', description: 'Seconds to wait before retrying (429 only).' },
+   109→    fieldErrors: {
+   110→      type: 'object',
+   111→      description: 'Per-field validation errors (only present when code=VALIDATION_ERROR).',
+   112→      additionalProperties: { type: 'array', items: { type: 'string' } },
+   113→    },
+   114→    details: {
+   115→      type: 'object',
+   116→      description: 'Optional structured details (free-form, code-specific).',
+   117→      additionalProperties: true,
+   118→    },
+   119→  },
+   120→  required: ['type', 'title', 'status'],
+   121→}
+   122→
+   123→// ─────────────────────────────────────────────────────────────────────────────
+   124→// DTO component schemas — mirror the interfaces in `@/lib/api/dto`
+   125→// ─────────────────────────────────────────────────────────────────────────────
+   126→
+   127→const VerificationSchema: SchemaObject = {
+   128→  type: 'object',
+   129→  description: 'A verification badge on a profile (STD, height, weight, photography, video, appearance).',
+   130→  properties: {
+   131→    category: { type: 'string', enum: ['std', 'height', 'weight', 'photography', 'video', 'appearance'] },
+   132→    status: { type: 'string', enum: ['pending', 'verified', 'expired', 'rejected'] },
+   133→    value: nullableString,
+   134→    provider: nullableString,
+   135→    issuedAt: nullableDate,
+   136→    expiresAt: nullableDate,
+   137→  },
+   138→  required: ['category', 'status', 'value', 'provider', 'issuedAt', 'expiresAt'],
+   139→}
+   140→
+   141→const ProfileOwnerSchema: SchemaObject = {
+   142→  type: 'object',
+   143→  description: 'Compact owner info embedded inside a ProfileDTO.',
+   144→  properties: {
+   145→    id: { type: 'string' },
+   146→    name: { type: 'string' },
+   147→    handle: { type: 'string' },
+   148→    avatarUrl: nullableString,
+   149→    verifications: { type: 'array', items: { $ref: '#/components/schemas/Verification' } },
+   150→  },
+   151→  required: ['id', 'name', 'handle', 'avatarUrl', 'verifications'],
+   152→}
+   153→
+   154→const ProfileSchema: SchemaObject = {
+   155→  type: 'object',
+   156→  description: 'A profile listed on the discovery market.',
+   157→  properties: {
+   158→    id: { type: 'string' },
+   159→    ownerId: { type: 'string' },
+   160→    owner: { $ref: '#/components/schemas/ProfileOwner' },
+   161→    tagline: { type: 'string' },
+   162→    description: { type: 'string' },
+   163→    city: { type: 'string' },
+   164→    lat: { type: 'number' },
+   165→    lng: { type: 'number' },
+   166→    distanceKm: { type: 'number' },
+   167→    monthlyPrice: { type: 'number' },
+   168→    yearlyPrice: { type: 'number' },
+   169→    maxPartners: { type: 'integer' },
+   170→    activePartners: { type: 'integer' },
+   171→    slotsRemaining: { type: 'integer' },
+   172→    minDuration: { type: 'string', enum: ['monthly', 'yearly'] },
+   173→    hagglingEnabled: { type: 'boolean' },
+   174→    exclusivityOpen: { type: 'boolean' },
+   175→    ratingAvg: { type: 'number' },
+   176→    ratingCount: { type: 'integer' },
+   177→    responseRate: { type: 'number' },
+   178→    aiScore: { type: 'number', description: '0-100 recommendation score.' },
+   179→    matchReasons: { type: 'array', items: { type: 'string' } },
+   180→  },
+   181→  required: ['id', 'ownerId', 'owner', 'tagline', 'description', 'city', 'lat', 'lng', 'distanceKm', 'monthlyPrice', 'yearlyPrice', 'maxPartners', 'activePartners', 'slotsRemaining', 'minDuration', 'hagglingEnabled', 'exclusivityOpen', 'ratingAvg', 'ratingCount', 'responseRate', 'aiScore', 'matchReasons'],
+   182→}
+   183→
+   184→const ApplicationSchema: SchemaObject = {
+   185→  type: 'object',
+   186→  description: 'A partnership application submitted by a user.',
+   187→  properties: {
+   188→    id: { type: 'string' },
+   189→    profileId: { type: 'string' },
+   190→    applicantId: { type: 'string' },
+   191→    applicant: {
+   192→      type: 'object',
+   193→      properties: {
+   194→        id: { type: 'string' },
+   195→        name: { type: 'string' },
+   196→        handle: { type: 'string' },
+   197→        avatarUrl: nullableString,
+   198→        ratingAvg: { type: 'number' },
+   199→      },
+   200→      required: ['id', 'name', 'handle', 'avatarUrl', 'ratingAvg'],
+   201→    },
+   202→    profile: {
+   203→      type: ['object', 'null'],
+   204→      properties: {
+   205→        id: { type: 'string' },
+   206→        tagline: { type: 'string' },
+   207→        ownerId: { type: 'string' },
+   208→        owner: { type: 'object', properties: { name: { type: 'string' }, avatarUrl: nullableString }, required: ['name', 'avatarUrl'] },
+   209→      },
+   210→    },
+   211→    duration: { type: 'string', enum: ['monthly', 'yearly'] },
+   212→    slotsRequested: { type: 'integer' },
+   213→    exclusiveAll: { type: 'boolean' },
+   214→    offeredPrice: nullableNumber,
+   215→    message: nullableString,
+   216→    status: { type: 'string', enum: ['pending', 'accepted', 'rejected', 'countered'] },
+   217→    awardedSlots: nullableNumber,
+   218→    counterPrice: nullableNumber,
+   219→    createdAt: dateTime,
+   220→  },
+   221→  required: ['id', 'profileId', 'applicantId', 'applicant', 'profile', 'duration', 'slotsRequested', 'exclusiveAll', 'offeredPrice', 'message', 'status', 'awardedSlots', 'counterPrice', 'createdAt'],
+   222→}
+   223→
+   224→const PartnershipSchema: SchemaObject = {
+   225→  type: 'object',
+   226→  description: 'An active (or historical) partnership between a holder and a profile owner.',
+   227→  properties: {
+   228→    id: { type: 'string' },
+   229→    profileId: { type: 'string' },
+   230→    profile: {
+   231→      type: 'object',
+   232→      properties: {
+   233→        id: { type: 'string' },
+   234→        tagline: { type: 'string' },
+   235→        monthlyPrice: { type: 'number' },
+   236→        yearlyPrice: { type: 'number' },
+   237→      },
+   238→      required: ['id', 'tagline', 'monthlyPrice', 'yearlyPrice'],
+   239→    },
+   240→    ownerId: { type: 'string' },
+   241→    owner: {
+   242→      type: 'object',
+   243→      properties: { id: { type: 'string' }, name: { type: 'string' }, handle: { type: 'string' }, avatarUrl: nullableString },
+   244→      required: ['id', 'name', 'handle', 'avatarUrl'],
+   245→    },
+   246→    holderId: { type: 'string' },
+   247→    holder: {
+   248→      type: 'object',
+   249→      properties: { id: { type: 'string' }, name: { type: 'string' }, handle: { type: 'string' }, avatarUrl: nullableString },
+   250→      required: ['id', 'name', 'handle', 'avatarUrl'],
+   251→    },
+   252→    duration: { type: 'string', enum: ['monthly', 'yearly'] },
+   253→    slots: { type: 'integer' },
+   254→    pricePaid: { type: 'number', description: 'Alias of pricePerCycle for UI compatibility.' },
+   255→    status: { type: 'string', description: 'Internal state-machine value (active, paused, suspended, terminated, renewing, …).' },
+   256→    startDate: dateTime,
+   257→    endDate: dateTime,
+   258→    active: { type: 'boolean' },
+   259→    meetingsThisMonth: { type: 'integer' },
+   260→    ratingGiven: nullableNumber,
+   261→    role: { type: 'string', enum: ['subscriber', 'owner'], description: 'Set on /api/partnerships responses to indicate which side the requesting user is on.' },
+   262→  },
+   263→  required: ['id', 'profileId', 'profile', 'ownerId', 'owner', 'holderId', 'holder', 'duration', 'slots', 'pricePaid', 'status', 'startDate', 'endDate', 'active', 'meetingsThisMonth', 'ratingGiven'],
+   264→}
+   265→
+   266→const WalletSchema: SchemaObject = {
+   267→  type: 'object',
+   268→  description: 'User Twin-Token wallet summary.',
+   269→  properties: {
+   270→    balance: { type: 'number' },
+   271→    currency: { type: 'string' },
+   272→    walletAddress: { type: 'string' },
+   273→    pendingPayout: { type: 'number' },
+   274→    lockedReserve: { type: 'number', description: 'Funds reserved for in-flight withdrawals / payouts.' },
+   275→  },
+   276→  required: ['balance', 'currency', 'walletAddress', 'pendingPayout', 'lockedReserve'],
+   277→}
+   278→
+   279→const AppConfigSchema: SchemaObject = {
+   280→  type: 'object',
+   281→  description: 'Platform-wide configuration (admin-managed).',
+   282→  properties: {
+   283→    maxProfilesSubscribed: { type: 'integer' },
+   284→    maxPartnersPerProfile: { type: 'integer' },
+   285→    platformFeePct: { type: 'number' },
+   286→    upkeepPct: { type: 'number' },
+   287→    reservePct: { type: 'number' },
+   288→    escrowPct: { type: 'number' },
+   289→    blockchain: { type: 'string', enum: ['Stellar', 'Ethereum', 'Polygon', 'BNB', 'Base', 'Solana'] },
+   290→    paymentProvider: { type: 'string' },
+   291→    ratingPayoutMap: {
+   292→      type: 'array',
+   293→      description: 'Per-star payout percentage (1-5).',
+   294→      items: {
+   295→        type: 'object',
+   296→        properties: {
+   297→          rating: { type: 'integer', minimum: 1, maximum: 5 },
+   298→          payoutPct: { type: 'number' },
+   299→        },
+   300→        required: ['rating', 'payoutPct'],
+   301→      },
+   302→    },
+   303→  },
+   304→  required: ['maxProfilesSubscribed', 'maxPartnersPerProfile', 'platformFeePct', 'upkeepPct', 'reservePct', 'escrowPct', 'blockchain', 'ratingPayoutMap'],
+   305→}
+   306→
+   307→const TransactionSchema: SchemaObject = {
+   308→  type: 'object',
+   309→  description: 'A wallet ledger transaction (deposit, withdrawal, subscription, upkeep, payout, fee, reserve, escrow, refund).',
+   310→  properties: {
+   311→    id: { type: 'string' },
+   312→    type: { type: 'string', enum: ['deposit', 'withdraw', 'subscription', 'upkeep', 'payout', 'fee', 'reserve', 'escrow', 'refund'] },
+   313→    amount: { type: 'number' },
+   314→    currency: { type: 'string' },
+   315→    status: { type: 'string' },
+   316→    description: nullableString,
+   317→    intentId: nullableString,
+   318→    blockchainHash: nullableString,
+   319→    createdAt: dateTime,
+   320→  },
+   321→  required: ['id', 'type', 'amount', 'currency', 'status', 'description', 'intentId', 'blockchainHash', 'createdAt'],
+   322→}
+   323→
+   324→const RatingSchema: SchemaObject = {
+   325→  type: 'object',
+   326→  description: 'A subscriber or owner rating submitted for a month.',
+   327→  properties: {
+   328→    id: { type: 'string' },
+   329→    profileId: nullableString,
+   330→    role: { type: 'string', enum: ['subscriber', 'owner'] },
+   331→    month: { type: 'string', description: 'YYYY-MM' },
+   332→    average: { type: 'number' },
+   333→    politeness: nullableNumber,
+   334→    honesty: nullableNumber,
+   335→    reliability: nullableNumber,
+   336→    commitments: nullableNumber,
+   337→    authenticity: nullableNumber,
+   338→    communication: nullableNumber,
+   339→    appointments: nullableNumber,
+   340→    matching: nullableNumber,
+   341→    comment: nullableString,
+   342→    counterparty: {
+   343→      type: 'object',
+   344→      properties: { id: { type: 'string' }, name: { type: 'string' }, avatarUrl: nullableString },
+   345→      required: ['id', 'name', 'avatarUrl'],
+   346→    },
+   347→    createdAt: dateTime,
+   348→  },
+   349→  required: ['id', 'profileId', 'role', 'month', 'average', 'counterparty', 'createdAt'],
+   350→}
+   351→
+   352→const MeetingSchema: SchemaObject = {
+   353→  type: 'object',
+   354→  description: 'An offline meeting verification (BLE proximity + GPS + duration + signature).',
+   355→  properties: {
+   356→    id: { type: 'string' },
+   357→    partnershipId: nullableString,
+   358→    initiatorId: { type: 'string' },
+   359→    initiator: {
+   360→      type: 'object',
+   361→      properties: { id: { type: 'string' }, name: { type: 'string' }, avatarUrl: nullableString },
+   362→      required: ['id', 'name', 'avatarUrl'],
+   363→    },
+   364→    receiverId: { type: 'string' },
+   365→    receiver: {
+   366→      type: 'object',
+   367→      properties: { id: { type: 'string' }, name: { type: 'string' }, avatarUrl: nullableString },
+   368→      required: ['id', 'name', 'avatarUrl'],
+   369→    },
+   370→    status: { type: 'string', enum: ['pending', 'in_progress', 'verified', 'failed', 'synced'] },
+   371→    distanceM: nullableNumber,
+   372→    durationSec: nullableNumber,
+   373→    signature: nullableString,
+   374→    verifiedAt: nullableDate,
+   375→    syncedAt: nullableDate,
+   376→    createdAt: dateTime,
+   377→  },
+   378→  required: ['id', 'partnershipId', 'initiatorId', 'initiator', 'receiverId', 'receiver', 'status', 'distanceM', 'durationSec', 'signature', 'verifiedAt', 'syncedAt', 'createdAt'],
+   379→}
+   380→
+   381→const SwapSchema: SchemaObject = {
+   382→  type: 'object',
+   383→  description: 'A subscriber-market or owner-market swap request.',
+   384→  properties: {
+   385→    id: { type: 'string' },
+   386→    market: { type: 'string', enum: ['subscriber', 'owner'] },
+   387→    mode: { type: 'string', enum: ['temporary', 'permanent'] },
+   388→    requesterId: { type: 'string' },
+   389→    requester: {
+   390→      type: 'object',
+   391→      properties: { id: { type: 'string' }, name: { type: 'string' }, avatarUrl: nullableString },
+   392→      required: ['id', 'name', 'avatarUrl'],
+   393→    },
+   394→    offererId: { type: 'string' },
+   395→    offerer: {
+   396→      type: 'object',
+   397→      properties: { id: { type: 'string' }, name: { type: 'string' }, avatarUrl: nullableString },
+   398→      required: ['id', 'name', 'avatarUrl'],
+   399→    },
+   400→    requestProfileId: nullableString,
+   401→    offerProfileId: nullableString,
+   402→    status: { type: 'string', enum: ['pending', 'accepted', 'rejected'] },
+   403→    effectiveAt: nullableDate,
+   404→    createdAt: dateTime,
+   405→    isMine: { type: 'boolean', description: 'True if the requesting user is the requester.' },
+   406→  },
+   407→  required: ['id', 'market', 'mode', 'requesterId', 'requester', 'offererId', 'offerer', 'requestProfileId', 'offerProfileId', 'status', 'effectiveAt', 'createdAt'],
+   408→}
+   409→
+   410→const LotterySchema: SchemaObject = {
+   411→  type: 'object',
+   412→  description: 'A lottery where the winner receives a partnership subscription.',
+   413→  properties: {
+   414→    id: { type: 'string' },
+   415→    creatorId: { type: 'string' },
+   416→    creator: {
+   417→      type: 'object',
+   418→      properties: { id: { type: 'string' }, name: { type: 'string' }, avatarUrl: nullableString },
+   419→      required: ['id', 'name', 'avatarUrl'],
+   420→    },
+   421→    targetProfileId: nullableString,
+   422→    targetProfile: {
+   423→      type: ['object', 'null'],
+   424→      properties: {
+   425→        id: { type: 'string' },
+   426→        tagline: { type: 'string' },
+   427→        owner: { type: 'object', properties: { name: { type: 'string' }, avatarUrl: nullableString }, required: ['name', 'avatarUrl'] },
+   428→      },
+   429→    },
+   430→    title: { type: 'string' },
+   431→    description: { type: 'string' },
+   432→    ticketPrice: { type: 'number' },
+   433→    maxTickets: { type: 'integer' },
+   434→    ticketsSold: { type: 'integer' },
+   435→    targetDuration: { type: 'string', enum: ['monthly', 'yearly'] },
+   436→    targetSlots: { type: 'integer' },
+   437→    status: { type: 'string', enum: ['open', 'drawing', 'completed'] },
+   438→    drawAt: dateTime,
+   439→    winnerId: nullableString,
+   440→    myTickets: { type: 'integer', description: 'Tickets the current user holds in this lottery.' },
+   441→    createdAt: dateTime,
+   442→  },
+   443→  required: ['id', 'creatorId', 'creator', 'targetProfileId', 'targetProfile', 'title', 'description', 'ticketPrice', 'maxTickets', 'ticketsSold', 'targetDuration', 'targetSlots', 'status', 'drawAt', 'winnerId', 'myTickets', 'createdAt'],
+   444→}
+   445→
+   446→const MessageSchema: SchemaObject = {
+   447→  type: 'object',
+   448→  description: 'A chat message between two partners.',
+   449→  properties: {
+   450→    id: { type: 'string' },
+   451→    conversationId: { type: 'string' },
+   452→    senderId: { type: 'string' },
+   453→    body: { type: 'string' },
+   454→    kind: { type: 'string', enum: ['text', 'photo', 'video', 'voice', 'video_call'] },
+   455→    createdAt: dateTime,
+   456→    mine: { type: 'boolean', description: 'True if the requesting user is the sender.' },
+   457→  },
+   458→  required: ['id', 'conversationId', 'senderId', 'body', 'kind', 'createdAt', 'mine'],
+   459→}
+   460→
+   461→const ConversationSchema: SchemaObject = {
+   462→  type: 'object',
+   463→  description: 'A chat conversation between two partners.',
+   464→  properties: {
+   465→    id: { type: 'string' },
+   466→    partnerId: { type: 'string' },
+   467→    partnerName: { type: 'string' },
+   468→    partnerHandle: { type: 'string' },
+   469→    partnerAvatarUrl: nullableString,
+   470→    lastMessage: nullableString,
+   471→    lastAt: nullableDate,
+   472→    unreadCount: { type: 'integer' },
+   473→  },
+   474→  required: ['id', 'partnerId', 'partnerName', 'partnerAvatarUrl', 'unreadCount'],
+   475→}
+   476→
+   477→const NotificationSchema: SchemaObject = {
+   478→  type: 'object',
+   479→  description: 'An in-app notification delivered to a user.',
+   480→  properties: {
+   481→    id: { type: 'string' },
+   482→    channel: { type: 'string', enum: ['in_app', 'email', 'push', 'sms'] },
+   483→    type: { type: 'string' },
+   484→    title: { type: 'string' },
+   485→    body: { type: 'string' },
+   486→    data: { type: ['object', 'null'], additionalProperties: true },
+   487→    readAt: nullableDate,
+   488→    sentAt: nullableDate,
+   489→    state: { type: 'string', enum: ['pending', 'sent', 'delivered', 'failed'] },
+   490→    createdAt: dateTime,
+   491→  },
+   492→  required: ['id', 'channel', 'type', 'title', 'body', 'data', 'readAt', 'sentAt', 'state', 'createdAt'],
+   493→}
+   494→
+   495→const PaginatedResultSchema = (itemSchema: SchemaObject): SchemaObject => ({
+   496→  type: 'object',
+   497→  description: 'Cursor-paginated list response.',
+   498→  properties: {
+   499→    items: { type: 'array', items: itemSchema },
+   500→    nextCursor: nullableString,
+   501→    total: { type: 'integer' },
+   502→  },
+   503→  required: ['items', 'nextCursor', 'total'],
+   504→})
+   505→
+   506→const UserSummarySchema: SchemaObject = {
+   507→  type: 'object',
+   508→  description: 'Compact user reference (id + name + handle + avatar).',
+   509→  properties: {
+   510→    id: { type: 'string' },
+   511→    name: { type: 'string' },
+   512→    handle: { type: 'string' },
+   513→    avatarUrl: nullableString,
+   514→  },
+   515→  required: ['id', 'name', 'handle', 'avatarUrl'],
+   516→}
+   517→
+   518→const UserSchema: SchemaObject = {
+   519→  type: 'object',
+   520→  description: 'Full user object (current user /me or admin users).',
+   521→  properties: {
+   522→    id: { type: 'string' },
+   523→    name: { type: 'string' },
+   524→    handle: { type: 'string' },
+   525→    email: { type: 'string', format: 'email' },
+   526→    role: { type: 'string', enum: ['USER', 'SUBSCRIBER', 'OWNER', 'ADMIN', 'SUPER_ADMIN', 'SUPPORT', 'FINANCE'] },
+   527→    status: { type: 'string', enum: ['active', 'suspended', 'locked', 'pending'] },
+   528→    avatarUrl: nullableString,
+   529→    bio: nullableString,
+   530→    twinBalance: { type: 'number' },
+   531→    walletAddress: nullableString,
+   532→    createdAt: dateTime,
+   533→  },
+   534→  required: ['id', 'name', 'handle', 'email', 'role', 'status'],
+   535→}
+   536→
+   537→// ─────────────────────────────────────────────────────────────────────────────
+   538→// Security schemes
+   539→// ─────────────────────────────────────────────────────────────────────────────
+   540→
+   541→export const securitySchemes: Record<string, SecuritySchemeObject> = {
+   542→  credentialsAuth: {
+   543→    type: 'apiKey',
+   544→    in: 'cookie',
+   545→    name: 'next-auth.session-token',
+   546→    description:
+   547→      'NextAuth.js cookie-based session. Acquired via POST /api/auth/callback/credentials (sign-in). ' +
+   548→      'The browser automatically sends this cookie on every same-origin request. ' +
+   549→      'API clients that cannot use cookies should request a bearer token instead.',
+   550→  },
+   551→  bearerAuth: {
+   552→    type: 'http',
+   553→    scheme: 'bearer',
+   554→    bearerFormat: 'API-Key',
+   555→    description:
+   556→      'Personal API key (sent as `Authorization: Bearer <key>`). For server-to-server or CLI clients ' +
+   557→      'that cannot use cookies. Keys are issued via the in-app settings page (future) and stored hashed.',
+   558→  },
+   559→  webhookSignature: {
+   560→    type: 'apiKey',
+   561→    in: 'header',
+   562→    name: 'X-PaySwap-Signature',
+   563→    description:
+   564→      'HMAC-SHA256 of the raw request body using PAYSWAP_WEBHOOK_SECRET, sent as a lowercase hex digest ' +
+   565→      'in the `X-PaySwap-Signature` header. Verified with `timingSafeEqual` to prevent timing oracles. ' +
+   566→      'Only applies to `POST /api/webhooks/payswap`.',
+   567→  },
+   568→}
+   569→
+   570→// ─────────────────────────────────────────────────────────────────────────────
+   571→// Tag catalog
+   572→// ─────────────────────────────────────────────────────────────────────────────
+   573→
+   574→export const tagCatalog: TagObject[] = [
+   575→  { name: 'auth', description: 'Sign-up, sign-in, sign-out, email verification, devices, sessions, security events.' },
+   576→  { name: 'onboarding', description: 'Multi-step onboarding flow (profile, interests, preferences, verifications, complete).' },
+   577→  { name: 'discovery', description: 'AI-scored profile discovery feed with filters, search, geo, and sort.' },
+   578→  { name: 'profiles', description: 'Profile detail pages.' },
+   579→  { name: 'applications', description: 'Submit / accept / reject / counter partnership applications.' },
+   580→  { name: 'partnerships', description: 'List active, pending, and historical partnerships (subscriber + owner).' },
+   581→  { name: 'wallet', description: 'Wallet summary + Twin-Token deposit / withdraw / transfer operations.' },
+   582→  { name: 'payments', description: 'Wallet ledger transactions + payment intents (admin).' },
+   583→  { name: 'verifications', description: 'Purchase verification services (STD, height, weight, photography, video, appearance).' },
+   584→  { name: 'ratings', description: 'Submit subscriber / owner ratings; view reputation.' },
+   585→  { name: 'meetings', description: 'Offline meeting verification (BLE proximity + GPS + signature).' },
+   586→  { name: 'swaps', description: 'Subscriber- and owner-market swap requests.' },
+   587→  { name: 'lotteries', description: 'Create / list / buy tickets for partnership lotteries.' },
+   588→  { name: 'chat', description: 'Conversations + messages between active partners.' },
+   589→  { name: 'admin', description: 'Admin-only endpoints (users, partnerships, wallets, withdrawals, verifications, audit, queue, policies, feature flags, meetings, lotteries, applications).' },
+   590→  { name: 'webhooks', description: 'Inbound PaySwap webhook receiver.' },
+   591→  { name: 'system', description: 'Health, readiness, metrics, feature-flags, config, search.' },
+   592→]
+   593→
+   594→// ─────────────────────────────────────────────────────────────────────────────
+   595→// Components / schemas registry
+   596→// ─────────────────────────────────────────────────────────────────────────────
+   597→
+   598→export const components: OpenAPIDocument['components'] = {
+   599→  schemas: {
+   600→    Problem: ProblemSchema,
+   601→    Verification: VerificationSchema,
+   602→    ProfileOwner: ProfileOwnerSchema,
+   603→    Profile: ProfileSchema,
+   604→    Application: ApplicationSchema,
+   605→    Partnership: PartnershipSchema,
+   606→    Wallet: WalletSchema,
+   607→    AppConfig: AppConfigSchema,
+   608→    Transaction: TransactionSchema,
+   609→    Rating: RatingSchema,
+   610→    Meeting: MeetingSchema,
+   611→    Swap: SwapSchema,
+   612→    Lottery: LotterySchema,
+   613→    Message: MessageSchema,
+   614→    Conversation: ConversationSchema,
+   615→    Notification: NotificationSchema,
+   616→    User: UserSchema,
+   617→    UserSummary: UserSummarySchema,
+   618→    PaginatedProfiles: PaginatedResultSchema({ $ref: '#/components/schemas/Profile' }),
+   619→    PaginatedApplications: PaginatedResultSchema({ $ref: '#/components/schemas/Application' }),
+   620→    PaginatedPartnerships: PaginatedResultSchema({ $ref: '#/components/schemas/Partnership' }),
+   621→    PaginatedTransactions: PaginatedResultSchema({ $ref: '#/components/schemas/Transaction' }),
+   622→    PaginatedRatings: PaginatedResultSchema({ $ref: '#/components/schemas/Rating' }),
+   623→    PaginatedMeetings: PaginatedResultSchema({ $ref: '#/components/schemas/Meeting' }),
+   624→    PaginatedSwaps: PaginatedResultSchema({ $ref: '#/components/schemas/Swap' }),
+   625→    PaginatedLotteries: PaginatedResultSchema({ $ref: '#/components/schemas/Lottery' }),
+   626→    PaginatedMessages: PaginatedResultSchema({ $ref: '#/components/schemas/Message' }),
+   627→    PaginatedConversations: PaginatedResultSchema({ $ref: '#/components/schemas/Conversation' }),
+   628→    PaginatedNotifications: PaginatedResultSchema({ $ref: '#/components/schemas/Notification' }),
+   629→    PaginatedUsers: PaginatedResultSchema({ $ref: '#/components/schemas/User' }),
+   630→    DomainEvent: DomainEventSchema,
+   631→  },
+   632→  securitySchemes,
+   633→  parameters: {
+   634→    Limit: paginationParams[0]!,
+   635→    Cursor: paginationParams[1]!,
+   636→  },
+   637→  responses: {
+   638→    BadRequest: responses.badRequest(),
+   639→    Unauthorized: responses.unauthorized(),
+   640→    Forbidden: responses.forbidden(),
+   641→    NotFound: responses.notFound(),
+   642→    Conflict: responses.conflict(),
+   643→    Unprocessable: responses.unprocessable(),
+   644→    TooManyRequests: responses.tooMany(),
+   645→    InternalServerError: responses.internal(),
+   646→  },
+   647→}
+   648→
+   649→// ─────────────────────────────────────────────────────────────────────────────
+   650→// buildSpec — assemble the full document
+   651→// ─────────────────────────────────────────────────────────────────────────────
+   652→
+   653→export function buildSpec(): OpenAPIDocument {
+   654→  // Register the PaySwap webhook envelope schema in the components bag.
+   655→  registerWebhookSchema(components)
+   656→  const doc: OpenAPIDocument = {
+   657→    openapi: '3.1.0',
+   658→    info: {
+   659→      title: 'Coterie Partnership Platform API',
+   660→      version: APP_VERSION,
+   661→      description: [
+   662→        '# Coterie API',
+   663→        '',
+   664→        'Exclusive paid-partnership platform. AI-scored discovery, atomic wallet operations,',
+   665→        'offline meeting verification, swap marketplace, partnership lotteries, and a fully',
+   666→        'audited admin panel.',
+   667→        '',
+   668→        '## Authentication',
+   669→        '',
+   670→        '- **Cookie-based** (default for the web UI): the `next-auth.session-token` cookie is set on',
+   671→        '  sign-in and sent automatically by browsers. Acquire it via',
+   672→        '  `POST /api/auth/callback/credentials`.',
+   673→        '- **Bearer API key** (for server-to-server / CLI): send `Authorization: Bearer <key>`.',
+   674→        '  Keys are issued in the in-app settings page.',
+   675→        '',
+   676→        '## Conventions',
+   677→        '',
+   678→        '- Every error response uses RFC 7807 `application/problem+json`.',
+   679→        '- Every response carries `X-Request-Id`, `X-Correlation-Id`, and `X-Trace-Id` headers',
+   680→        '  for distributed-tracing correlation.',
+   681→        '- Mutating endpoints require the `Origin` header to match the `Host` (CSRF guard).',
+   682→        '- All write endpoints are idempotent on the `Idempotency-Key` header when supported.',
+   683→        '',
+   684→        '## Webhooks',
+   685→        '',
+   686→        'PaySwap delivers signed webhook events to `POST /api/webhooks/payswap`. See the',
+   687→        '`webhooks` section of this document for the event catalog.',
+   688→      ].join('\n'),
+   689→      contact: {
+   690→        name: 'Coterie Security Team',
+   691→        email: 'security@coterie.app',
+   692→        url: 'https://coterie.app/.well-known/security.txt',
+   693→      },
+   694→      license: {
+   695→        name: 'Proprietary',
+   696→        url: 'https://coterie.app/terms',
+   697→      },
+   698→      termsOfService: 'https://coterie.app/terms',
+   699→    },
+   700→    servers: [
+   701→      { url: serverUrl(), description: 'Default deployment (NEXTAUTH_URL).' },
+   702→      { url: 'https://coterie.app', description: 'Production (assumed).' },
+   703→    ],
+   704→    tags: tagCatalog,
+   705→    paths: buildRoutes(),
+   706→    webhooks: buildWebhooks(),
+   707→    components,
+   708→    security: [{ credentialsAuth: [] }, { bearerAuth: [] }],
+   709→  }
+   710→  // Attach the domain-event catalog as a custom `x-domain-events` extension
+   711→  // on the document root. This is a non-standard OpenAPI extension — Redoc +
+   712→  // Swagger UI ignore unknown top-level fields, but the JSON still carries
+   713→  // the catalog for tooling that knows to look for it.
+   714→  ;(doc as unknown as Record<string, unknown>)['x-domain-events'] = domainEventCatalog()
+   715→  return doc
+   716→}
+   717→
+   718→// ─────────────────────────────────────────────────────────────────────────────
+   719→// openApiSpec — the built document (evaluated once on first import).
+   720→// ─────────────────────────────────────────────────────────────────────────────
+   721→
+   722→export const openApiSpec: OpenAPIDocument = buildSpec()
+   723→

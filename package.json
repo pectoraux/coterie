@@ -23,7 +23,8 @@
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
     "e2e": "playwright test",
-    "e2e:ui": "playwright test --ui"
+    "e2e:ui": "playwright test --ui",
+    "openapi:generate": "bun run scripts/generate-openapi.ts"
   },
   "prisma": {
     "seed": "bun run seed/index.ts"

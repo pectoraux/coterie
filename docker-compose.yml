@@ -66,8 +66,9 @@ services:
       GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
       GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
       # ── SMTP (magic-link email) ──
-      SMTP_HOST: ${SMTP_HOST:-}
-      SMTP_PORT: ${SMTP_PORT:-587}
+      # In docker compose, defaults to MailHog. Override for production.
+      SMTP_HOST: ${SMTP_HOST:-mailhog}
+      SMTP_PORT: ${SMTP_PORT:-1025}
       SMTP_USER: ${SMTP_USER:-}
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}
       SMTP_SECURE: ${SMTP_SECURE:-false}
@@ -94,8 +95,8 @@ services:
       FIREBASE_PROJECT_ID: ${FIREBASE_PROJECT_ID:-}
       FIREBASE_CREDENTIALS_JSON: ${FIREBASE_CREDENTIALS_JSON:-}
       # ── Queue / Workers ──
-      REDIS_URL: ${REDIS_URL:-}
-      QUEUE_PROVIDER: ${QUEUE_PROVIDER:-memory}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      QUEUE_PROVIDER: ${QUEUE_PROVIDER:-redis}
       WORKER_MODE: ${WORKER_MODE:-false}
       WORKER_TICK_MS: ${WORKER_TICK_MS:-5000}
       WORKER_POLL_MS: ${WORKER_POLL_MS:-2000}
@@ -125,22 +126,36 @@ services:
       start_period: 30s
 
   # ───────────────────────────────────────────────────────────────────────────
-  # Redis (optional — for production-grade queue + worker container).
-  # Uncomment to enable. The app falls back to in-process workers when
-  # REDIS_URL is empty, so this is only needed at scale.
+  # Redis — for distributed rate limiting, caching, locks, presence, queues.
+  # Enabled by default. The app uses this when REDIS_URL is set below.
   # ───────────────────────────────────────────────────────────────────────────
-  # redis:
-  #   image: redis:7-alpine
-  #   restart: unless-stopped
-  #   command: ["redis-server", "--appendonly", "yes"]
-  #   volumes:
-  #     - redisdata:/data
-  #   healthcheck:
-  #     test: ["CMD", "redis-cli", "ping"]
-  #     interval: 10s
-  #     timeout: 5s
-  #     retries: 5
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
+  # ───────────────────────────────────────────────────────────────────────────
+  # MailHog — catches magic-link / verification emails in development.
+  # Web UI at http://localhost:8025
+  # ───────────────────────────────────────────────────────────────────────────
+  mailhog:
+    image: mailhog/mailhog:latest
+    restart: unless-stopped
+    ports:
+      - "8025:8025"   # Web UI
+    # SMTP port 1025 is internal only (app uses SMTP_HOST=mailhog)
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # Worker container (optional — for production scale).
+  # Uncomment to run workers in a separate container.
+  # ───────────────────────────────────────────────────────────────────────────
   # worker:
   #   build:
   #     context: .
@@ -152,7 +167,6 @@ services:
   #     redis:
   #       condition: service_healthy
   #   environment:
-  #     # Same env block as `app` (recommended: use an env_file instead).
   #     NODE_ENV: production
   #     DATABASE_URL: "postgresql://${POSTGRES_USER:-coterie}:${POSTGRES_PASSWORD:-coterie}@db:5432/${POSTGRES_DB:-coterie}?schema=public"
   #     REDIS_URL: "redis://redis:6379"
@@ -163,4 +177,4 @@ services:
 
 volumes:
   pgdata:
-  # redisdata:
+  redisdata:

@@ -10,6 +10,10 @@
  *       X-Frame-Options: DENY
  *       Referrer-Policy: strict-origin-when-cross-origin
  *       Permissions-Policy: geolocation=(self), camera=(), microphone=()
+ *       Content-Security-Policy (default-src 'self'; …; frame-ancestors 'none')
+ *       X-Permitted-Cross-Domain-Policies: none
+ *       Cross-Origin-Opener-Policy: same-origin
+ *       Cross-Origin-Resource-Policy: same-origin
  *       Strict-Transport-Security (prod only)
  *
  *  2. CSRF guard: for non-GET/HEAD requests to `/api/*` (except
@@ -74,6 +78,30 @@ const SECURITY_HEADERS: Record<string, string> = {
   'X-Frame-Options': 'DENY',
   'Referrer-Policy': 'strict-origin-when-cross-origin',
   'Permissions-Policy': 'geolocation=(self), camera=(), microphone=()',
+  // Content-Security-Policy — mitigates XSS, clickjacking, data exfiltration.
+  // 'unsafe-inline' + 'unsafe-eval' are required for Next.js inline hydration
+  // scripts + dev tooling; a future nonce-based CSP will allow dropping them.
+  'Content-Security-Policy': [
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: https: blob:",
+    "font-src 'self' data:",
+    "connect-src 'self' https: ws: wss:",
+    "media-src 'self' https: blob:",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+  ].join('; '),
+  // Reject Adobe Flash / PDF cross-domain policy files.
+  'X-Permitted-Cross-Domain-Policies': 'none',
+  // Isolate the browsing context group — prevents other tabs from
+  // script-reaching into this document (window references, postMessage).
+  'Cross-Origin-Opener-Policy': 'same-origin',
+  // Restrict who can embed this origin's resources via <img>/<script>/etc.
+  // `same-origin` blocks cross-origin fetches without CORS.
+  'Cross-Origin-Resource-Policy': 'same-origin',
 }
 
 function applySecurityHeaders(res: NextResponse): void {

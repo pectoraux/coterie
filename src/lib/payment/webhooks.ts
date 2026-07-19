@@ -35,11 +35,40 @@ import type { PaySwapWebhookEvent } from './providers/payswap'
 /** How old an event may be before we flag it as `stale`. */
 const STALE_THRESHOLD_MS = 5 * 60 * 1000
 
+/**
+ * Hard cutoff — events older than this are rejected outright (HTTP 401)
+ * as probable replays. Set to 1 hour per the replay-detection spec
+ * (see docs/SECURITY.md §5).
+ */
+const REJECT_THRESHOLD_MS = 60 * 60 * 1000
+
 export interface ProcessWebhookResult {
   /** True if this call newly processed the event; false if it was a duplicate. */
   processed: boolean
   /** The `WebhookEvent` id (existing or newly created). */
   eventId: string
+}
+
+/**
+ * Error thrown when an inbound webhook's payload timestamp is older than
+ * {@link REJECT_THRESHOLD_MS}. The caller (`/api/webhooks/payswap/route.ts`)
+ * maps this to HTTP 401 with `code=WEBHOOK_STALE_REJECTED`.
+ */
+export class WebhookStaleError extends Error {
+  readonly code = 'WEBHOOK_STALE_REJECTED'
+  readonly statusCode = 401
+  readonly eventAgeMs: number
+  constructor(eventAgeMs: number) {
+    super(
+      `Webhook rejected: event timestamp is ${Math.round(
+        eventAgeMs / 1000,
+      )}s old (exceeds the ${Math.round(
+        REJECT_THRESHOLD_MS / 1000,
+      )}s replay-rejection threshold).`,
+    )
+    this.name = 'WebhookStaleError'
+    this.eventAgeMs = eventAgeMs
+  }
 }
 
 export async function processWebhook(
@@ -61,14 +90,24 @@ export async function processWebhook(
   const payloadJson =
     typeof payload === 'string' ? payload : JSON.stringify(payload ?? {})
 
-  // Replay protection: parse createdAt from the payload if present and
-  // flag stale events (older than 5 min). We still process them.
+  // Replay protection:
+  //   - >1 hour old → REJECT with WebhookStaleError (HTTP 401).
+  //   - 5–60 min old → still process, but flag `stale=true` so admins can
+  //     review (PaySwap's retry policy can legitimately produce events
+  //     in this window).
+  //   - <5 min old → fresh, `stale=false`.
   let stale = false
   const createdAtIso = extractCreatedAt(payload)
   if (createdAtIso) {
     const createdMs = Date.parse(createdAtIso)
-    if (Number.isFinite(createdMs) && Date.now() - createdMs > STALE_THRESHOLD_MS) {
-      stale = true
+    if (Number.isFinite(createdMs)) {
+      const ageMs = Date.now() - createdMs
+      if (ageMs > REJECT_THRESHOLD_MS) {
+        throw new WebhookStaleError(ageMs)
+      }
+      if (ageMs > STALE_THRESHOLD_MS) {
+        stale = true
+      }
     }
   }
 

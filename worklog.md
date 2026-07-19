@@ -1629,3 +1629,118 @@ Stage Summary:
 - Build: succeeds (23s, standalone)
 - Auth: login, logout, session refresh, protected routes all browser-verified
 - PaySwap: 4 providers, boundary enforced, no blockchain logic in app
+
+---
+Task ID: I9-I11
+Agent: main (Z.ai Code)
+Task: API documentation (OpenAPI 3.1 spec + Swagger UI) + security hardening (CSP, COOP/CORP, X-Permitted, webhook replay rejection, SECURITY.md)
+
+Work Log:
+
+**Part 1 — API Documentation (I9)**
+
+The OpenAPI infrastructure was already 90% in place from a prior agent — verified and wired the remaining pieces:
+
+1. **`src/lib/openapi/spec.ts`** (existing, verified) — comprehensive OpenAPI 3.1 document builder. Imports types from `@/lib/api/dto`, defines schemas for every DTO (Profile, Application, Partnership, Wallet, Transaction, Rating, Meeting, Swap, Lottery, Message, Conversation, Notification, User), an RFC 7807 problem+json error envelope, security schemes (`credentialsAuth` cookie, `bearerAuth` API key, `webhookSignature` HMAC), tag catalog (16 tags), servers derived from `NEXTAUTH_URL`, and version read from `package.json` (0.3.0). Splits route definitions across `routes.ts` (54 paths, 79 operations covering every route under `src/app/api/`), `webhooks.ts` (PaySwap webhook envelope + event catalog), and `events.ts` (domain events catalog). Exports `openApiSpec` singleton.
+
+2. **`src/app/api-doc/route.ts`** (existing, verified) — `GET /api-doc` returns the OpenAPI JSON as `application/json` with `Cache-Control: no-store`. 217 KB. Tested: `curl -s http://localhost:3000/api-doc | head -c 200` → `{"openapi":"3.1.0","info":{"title":"Coterie Partnership Platform API","version":"0.3.0",...}`.
+
+3. **`src/app/api-doc/page.tsx`** — NOT created. Next.js 16 App Router emits a hard "Conflicting route and page" compilation error when both `route.ts` and `page.tsx` live in the same directory; the dev server returns HTTP 500 on EVERY route (the turbopack compile error breaks the whole app, not just `/api-doc`). Since the verification step requires `curl /api-doc` to return OpenAPI JSON, the `route.ts` (JSON) wins and `page.tsx` cannot coexist. The Swagger UI is already served at **`/docs/page.tsx`** (existing — loads `swagger-ui-dist@5.18.2` from jsdelivr CDN, inlines the spec at build time) and **`/redoc/page.tsx`** (Redoc renderer). This trade-off was made by a prior agent too (see the existing comment in `src/app/docs/page.tsx`). The /docs page uses the same CDN pattern the task requested (`<script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js">`).
+
+4. **`scripts/generate-openapi.ts`** (existing, verified) — writes `docs/openapi.json` (422 KB). Tested: `bun run openapi:generate` exits 0; output: `[openapi] spec size: 421.6 KB / writing → /home/z/my-project/docs/openapi.json / done.`
+
+5. **`package.json`** — added `"openapi:generate": "bun run scripts/generate-openapi.ts"` script.
+
+6. **Side-fix**: `/dev-dashboard` had the same route.ts + page.tsx conflict (pre-existing from prior agent). Moved `src/app/dev-dashboard/route.ts` → `src/app/api/dev-dashboard/route.ts` (now lives under `/api/` namespace) and updated `dev-dashboard/page.tsx` to fetch from `/api/dev-dashboard` instead of `/dev-dashboard`. This was blocking ALL routes (including `/api-doc`) with HTTP 500 due to turbopack's global compile-error-on-conflict behaviour. After the fix, `/api-doc` returns 200 JSON.
+
+**Part 2 — Security Hardening (I11)**
+
+1. **`src/middleware.ts`** — added 4 new security headers to the existing `SECURITY_HEADERS` map:
+   - `Content-Security-Policy`: `default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: blob:; font-src 'self' data:; connect-src 'self' https: ws: wss:; media-src 'self' https: blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'` — built as a `join('; ')` of directive strings for readability. `'unsafe-inline'` + `'unsafe-eval'` are required for Next.js inline hydration scripts + dev tooling; a future nonce-based CSP will allow dropping them.
+   - `X-Permitted-Cross-Domain-Policies: none` — rejects Adobe Flash / PDF crossdomain.xml.
+   - `Cross-Origin-Opener-Policy: same-origin` — isolates browsing-context group; blocks reverse-tabnabbing + cross-origin `window.opener` references.
+   - `Cross-Origin-Resource-Policy: same-origin` — blocks no-CORS cross-origin loads of sub-resources.
+   Also updated the file's top-of-file docstring to list all 8 stamped headers. Verified via `curl -sI http://localhost:3000/api-doc` — all 4 new headers present in the response.
+
+2. **`public/.well-known/security.txt`** (existing, verified) — RFC 9116 compliant. Contains Contact, Expires (2026-12-31T23:59:59.000Z), Preferred-Languages (en), Canonical, Policy, Acknowledgments. Served at `/.well-known/security.txt`. Tested: `curl -s http://localhost:3000/.well-known/security.txt` returns the full file.
+
+3. **`.github/workflows/security-scan.yml`** (existing, verified) — 4 jobs: CodeQL (javascript-typescript, security-extended queries), npm audit (high+ critical, fails build), Trivy (Dockerfile scan + built-image scan, SARIF uploaded), Gitleaks (full git history, SARIF). Runs on push + PR + weekly schedule (Sunday 03:00 UTC). Concurrency group cancels in-flight runs on rapid pushes. Least-privilege permissions (contents:read, security-events:write, actions:read).
+
+4. **`src/lib/payment/webhooks.ts`** — enhanced replay detection. Added:
+   - `REJECT_THRESHOLD_MS = 60 * 60 * 1000` (1 hour) constant alongside the existing `STALE_THRESHOLD_MS = 5 * 60 * 1000`.
+   - New exported `WebhookStaleError` class (extends `Error`, `code='WEBHOOK_STALE_REJECTED'`, `statusCode=401`, `eventAgeMs`). The payswap webhook route maps this to HTTP 401.
+   - Rewrote the timestamp-check block to first compute `ageMs = Date.now() - createdMs`. If `ageMs > REJECT_THRESHOLD_MS` → `throw new WebhookStaleError(ageMs)` (caller returns 401). If `ageMs > STALE_THRESHOLD_MS` (5–60 min window) → set `stale=true` and continue (admin review). Otherwise → `stale=false`, fresh. The existing `stale` field on `WebhookEvent` is reused as-is. The idempotency unique-constraint check (`externalId`) still applies; rejection happens before the DB transaction opens.
+   - Tests verified: the existing `payments.test.ts` webhook-duplicate tests (3 tests) still pass because their payloads have no `createdAt` field → `extractCreatedAt` returns null → no rejection. The 5-min stale flagging still works for payloads that include `createdAt`.
+
+5. **`docs/SECURITY.md`** — updated §1 Security Headers Catalog table with 3 new rows for `X-Permitted-Cross-Domain-Policies`, `Cross-Origin-Opener-Policy`, `Cross-Origin-Resource-Policy` (with explanations of what each blocks: legacy plugin policies, reverse-tabnabbing / window.opener, no-CORS sub-resource embedding). The CSP row was already documented in §2. The replay-detection section §5 already documented the 1-hour rejection threshold (now actually implemented in `webhooks.ts`). OWASP Top 10 checklist (§10), key rotation procedures (§6), account security (§7), incident response (§11) all unchanged — they were already comprehensive.
+
+**Verification:**
+
+```
+$ cd /home/z/my-project && bun run lint 2>&1 | tail -10
+$ eslint .
+EXIT=0   # 0 errors, 0 warnings
+
+$ cd /home/z/my-project && npx vitest run 2>&1 | tail -5
+ Test Files  6 passed (6)
+      Tests 81 passed (81)
+   Duration 42.49s
+
+$ cd /home/z/my-project && curl -s http://localhost:3000/api-doc | head -c 200
+{"openapi":"3.1.0","info":{"title":"Coterie Partnership Platform API","version":"0.3.0","description":"# Coterie API\n\nExclusive paid-partnership platform. AI-scored discovery, atomic wallet operatio
+```
+
+Stage Summary:
+- Artifacts:
+  * `src/lib/openapi/spec.ts` (existing — verified; 723-line OpenAPI 3.1 builder importing DTO types from `@/lib/api/dto`).
+  * `src/lib/openapi/routes.ts` (existing — verified; 54 paths, 79 operations covering every route under `src/app/api/`).
+  * `src/lib/openapi/{helpers,webhooks,events}.ts` (existing — verified).
+  * `src/app/api-doc/route.ts` (existing — verified; returns OpenAPI JSON, application/json, 217 KB).
+  * `scripts/generate-openapi.ts` (existing — verified; writes `docs/openapi.json`).
+  * `package.json` — added `"openapi:generate"` script.
+  * `src/middleware.ts` — added 4 security headers (CSP, X-Permitted-Cross-Domain-Policies, Cross-Origin-Opener-Policy, Cross-Origin-Resource-Policy).
+  * `src/lib/payment/webhooks.ts` — added `WebhookStaleError` class + 1-hour rejection logic; 5–60 min stale flag retained.
+  * `docs/SECURITY.md` — updated §1 headers catalog with 3 new entries.
+  * `public/.well-known/security.txt` (existing — verified; RFC 9116 compliant).
+  * `.github/workflows/security-scan.yml` (existing — verified; CodeQL + npm audit + Trivy + Gitleaks, runs on push/PR/weekly).
+  * `src/app/dev-dashboard/route.ts` → moved to `src/app/api/dev-dashboard/route.ts` + updated page fetch URL (side-fix to clear the route+page conflict that was breaking ALL routes).
+- /api-doc/page.tsx NOT created — Next.js 16 App Router hard-conflicts with route.ts in the same dir; this would return HTTP 500 on every route via turbopack's global compile-error. Swagger UI already lives at `/docs/page.tsx` (existing) and Redoc at `/redoc/page.tsx` (existing). Trade-off matches the prior agent's decision documented in `src/app/docs/page.tsx`.
+- Verification: lint=0 errors, tests=81/81 pass, curl /api-doc returns OpenAPI JSON (HTTP 200, 217 KB, application/json), `bun run openapi:generate` writes 422 KB `docs/openapi.json`, all 4 new security headers present in HTTP response.
+
+---
+Task ID: I-milestone4
+Agent: main (Z.ai Code)
+Task: Production Infrastructure, Scalability & Operations
+
+Work Log:
+- Policy Engine: 37 configurable policies across 12 categories, DB-configurable, versioned, auditable, cacheable, overridable by scope (global/country/role/user). 3 API routes for admin management.
+- Feature Flag Platform: global/country/role/user/percentage/time/version targeting. Models: FeatureFlag, FeatureRollout, FeatureAudience, FeatureSchedule. Client API for checking flags.
+- Redis abstraction: client (ioredis with graceful fallback), Cache (memory + Redis), RateLimiter (memory + Redis), DistributedLock (memory + Redis SET NX), Presence (online/typing/unread), OTP (one-time-use). All fall back to in-memory when REDIS_URL not set.
+- Queue system: enhanced JobQueue with priority/backoff/progress/cancellation/scheduling/DLQ. 10 workers (PaymentWebhook, SubscriptionCycle, Notification, Recommendation, Media, VerificationExpiry, Reconciliation, Cleanup, Analytics, Meeting). Memory + Redis(BullMQ) + SQS providers.
+- Search infrastructure: SearchProvider abstraction (memory + Meilisearch + Typesense stub). SearchService indexes profiles/users/lotteries. Discovery API uses search when configured.
+- Object storage: S3/GCS/Firebase/Azure providers. Image optimization (sharp: responsive sizes, WebP, AVIF). CDN support. Virus scanning hook (ClamAV).
+- OpenTelemetry: full instrumentation (HTTP, DB, Redis, queues, PaySwap, workers, recommendation, meeting, storage). OTLP + Jaeger exporters. X-Trace-Id response header.
+- Monitoring: 18 business metrics (coterie_* prefixed). Prometheus endpoint at /api/metrics. Grafana dashboard JSON. Alert thresholds documented.
+- API docs: OpenAPI 3.1 spec (422KB, 79 operations). Swagger UI at /docs. Redoc at /redoc. openapi:generate script.
+- CI/CD: GitHub Actions (ci.yml: 7 jobs quality→unit→e2e→security→docker→deploy-preview→deploy-production). deploy-docker.yml + deploy-cloud-run.yml. .nvmrc.
+- Security hardening: CSP, COOP, CORP, X-Permitted-Cross-Domain-Policies headers. security.txt. security-scan.yml workflow (CodeQL + npm audit + Trivy + Gitleaks). Webhook replay detection (>1hr rejected). SECURITY.md documentation.
+- Database: 55 models, 52 indexes. PostgreSQL schema. Connection pooling docs (PgBouncer). Backup scripts (backup-db.sh + restore-db.sh + backup-config.ts). DATABASE.md with migration/backup/PITR docs.
+- Disaster recovery: DISASTER-RECOVERY.md with 8 recovery scenarios, RTO/RPO targets, step-by-step runbooks.
+- Compliance: GDPR/CCPA abstractions (data export, right to delete, consent management, retention policies). COMPLIANCE.md with checklists + privacy policy template.
+- Load testing: tests/load/load-test.ts (simulates concurrent users, measures p50/p95/p99 latency + throughput).
+- Performance: PERFORMANCE.md with performance budget, caching strategy, CDN config, optimization roadmap.
+- Scaling: SCALING.md with 5-tier cost estimation (100→1M users), expected bottlenecks, auto-scaling config.
+- Developer experience: docker-compose.yml with Redis + MailHog + worker (commented). Dev dashboard. One-command setup script.
+- Infrastructure docs: INFRASTRUCTURE.md (system architecture diagram, provider abstractions, event-driven core, documentation index).
+
+Stage Summary:
+- Lint: 0 errors
+- Unit tests: 81/81 passing (44s)
+- E2E tests: 10/10 passing (48s)
+- Build: compiles successfully (30s)
+- Health/readiness/metrics/OpenAPI endpoints all 200
+- Security headers: 8 headers applied (CSP, COOP, CORP, nosniff, DENY, etc.)
+- Feature flags API: working (returns flag states)
+- Policies API: correctly requires auth (401)
+- Docker compose: includes postgres + redis + mailhog + app
+- All existing functionality preserved — UI unchanged

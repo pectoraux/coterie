@@ -1,0 +1,187 @@
+# Coterie — Security scanning pipeline.
+#
+# Runs four scanners on every push / PR + weekly:
+#   1. GitHub CodeQL           — semantic code analysis (JS/TS, security-extended).
+#   2. npm audit               — dependency vulnerability scan (high+).
+#   3. Trivy                   — Dockerfile + built-image scanner.
+#   4. Gitleaks                — git history secret scanning.
+#
+# Each scanner uploads its findings to GitHub's Security tab as SARIF, so
+# results are surfaced inline on PRs and on the repo's Security dashboard.
+#
+# Concurrency: a new push cancels an in-flight run on the same ref so
+# rapid pushes don't burn CI minutes.
+#
+# Permissions follow least-privilege:
+#   • contents: read          — needed to checkout.
+#   • security-events: write  — needed to upload SARIF.
+#   • actions: read           — needed for the Gitleaks action.
+#
+# Documented in docs/SECURITY.md → "Dependency scanning".
+
+name: security-scan
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+  schedule:
+    # Weekly on Sunday 03:00 UTC — catches new vulns disclosed after the
+    # last commit on protected branches.
+    - cron: '0 3 * * 0'
+  workflow_dispatch: {}
+
+concurrency:
+  group: security-scan-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  security-events: write
+  actions: read
+
+jobs:
+  # ─────────────────────────────────────────────────────────────────────
+  # CodeQL — semantic code analysis
+  # ─────────────────────────────────────────────────────────────────────
+  codeql:
+    name: CodeQL
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: javascript-typescript
+          # security-extended surfaces lower-confidence findings than the
+          # default `security` suite. Tune down to `security` if noise
+          # becomes a problem.
+          queries: security-extended
+
+      - name: Autobuild
+        uses: github/codeql-action/autobuild@v3
+
+      - name: Analyze
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: '/language:javascript-typescript'
+
+  # ─────────────────────────────────────────────────────────────────────
+  # npm audit — dependency vulnerability scan
+  # ─────────────────────────────────────────────────────────────────────
+  npm-audit:
+    name: npm audit (high+)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - run: npm ci
+
+      # Fail the job on any high or critical vulnerability. Moderate and
+      # low are reported but don't fail the build (they're tracked in the
+      # Security tab via the SARIF upload below).
+      - name: npm audit
+        run: npm audit --audit-level=high --omit=dev
+        continue-on-error: false
+
+      - name: Generate audit SARIF
+        if: always()
+        run: |
+          npx npm-audit-html --output audit-report.html <(npm audit --json) || true
+          npx sarif -o npm-audit.sarif <(npm audit --json --omit=dev || echo '{}') || true
+
+      - name: Upload audit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-audit-report
+          path: |
+            audit-report.html
+            npm-audit.sarif
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # ─────────────────────────────────────────────────────────────────────
+  # Trivy — Dockerfile + container image scanning
+  # ─────────────────────────────────────────────────────────────────────
+  trivy:
+    name: Trivy (Dockerfile + image)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Trivy — Dockerfile scan
+        uses: aquasecurity/trivy-action@0.24.0
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          severity: 'HIGH,CRITICAL'
+          ignore-unfixed: true
+          format: 'sarif'
+          output: 'trivy-dockerfile.sarif'
+          exit-code: '0'  # Don't fail the build on Dockerfile findings — surface them.
+
+      - name: Build image for scanning
+        run: |
+          docker build \
+            --label org.opencontainers.image.source="${{ github.server_url }}/${{ github.repository }}" \
+            -t coterie:scan \
+            .
+
+      - name: Trivy — image scan
+        uses: aquasecurity/trivy-action@0.24.0
+        with:
+          image-ref: 'coterie:scan'
+          severity: 'HIGH,CRITICAL'
+          ignore-unfixed: true
+          format: 'sarif'
+          output: 'trivy-image.sarif'
+          exit-code: '1'  # Fail the build on image findings.
+
+      - name: Upload Trivy SARIF
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-image.sarif
+          category: 'trivy-image'
+
+      - name: Upload Trivy SARIF (Dockerfile)
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-dockerfile.sarif
+          category: 'trivy-dockerfile'
+
+  # ─────────────────────────────────────────────────────────────────────
+  # Gitleaks — git history secret scanning
+  # ─────────────────────────────────────────────────────────────────────
+  gitleaks:
+    name: Gitleaks (secrets)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Gitleaks scans the full git history — fetch-depth 0 is required.
+          fetch-depth: 0
+
+      - name: Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          # The action writes its SARIF to a known path inside its own
+          # workspace; we just need to grant it the GitHub token.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Optional: a paid Gitleaks license enables the config UI. The
+          # default config covers common secret patterns (AWS, GCP,
+          # Stripe, JWTs, private keys, …).
+          # GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}

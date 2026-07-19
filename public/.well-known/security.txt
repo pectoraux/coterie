@@ -1,0 +1,16 @@
+# Coterie security.txt
+#
+# Per RFC 9116 (https://www.rfc-editor.org/rfc/rfc9116.html).
+# Served at https://coterie.app/.well-known/security.txt
+#
+# Researchers: please report security vulnerabilities to the contact below
+# BEFORE publicly disclosing. We acknowledge receipt within 48 hours and
+# aim to ship a fix within 90 days. See the Policy URL for the full
+# responsible-disclosure terms + bounty eligibility.
+
+Contact: mailto:security@coterie.app
+Expires: 2026-12-31T23:59:59.000Z
+Preferred-Languages: en
+Canonical: https://coterie.app/.well-known/security.txt
+Policy: https://coterie.app/security-policy
+Acknowledgments: https://coterie.app/hall-of-fame
