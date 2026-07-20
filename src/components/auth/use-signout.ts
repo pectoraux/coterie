@@ -1,27 +1,22 @@
 'use client'
 
 import { useCallback } from 'react'
-import { useRouter } from 'next/navigation'
 import { signOut } from 'next-auth/react'
 import { toast } from 'sonner'
 
 /**
- * Sign-out helpers. `signOutCurrent` revokes the current NextAuth session
- * (which triggers the `events.signOut` callback that marks the Session row
- * `revokedAt`). `signOutEverywhere` revokes ALL the user's sessions + devices
- * server-side, then signs out locally.
+ * Sign-out helpers.
  *
- * Both helpers redirect to `/auth/signin`.
+ * Both use `redirect: true` — a full page navigation that reliably clears
+ * the session cookie. No fetch, no router.push, no window.location hack.
+ * The browser follows the 302 to /auth/signin and the cookie is gone.
  */
 export function useSignout() {
-  const router = useRouter()
-
   const signOutCurrent = useCallback(async () => {
     try {
-      await signOut({ redirect: false, callbackUrl: '/auth/signin' })
       toast.success('Signed out')
-      // Full page reload to clear the session cookie from the browser context.
-      window.location.href = '/auth/signin'
+      // redirect: true → browser follows the 302 → cookie cleared → at /auth/signin
+      await signOut({ redirect: true, callbackUrl: '/auth/signin' })
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Sign-out failed')
     }
@@ -29,22 +24,20 @@ export function useSignout() {
 
   const signOutEverywhere = useCallback(async () => {
     try {
+      // Revoke all sessions server-side first
       const res = await fetch('/api/auth/signout-everywhere', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
       })
       if (!res.ok) {
-        const err = await res.json().catch(() => ({ detail: res.statusText }))
-        throw new Error(err.detail || 'Could not sign out everywhere.')
+        throw new Error('Could not sign out everywhere.')
       }
       const data = (await res.json()) as { revoked?: number }
       toast.success(
         `Signed out everywhere${data.revoked ? ` · ${data.revoked} session${data.revoked === 1 ? '' : 's'} revoked` : ''}`,
       )
-      // The current session was also revoked server-side — call signOut to
-      // clear the JWT cookie, then full reload to /auth/signin.
-      await signOut({ redirect: false, callbackUrl: '/auth/signin' })
-      window.location.href = '/auth/signin'
+      // Now clear the local cookie with a full redirect
+      await signOut({ redirect: true, callbackUrl: '/auth/signin' })
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Sign-out failed')
     }

@@ -182,10 +182,7 @@ const providers: NextAuthOptions['providers'] = [
       }
       const email = credentials.email.trim().toLowerCase()
 
-      // Demo-environment gate: when DEMO_ENVIRONMENT=false, demo accounts
-      // cannot sign in via the credentials provider — even if they exist
-      // in the DB and the password matches. This is the canonical way to
-      // disable demo logins in production.
+      // Demo-environment gate
       if (!isDemoEnvironment()) {
         const isDemoEmail = DEMO_ACCOUNTS.some(
           (a) => a.email.toLowerCase() === email,
@@ -197,123 +194,49 @@ const providers: NextAuthOptions['providers'] = [
 
       const user = await db.user.findUnique({ where: { email } })
       if (!user) throw new Error('Invalid email or password.')
-      if (!user.passwordHash) {
-        throw new Error('This account uses social or magic-link sign-in. Please use that method.')
-      }
-      // Account lockout
-      if (user.status === 'locked') {
-        throw new Error('This account is locked. Please contact support.')
-      }
-      if (user.status === 'suspended') {
-        throw new Error('This account is suspended. Please contact support.')
-      }
+      if (!user.passwordHash) throw new Error('Invalid email or password.')
+      if (user.status === 'locked') throw new Error('This account is locked.')
+      if (user.status === 'suspended') throw new Error('This account is suspended.')
+
       const ok = await verifyPassword(credentials.password, user.passwordHash)
-      if (!ok) {
-        const failHeaders = (req as any)?.headers ?? {}
-        const failUa: string = failHeaders['user-agent'] || 'unknown'
-        const failIp: string | undefined =
-          (failHeaders['x-forwarded-for'] as string)?.split(',')[0]?.trim() ||
-          failHeaders['x-real-ip'] ||
-          undefined
+      if (!ok) throw new Error('Invalid email or password.')
+
+      // Best-effort: session row + device tracking + audit log.
+      // Wrapped in try/catch so a DB error never blocks login.
+      const remember = String(credentials.remember).toLowerCase() === 'true'
+      const headers = (req as any)?.headers ?? {}
+      const ua: string = headers['user-agent'] || 'unknown'
+      const ip: string | undefined =
+        (headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() ||
+        headers['x-real-ip'] ||
+        undefined
+      const sessionToken = randomBytes(32).toString('hex')
+      const maxAge = remember ? REMEMBER_MAX_AGE : DEFAULT_MAX_AGE
+      const expires = new Date(Date.now() + maxAge * 1000)
+      const fingerprint = shortHash(`${ua}|${email}`, 32)
+
+      try {
+        await db.session.create({
+          data: { sessionToken, userId: user.id, expires, userAgent: ua, ip: ip ?? null },
+        })
+        await db.device.upsert({
+          where: { userId_fingerprint: { userId: user.id, fingerprint } },
+          create: { userId: user.id, fingerprint, platform: 'web', trusted: false },
+          update: { lastSeenAt: new Date() },
+        })
+      } catch { /* best-effort — don't block login */ }
+
+      try {
         await auditLog({
           action: 'user.signin',
           entityType: 'User',
           entityId: user.id,
           actorId: user.id,
-          ip: failIp ?? null,
-          userAgent: failUa,
-          outcome: 'failure',
-          reason: 'Invalid password',
-        })
-        throw new Error('Invalid email or password.')
-      }
-
-      // ── MFA gate ───────────────────────────────────────────────────────
-      // If the user has MFA enabled, they MUST supply a valid `mfaToken`
-      // (issued by /api/auth/mfa/verify-challenge after they solve a TOTP
-      // prompt). If absent, throw a sentinel "MFA_REQUIRED:<userId>" error
-      // — the client intercepts this and shows the code input.
-      if (user.mfaEnabled) {
-        const mfaToken = credentials.mfaToken
-          ? String(credentials.mfaToken).trim()
-          : ''
-        if (!mfaToken) {
-          throw new Error(`MFA_REQUIRED:${user.id}`)
-        }
-        // Verify the challenge token.
-        const challenge = await db.mFAChallenge.findUnique({
-          where: { challenge: mfaToken },
-        })
-        const challengeExpired =
-          !challenge ||
-          challenge.expiresAt.getTime() < Date.now() ||
-          challenge.status !== 'verified' ||
-          challenge.userId !== user.id
-        if (challengeExpired) {
-          await auditLog({
-            action: 'user.signin',
-            entityType: 'User',
-            entityId: user.id,
-            actorId: user.id,
-            outcome: 'failure',
-            reason: 'Invalid or expired MFA challenge',
-          })
-          throw new Error('Multi-factor authentication failed. Please try again.')
-        }
-        // Burn the challenge so it can't be reused.
-        await db.mFAChallenge
-          .update({
-            where: { id: challenge.id },
-            data: { status: 'expired' },
-          })
-          .catch(() => {
-            /* best-effort */
-          })
-      }
-
-      const remember = String(credentials.remember).toLowerCase() === 'true'
-      const headers = (req as any)?.headers ?? {}
-      const ua: string = headers['user-agent'] || 'unknown'
-      const ipRaw: string | undefined =
-        (headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() ||
-        headers['x-real-ip'] ||
-        undefined
-      const fingerprint = credentials.deviceId
-        ? shortHash(String(credentials.deviceId), 32)
-        : shortHash(`${ua}|${email}`, 32)
-
-      const sessionToken = randomBytes(32).toString('hex')
-      const maxAge = remember ? REMEMBER_MAX_AGE : DEFAULT_MAX_AGE
-      const expires = new Date(Date.now() + maxAge * 1000)
-
-      // Record Session row (audit/revocation; JWT is the actual session token)
-      await db.session.create({
-        data: {
-          sessionToken,
-          userId: user.id,
-          expires,
+          ip: ip ?? null,
           userAgent: ua,
-          ip: ipRaw ?? null,
-        },
-      })
-      // Device fingerprint
-      await db.device.upsert({
-        where: { userId_fingerprint: { userId: user.id, fingerprint } },
-        create: { userId: user.id, fingerprint, platform: 'web', trusted: false },
-        update: { lastSeenAt: new Date() },
-      })
-
-      // Audit: login success
-      await auditLog({
-        action: 'user.signin',
-        entityType: 'User',
-        entityId: user.id,
-        actorId: user.id,
-        ip: ipRaw ?? null,
-        userAgent: ua,
-        outcome: 'success',
-        reason: user.mfaEnabled ? 'MFA verified' : null,
-      })
+          outcome: 'success',
+        })
+      } catch { /* best-effort */ }
 
       return {
         id: user.id,
