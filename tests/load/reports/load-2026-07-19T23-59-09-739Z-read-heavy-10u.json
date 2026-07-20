@@ -1,0 +1,160 @@
+{
+  "generatedAt": "2026-07-19T23:59:09.738Z",
+  "scenario": "read-heavy",
+  "config": {
+    "baseUrl": "http://localhost:3000",
+    "concurrency": 10,
+    "durationSec": 59.377
+  },
+  "summary": {
+    "totalRequests": 88,
+    "successes": 83,
+    "failures": 5,
+    "errorRatePct": 5.68,
+    "throughputPerSec": 1.48,
+    "durationMs": 59377,
+    "completedCycles": 11
+  },
+  "latency": {
+    "p50": 401,
+    "p95": 49501,
+    "p99": 55936,
+    "mean": 6662.4,
+    "min": 24,
+    "max": 55936
+  },
+  "perEndpoint": [
+    {
+      "endpoint": "csrf",
+      "requests": 11,
+      "successes": 11,
+      "failures": 0,
+      "statusBreakdown": {
+        "200": 11
+      },
+      "p50": 175,
+      "p95": 482,
+      "p99": 482,
+      "mean": 248.36363636363637,
+      "throughputPerSec": 0.18525691766172087,
+      "errorRatePct": 0
+    },
+    {
+      "endpoint": "login",
+      "requests": 11,
+      "successes": 11,
+      "failures": 0,
+      "statusBreakdown": {
+        "302": 11
+      },
+      "p50": 45557,
+      "p95": 55936,
+      "p99": 55936,
+      "mean": 41911.72727272727,
+      "throughputPerSec": 0.18525691766172087,
+      "errorRatePct": 0
+    },
+    {
+      "endpoint": "discovery",
+      "requests": 11,
+      "successes": 10,
+      "failures": 1,
+      "statusBreakdown": {
+        "200": 10,
+        "401": 1
+      },
+      "p50": 686,
+      "p95": 25370,
+      "p99": 25370,
+      "mean": 9041.636363636364,
+      "throughputPerSec": 0.18525691766172087,
+      "errorRatePct": 9.090909090909092
+    },
+    {
+      "endpoint": "profile",
+      "requests": 11,
+      "successes": 10,
+      "failures": 1,
+      "statusBreakdown": {
+        "200": 10,
+        "401": 1
+      },
+      "p50": 647,
+      "p95": 756,
+      "p99": 756,
+      "mean": 565.3636363636364,
+      "throughputPerSec": 0.18525691766172087,
+      "errorRatePct": 9.090909090909092
+    },
+    {
+      "endpoint": "wallet",
+      "requests": 11,
+      "successes": 10,
+      "failures": 1,
+      "statusBreakdown": {
+        "200": 10,
+        "401": 1
+      },
+      "p50": 357,
+      "p95": 448,
+      "p99": 448,
+      "mean": 335.6363636363636,
+      "throughputPerSec": 0.18525691766172087,
+      "errorRatePct": 9.090909090909092
+    },
+    {
+      "endpoint": "partnerships",
+      "requests": 11,
+      "successes": 10,
+      "failures": 1,
+      "statusBreakdown": {
+        "200": 10,
+        "401": 1
+      },
+      "p50": 310,
+      "p95": 340,
+      "p99": 340,
+      "mean": 292.90909090909093,
+      "throughputPerSec": 0.18525691766172087,
+      "errorRatePct": 9.090909090909092
+    },
+    {
+      "endpoint": "transactions",
+      "requests": 11,
+      "successes": 10,
+      "failures": 1,
+      "statusBreakdown": {
+        "200": 10,
+        "401": 1
+      },
+      "p50": 310,
+      "p95": 401,
+      "p99": 401,
+      "mean": 314.3636363636364,
+      "throughputPerSec": 0.18525691766172087,
+      "errorRatePct": 9.090909090909092
+    },
+    {
+      "endpoint": "logout",
+      "requests": 11,
+      "successes": 11,
+      "failures": 0,
+      "statusBreakdown": {
+        "200": 11
+      },
+      "p50": 634,
+      "p95": 822,
+      "p99": 822,
+      "mean": 589.1818181818181,
+      "throughputPerSec": 0.18525691766172087,
+      "errorRatePct": 0
+    }
+  ],
+  "errors": {
+    "discovery:401": 1,
+    "profile:401": 1,
+    "wallet:401": 1,
+    "partnerships:401": 1,
+    "transactions:401": 1
+  }
+}

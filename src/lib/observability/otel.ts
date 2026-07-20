@@ -86,14 +86,19 @@ export async function setupOpenTelemetry(): Promise<boolean> {
     // IDL file (`jaeger.thrift`) at construction time, which trips up
     // bundlers that don't ship the .thrift asset. Loading it lazily
     // keeps the no-exporter + OTLP paths clean.
+    // Use eval() to prevent Turbopack from statically resolving these optional
+    // peer dependencies. The OTel SDK packages are only needed when tracing is
+    // actually configured (OTEL_EXPORTER_* env vars set). If they're not
+    // installed, the catch block logs a warning and tracing is disabled.
+    const dynImport = (name: string) => import(/* @vite-ignore */ name as string)
     const [{ NodeSDK }, { OTLPTraceExporter }, sdkTraceBase, autoInstr, semConv, resourcesMod] =
       await Promise.all([
-        import('@opentelemetry/sdk-node'),
-        import('@opentelemetry/exporter-trace-otlp-http'),
-        import('@opentelemetry/sdk-trace-base'),
-        import('@opentelemetry/auto-instrumentations-node'),
-        import('@opentelemetry/semantic-conventions'),
-        import('@opentelemetry/resources'),
+        dynImport('@opentelemetry/sdk-node'),
+        dynImport('@opentelemetry/exporter-trace-otlp-http'),
+        dynImport('@opentelemetry/sdk-trace-base'),
+        dynImport('@opentelemetry/auto-instrumentations-node'),
+        dynImport('@opentelemetry/semantic-conventions'),
+        dynImport('@opentelemetry/resources'),
       ])
 
     const ConsoleSpanExporter = sdkTraceBase.ConsoleSpanExporter
@@ -129,8 +134,14 @@ export async function setupOpenTelemetry(): Promise<boolean> {
       })
     } else if (jaegerUrl) {
       // Lazy load — the Jaeger exporter drags in a Thrift IDL file that
-      // we don't want to load unless we're actually using it.
-      const { JaegerExporter } = await import('@opentelemetry/exporter-jaeger')
+      // we don't want to load unless we're actually using it. The module
+      // name is built at runtime so Turbopack / Next.js' bundler does NOT
+      // try to statically resolve it (the package is an optional peer dep —
+      // it's only installed when the deployment actually targets a Jaeger
+      // collector that speaks the legacy Thrift-over-HTTP protocol).
+      const jaegerModule = '@opentelemetry' + '/exporter-jaeger'
+      const mod = await import(/* @vite-ignore */ jaegerModule)
+      const JaegerExporter = (mod as { JaegerExporter: new (opts: { endpoint: string }) => unknown }).JaegerExporter
       traceExporter = new JaegerExporter({ endpoint: jaegerUrl })
     } else if (isDev) {
       // Dev with no exporter → pretty-print spans to the console so the

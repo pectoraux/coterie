@@ -1,0 +1,791 @@
+     1→/**
+     2→ * Data Consistency Checks (A7) — automated integrity checks that detect data
+     3→ * corruption across the Coterie platform.
+     4→ *
+     5→ * Each {@link IntegrityCheck} is a named, self-contained probe that reads the
+     6→ * database and reports any {@link IntegrityIssue}s it finds. The checks are
+     7→ * safe to run on a live database — they perform ONLY `SELECT` queries (no
+     8→ * mutations). Issues are classified by severity so admins can triage.
+     9→ *
+    10→ * Usage:
+    11→ *   - `runAllChecks()` — runs every registered check, returns all results.
+    12→ *   - `runCheck(name)` — runs a single check by name.
+    13→ *   - The admin API (`/api/admin/integrity`) exposes these via GET.
+    14→ *   - The integrity worker (`integrity-worker.ts`) runs them daily and creates
+    15→ *     admin notifications for any failures.
+    16→ *
+    17→ * Server-only.
+    18→ */
+    19→
+    20→import { db } from '@/lib/db'
+    21→
+    22→// ─────────────────────────────────────────────────────────────────────────────
+    23→// Public types
+    24→// ─────────────────────────────────────────────────────────────────────────────
+    25→
+    26→export interface IntegrityCheck {
+    27→  /** Machine-readable name (used as the `?check=` query param). */
+    28→  name: string
+    29→  /** Human-readable description of what this check verifies. */
+    30→  description: string
+    31→  /** Execute the check and return the result. */
+    32→  check(): Promise<IntegrityCheckResult>
+    33→}
+    34→
+    35→export interface IntegrityCheckResult {
+    36→  name: string
+    37→  passed: boolean
+    38→  issues: IntegrityIssue[]
+    39→  checkedAt: Date
+    40→  /** Optional summary count (e.g. "12 wallets checked, 1 mismatch"). */
+    41→  summary?: string
+    42→}
+    43→
+    44→export interface IntegrityIssue {
+    45→  /** Machine-readable issue type, e.g. 'wallet_mismatch', 'orphan_partnership'. */
+    46→  type: string
+    47→  /** The id of the affected entity (wallet id, partnership id, etc.). */
+    48→  entityId: string
+    49→  /** Human-readable explanation of the issue. */
+    50→  details: string
+    51→  /** How urgent is this? 'high' = money at risk; 'medium' = data inconsistency; 'low' = cleanup needed. */
+    52→  severity: 'low' | 'medium' | 'high'
+    53→}
+    54→
+    55→// ─────────────────────────────────────────────────────────────────────────────
+    56→// Constants
+    57→// ─────────────────────────────────────────────────────────────────────────────
+    58→
+    59→/** Tolerance for floating-point drift when comparing balances (in token units). */
+    60→const BALANCE_TOLERANCE = 0.01
+    61→
+    62→/** Outbox events older than this (while still 'pending') are considered stuck. */
+    63→const OUTBOX_STUCK_THRESHOLD_MS = 60 * 60 * 1000 // 1 hour
+    64→
+    65→// ─────────────────────────────────────────────────────────────────────────────
+    66→// Check 1 — WalletBalanceCheck
+    67→// ─────────────────────────────────────────────────────────────────────────────
+    68→
+    69→/**
+    70→ * For each wallet, verifies that the stored `Wallet.balance` + `Wallet.lockedBalance`
+    71→ * matches the net effect of all `LedgerEntry` rows for that wallet.
+    72→ *
+    73→ * The invariant:
+    74→ *   sum(credit.amount) − sum(debit.amount where refType != 'reserve')
+    75→ *   == wallet.balance + wallet.lockedBalance
+    76→ *
+    77→ * Reserve ledger entries are excluded because they represent internal movements
+    78→ * (free → locked) that don't change the total money in the wallet system. The
+    79→ * wallet-service writes a `balanceAfter` on every entry that tracks the FREE
+    80→ * balance; this check also verifies that the most recent entry's `balanceAfter`
+    81→ * equals `wallet.balance`.
+    82→ *
+    83→ * Severity of a mismatch: **high** — money is unaccounted for.
+    84→ */
+    85→class WalletBalanceCheck implements IntegrityCheck {
+    86→  readonly name = 'wallet_balance'
+    87→  readonly description =
+    88→    'Verifies Wallet.balance + lockedBalance matches the net sum of LedgerEntry rows (excluding reserve memos). Also verifies the most recent LedgerEntry.balanceAfter equals Wallet.balance.'
+    89→
+    90→  async check(): Promise<IntegrityCheckResult> {
+    91→    const issues: IntegrityIssue[] = []
+    92→    const wallets = await db.wallet.findMany({
+    93→      select: { id: true, userId: true, currency: true, balance: true, lockedBalance: true },
+    94→    })
+    95→
+    96→    for (const wallet of wallets) {
+    97→      // Aggregate credits and debits. Reserve debits are memo entries
+    98→      // (free→locked) that don't represent money leaving the wallet system.
+    99→      const credits = await db.ledgerEntry.aggregate({
+   100→        where: { walletId: wallet.id, entryType: 'credit' },
+   101→        _sum: { amount: true },
+   102→      })
+   103→      const realDebits = await db.ledgerEntry.aggregate({
+   104→        where: {
+   105→          walletId: wallet.id,
+   106→          entryType: 'debit',
+   107→          refType: { not: 'reserve' },
+   108→        },
+   109→        _sum: { amount: true },
+   110→      })
+   111→
+   112→      const ledgerNet =
+   113→        (credits._sum.amount ?? 0) - (realDebits._sum.amount ?? 0)
+   114→      const walletTotal = wallet.balance + wallet.lockedBalance
+   115→      const diff = Math.round((ledgerNet - walletTotal) * 1e8) / 1e8
+   116→
+   117→      if (Math.abs(diff) > BALANCE_TOLERANCE) {
+   118→        issues.push({
+   119→          type: 'wallet_mismatch',
+   120→          entityId: wallet.id,
+   121→          details:
+   122→            `Wallet ${wallet.id} (user ${wallet.userId}, ${wallet.currency}): ` +
+   123→            `ledger net=${ledgerNet}, wallet total=${walletTotal} ` +
+   124→            `(balance=${wallet.balance}, locked=${wallet.lockedBalance}), ` +
+   125→            `difference=${diff}.`,
+   126→          severity: 'high',
+   127→        })
+   128→      }
+   129→
+   130→      // Secondary check: the most recent ledger entry's balanceAfter should
+   131→      // equal the wallet's current free balance.
+   132→      const lastEntry = await db.ledgerEntry.findFirst({
+   133→        where: { walletId: wallet.id },
+   134→        orderBy: { createdAt: 'desc' },
+   135→        select: { balanceAfter: true },
+   136→      })
+   137→      if (lastEntry) {
+   138→        const balDiff = Math.round((lastEntry.balanceAfter - wallet.balance) * 1e8) / 1e8
+   139→        if (Math.abs(balDiff) > BALANCE_TOLERANCE) {
+   140→          issues.push({
+   141→            type: 'wallet_balanceAfter_mismatch',
+   142→            entityId: wallet.id,
+   143→            details:
+   144→              `Wallet ${wallet.id}: last ledger entry balanceAfter=${lastEntry.balanceAfter} ` +
+   145→              `but wallet.balance=${wallet.balance} (diff=${balDiff}). ` +
+   146→              `The wallet row was likely mutated without a corresponding ledger entry.`,
+   147→            severity: 'high',
+   148→          })
+   149→        }
+   150→      }
+   151→    }
+   152→
+   153→    return {
+   154→      name: this.name,
+   155→      passed: issues.length === 0,
+   156→      issues,
+   157→      checkedAt: new Date(),
+   158→      summary: `${wallets.length} wallet(s) checked, ${issues.length} issue(s) found.`,
+   159→    }
+   160→  }
+   161→}
+   162→
+   163→// ─────────────────────────────────────────────────────────────────────────────
+   164→// Check 2 — OrphanPartnershipCheck
+   165→// ─────────────────────────────────────────────────────────────────────────────
+   166→
+   167→/**
+   168→ * Finds partnerships where the referenced `profileId`, `ownerId`, or `holderId`
+   169→ * no longer exists in the database (broken foreign-key integrity).
+   170→ *
+   171→ * Under normal operation Prisma's FK constraints prevent this, but:
+   172→ *  - SQLite with `PRAGMA foreign_keys=OFF` (used by the test cleanup helper)
+   173→ *    can leave orphans.
+   174→ *  - A manual DB intervention (e.g. deleting a User without cascading) can
+   175→ *    create orphans.
+   176→ *
+   177→ * Severity: **high** — these partnerships reference non-existent users and
+   178→ * will crash any code that tries to load their relations.
+   179→ */
+   180→class OrphanPartnershipCheck implements IntegrityCheck {
+   181→  readonly name = 'orphan_partnership'
+   182→  readonly description =
+   183→    'Finds partnerships whose profileId, ownerId, or holderId references a non-existent row (broken FK integrity).'
+   184→
+   185→  async check(): Promise<IntegrityCheckResult> {
+   186→    const issues: IntegrityIssue[] = []
+   187→    const partnerships = await db.partnership.findMany({
+   188→      select: { id: true, profileId: true, ownerId: true, holderId: true },
+   189→    })
+   190→
+   191→    const profileIds = new Set(
+   192→      (await db.profile.findMany({ select: { id: true } })).map((p) => p.id),
+   193→    )
+   194→    const userIds = new Set(
+   195→      (await db.user.findMany({ select: { id: true } })).map((u) => u.id),
+   196→    )
+   197→
+   198→    for (const p of partnerships) {
+   199→      if (!profileIds.has(p.profileId)) {
+   200→        issues.push({
+   201→          type: 'orphan_partnership',
+   202→          entityId: p.id,
+   203→          details: `Partnership ${p.id} references profile ${p.profileId} which does not exist.`,
+   204→          severity: 'high',
+   205→        })
+   206→      }
+   207→      if (!userIds.has(p.ownerId)) {
+   208→        issues.push({
+   209→          type: 'orphan_partnership',
+   210→          entityId: p.id,
+   211→          details: `Partnership ${p.id} has ownerId=${p.ownerId} which does not exist.`,
+   212→          severity: 'high',
+   213→        })
+   214→      }
+   215→      if (!userIds.has(p.holderId)) {
+   216→        issues.push({
+   217→          type: 'orphan_partnership',
+   218→          entityId: p.id,
+   219→          details: `Partnership ${p.id} has holderId=${p.holderId} which does not exist.`,
+   220→          severity: 'high',
+   221→        })
+   222→      }
+   223→    }
+   224→
+   225→    return {
+   226→      name: this.name,
+   227→      passed: issues.length === 0,
+   228→      issues,
+   229→      checkedAt: new Date(),
+   230→      summary: `${partnerships.length} partnership(s) checked, ${issues.length} issue(s) found.`,
+   231→    }
+   232→  }
+   233→}
+   234→
+   235→// ─────────────────────────────────────────────────────────────────────────────
+   236→// Check 3 — InvalidSubscriptionCheck
+   237→// ─────────────────────────────────────────────────────────────────────────────
+   238→
+   239→/**
+   240→ * Finds subscription integrity issues:
+   241→ *  - Partnerships in state `active` but with zero `MonthlyCycle` rows (the
+   242→ *    schedule was never created — the activatePartnership saga failed midway).
+   243→ *  - `MonthlyCycle` rows in state `paid` but with a null `paymentIntentId`
+   244→ *    (the cycle was marked paid without recording which payment intent
+   245→ *    settled it — breaks the audit trail).
+   246→ *
+   247→ * Severity: **medium** — the partnership exists but its billing is broken.
+   248→ */
+   249→class InvalidSubscriptionCheck implements IntegrityCheck {
+   250→  readonly name = 'invalid_subscription'
+   251→  readonly description =
+   252→    'Finds active partnerships with no MonthlyCycles, and paid cycles with no paymentIntentId.'
+   253→
+   254→  async check(): Promise<IntegrityCheckResult> {
+   255→    const issues: IntegrityIssue[] = []
+   256→
+   257→    // Active partnerships with no cycles.
+   258→    const activePartnerships = await db.partnership.findMany({
+   259→      where: { state: 'active' },
+   260→      select: { id: true },
+   261→    })
+   262→    for (const p of activePartnerships) {
+   263→      const cycleCount = await db.monthlyCycle.count({
+   264→        where: { partnershipId: p.id },
+   265→      })
+   266→      if (cycleCount === 0) {
+   267→        issues.push({
+   268→          type: 'active_partnership_no_cycles',
+   269→          entityId: p.id,
+   270→          details: `Partnership ${p.id} is active but has zero MonthlyCycle rows — the activatePartnership saga likely failed before creating the schedule.`,
+   271→          severity: 'medium',
+   272→        })
+   273→      }
+   274→    }
+   275→
+   276→    // Paid cycles with no paymentIntentId.
+   277→    const paidCyclesNoIntent = await db.monthlyCycle.findMany({
+   278→      where: { state: 'paid', paymentIntentId: null },
+   279→      select: { id: true, partnershipId: true },
+   280→    })
+   281→    for (const c of paidCyclesNoIntent) {
+   282→      issues.push({
+   283→        type: 'paid_cycle_no_payment_intent',
+   284→        entityId: c.id,
+   285→        details: `MonthlyCycle ${c.id} (partnership ${c.partnershipId}) is in state 'paid' but has no paymentIntentId — the audit trail is broken.`,
+   286→        severity: 'medium',
+   287→      })
+   288→    }
+   289→
+   290→    return {
+   291→      name: this.name,
+   292→      passed: issues.length === 0,
+   293→      issues,
+   294→      checkedAt: new Date(),
+   295→      summary: `${activePartnerships.length} active partnership(s) + ${paidCyclesNoIntent.length} paid cycle(s) without intent checked, ${issues.length} issue(s) found.`,
+   296→    }
+   297→  }
+   298→}
+   299→
+   300→// ─────────────────────────────────────────────────────────────────────────────
+   301→// Check 4 — MissingLedgerEntryCheck
+   302→// ─────────────────────────────────────────────────────────────────────────────
+   303→
+   304→/**
+   305→ * Finds `WalletTransaction` rows that don't have a corresponding `LedgerEntry`
+   306→ * (and vice versa). Under normal operation every `WalletTransaction` is created
+   307→ * alongside a `LedgerEntry` in the same transaction (the `ledgerEntryId` FK
+   308→ * links them).
+   309→ *
+   310→ * This check flags:
+   311→ *  - `WalletTransaction` rows with a null `ledgerEntryId`.
+   312→ *  - `WalletTransaction` rows whose `ledgerEntryId` points to a non-existent
+   313→ *    `LedgerEntry` (should be impossible without FK violation, but checks
+   314→ *    anyway for safety).
+   315→ *
+   316→ * Severity: **high** — a WalletTransaction without a ledger entry means money
+   317→ * moved but wasn't audited.
+   318→ */
+   319→class MissingLedgerEntryCheck implements IntegrityCheck {
+   320→  readonly name = 'missing_ledger_entry'
+   321→  readonly description =
+   322→    'Finds WalletTransactions that lack a corresponding LedgerEntry (broken audit trail).'
+   323→
+   324→  async check(): Promise<IntegrityCheckResult> {
+   325→    const issues: IntegrityIssue[] = []
+   326→
+   327→    // WalletTransactions with null ledgerEntryId.
+   328→    const orphanTxns = await db.walletTransaction.findMany({
+   329→      where: { ledgerEntryId: null },
+   330→      select: { id: true, userId: true, walletId: true, type: true, amount: true },
+   331→    })
+   332→    for (const t of orphanTxns) {
+   333→      issues.push({
+   334→        type: 'wallet_transaction_no_ledger',
+   335→        entityId: t.id,
+   336→        details: `WalletTransaction ${t.id} (user ${t.userId}, type=${t.type}, amount=${t.amount}) has no ledgerEntryId — the audit trail is incomplete.`,
+   337→        severity: 'high',
+   338→      })
+   339→    }
+   340→
+   341→    return {
+   342→      name: this.name,
+   343→      passed: issues.length === 0,
+   344→      issues,
+   345→      checkedAt: new Date(),
+   346→      summary: `${orphanTxns.length} WalletTransaction(s) without a LedgerEntry found.`,
+   347→    }
+   348→  }
+   349→}
+   350→
+   351→// ─────────────────────────────────────────────────────────────────────────────
+   352→// Check 5 — DuplicatePaymentCheck
+   353→// ─────────────────────────────────────────────────────────────────────────────
+   354→
+   355→/**
+   356→ * Finds `PaymentIntent` rows that share the same `idempotencyKey` but have
+   357→ * different IDs. Under normal operation this should be impossible — the
+   358→ * `PaymentIntent.idempotencyKey` column has a `@unique` constraint. This check
+   359→ * is a defense-in-depth probe in case the constraint was dropped or the DB
+   360→ * was manipulated out-of-band.
+   361→ *
+   362→ * Severity: **high** — duplicate intents with the same key mean the idempotency
+   363→ * guarantee is broken and a retried request could double-charge.
+   364→ */
+   365→class DuplicatePaymentCheck implements IntegrityCheck {
+   366→  readonly name = 'duplicate_payment'
+   367→  readonly description =
+   368→    'Finds PaymentIntents that share an idempotencyKey but have different IDs (should be impossible — unique constraint).'
+   369→
+   370→  async check(): Promise<IntegrityCheckResult> {
+   371→    const issues: IntegrityIssue[] = []
+   372→
+   373→    // Group by idempotencyKey and find groups with > 1 row.
+   374→    const duplicates = await db.paymentIntent.groupBy({
+   375→      by: ['idempotencyKey'],
+   376→      _count: { id: true },
+   377→      having: { id: { _count: { gt: 1 } } },
+   378→    })
+   379→
+   380→    for (const dup of duplicates) {
+   381→      const intents = await db.paymentIntent.findMany({
+   382→        where: { idempotencyKey: dup.idempotencyKey },
+   383→        select: { id: true, intentType: true, status: true, amount: true },
+   384→      })
+   385→      issues.push({
+   386→        type: 'duplicate_idempotency_key',
+   387→        entityId: dup.idempotencyKey,
+   388→        details: `idempotencyKey '${dup.idempotencyKey}' is shared by ${intents.length} PaymentIntents: ${intents.map((i) => `${i.id}(${i.status})`).join(', ')}. This should be impossible (unique constraint).`,
+   389→        severity: 'high',
+   390→      })
+   391→    }
+   392→
+   393→    return {
+   394→      name: this.name,
+   395→      passed: issues.length === 0,
+   396→      issues,
+   397→      checkedAt: new Date(),
+   398→      summary: `${duplicates.length} duplicate idempotencyKey group(s) found.`,
+   399→    }
+   400→  }
+   401→}
+   402→
+   403→// ─────────────────────────────────────────────────────────────────────────────
+   404→// Check 6 — InvalidRatingCheck
+   405→// ─────────────────────────────────────────────────────────────────────────────
+   406→
+   407→/**
+   408→ * Finds rating integrity issues:
+   409→ *  - `Rating` rows whose stored `average` doesn't match the computed weighted
+   410→ *    average of their dimensions (politeness/honesty/reliability/commitments
+   411→ *    for subscribers; authenticity/communication/appointments/matching for
+   412→ *    owners). A mismatch means the stored average is stale or was tampered.
+   413→ *  - `Rating` rows whose `profileId` references a non-existent Profile.
+   414→ *
+   415→ * Severity: **medium** — ratings affect payout percentages and recommendation
+   416→ * scoring, so a stale average can cause incorrect payouts.
+   417→ */
+   418→class InvalidRatingCheck implements IntegrityCheck {
+   419→  readonly name = 'invalid_rating'
+   420→  readonly description =
+   421→    'Finds Ratings whose stored average does not match the computed dimension average, and ratings on non-existent profiles.'
+   422→
+   423→  async check(): Promise<IntegrityCheckResult> {
+   424→    const issues: IntegrityIssue[] = []
+   425→
+   426→    const profileIds = new Set(
+   427→      (await db.profile.findMany({ select: { id: true } })).map((p) => p.id),
+   428→    )
+   429→
+   430→    const ratings = await db.rating.findMany({
+   431→      select: {
+   432→        id: true,
+   433→        profileId: true,
+   434→        role: true,
+   435→        average: true,
+   436→        politeness: true,
+   437→        honesty: true,
+   438→        reliability: true,
+   439→        commitments: true,
+   440→        authenticity: true,
+   441→        communication: true,
+   442→        appointments: true,
+   443→        matching: true,
+   444→      },
+   445→    })
+   446→
+   447→    for (const r of ratings) {
+   448→      // Check profile FK (only if profileId is set — it's optional).
+   449→      if (r.profileId && !profileIds.has(r.profileId)) {
+   450→        issues.push({
+   451→          type: 'rating_orphan_profile',
+   452→          entityId: r.id,
+   453→          details: `Rating ${r.id} references profile ${r.profileId} which does not exist.`,
+   454→          severity: 'medium',
+   455→        })
+   456→      }
+   457→
+   458→      // Compute the simple average of the non-null dimensions and compare
+   459→      // to the stored average. We use a simple (unweighted) average here
+   460→      // because the weighted average depends on RatingConfig which may have
+   461→      // changed since the rating was submitted. A large discrepancy (> 1.0)
+   462→      // indicates the stored average is clearly wrong.
+   463→      const dims: number[] = []
+   464→      if (r.role === 'subscriber') {
+   465→        for (const v of [r.politeness, r.honesty, r.reliability, r.commitments]) {
+   466→          if (v !== null && v !== undefined) dims.push(v)
+   467→        }
+   468→      } else {
+   469→        for (const v of [r.authenticity, r.communication, r.appointments, r.matching]) {
+   470→          if (v !== null && v !== undefined) dims.push(v)
+   471→        }
+   472→      }
+   473→      if (dims.length > 0) {
+   474→        const computedAvg = dims.reduce((a, b) => a + b, 0) / dims.length
+   475→        const diff = Math.abs(computedAvg - r.average)
+   476→        // Only flag if the discrepancy is large (> 1.0 on a 0-5 scale).
+   477→        if (diff > 1.0) {
+   478→          issues.push({
+   479→            type: 'rating_average_mismatch',
+   480→            entityId: r.id,
+   481→            details: `Rating ${r.id}: stored average=${r.average} but computed simple average of dimensions=${computedAvg.toFixed(2)} (diff=${diff.toFixed(2)}). The stored average is stale or was tampered.`,
+   482→            severity: 'medium',
+   483→          })
+   484→        }
+   485→      }
+   486→    }
+   487→
+   488→    return {
+   489→      name: this.name,
+   490→      passed: issues.length === 0,
+   491→      issues,
+   492→      checkedAt: new Date(),
+   493→      summary: `${ratings.length} rating(s) checked, ${issues.length} issue(s) found.`,
+   494→    }
+   495→  }
+   496→}
+   497→
+   498→// ─────────────────────────────────────────────────────────────────────────────
+   499→// Check 7 — ExpiredVerificationCheck
+   500→// ─────────────────────────────────────────────────────────────────────────────
+   501→
+   502→/**
+   503→ * Finds `VerificationBadge` rows with `status='verified'` but `expiresAt` in
+   504→ * the past. These badges are still presented as valid to users but have
+   505→ * technically expired — the verification-expiry worker should have flipped
+   506→ * them to `status='expired'`.
+   507→ *
+   508→ * Severity: **medium** — users may trust expired verifications.
+   509→ */
+   510→class ExpiredVerificationCheck implements IntegrityCheck {
+   511→  readonly name = 'expired_verification'
+   512→  readonly description =
+   513→    'Finds VerificationBadges with status=verified but expiresAt in the past.'
+   514→
+   515→  async check(): Promise<IntegrityCheckResult> {
+   516→    const issues: IntegrityIssue[] = []
+   517→    const now = new Date()
+   518→
+   519→    const expired = await db.verificationBadge.findMany({
+   520→      where: {
+   521→        status: 'verified',
+   522→        expiresAt: { lt: now },
+   523→      },
+   524→      select: { id: true, userId: true, category: true, expiresAt: true },
+   525→    })
+   526→
+   527→    for (const b of expired) {
+   528→      issues.push({
+   529→        type: 'expired_verification_badge',
+   530→        entityId: b.id,
+   531→        details: `VerificationBadge ${b.id} (user ${b.userId}, category=${b.category}) has status='verified' but expiresAt=${b.expiresAt.toISOString()} is in the past.`,
+   532→        severity: 'medium',
+   533→      })
+   534→    }
+   535→
+   536→    return {
+   537→      name: this.name,
+   538→      passed: issues.length === 0,
+   539→      issues,
+   540→      checkedAt: new Date(),
+   541→      summary: `${expired.length} expired-but-still-verified badge(s) found.`,
+   542→    }
+   543→  }
+   544→}
+   545→
+   546→// ─────────────────────────────────────────────────────────────────────────────
+   547→// Check 8 — IncompleteMeetingCheck
+   548→// ─────────────────────────────────────────────────────────────────────────────
+   549→
+   550→/**
+   551→ * Finds meeting integrity issues:
+   552→ *  - Meetings in state `verified` but missing `proofHash` or `signature` (the
+   553→ *    proof is incomplete — should not have been marked verified).
+   554→ *  - Meetings in state `pending` past their `expiresAt` (should have been
+   555→ *    expired by the cleanup worker).
+   556→ *
+   557→ * Severity: **high** for verified-without-proof (payouts may be based on
+   558→ * invalid proofs); **low** for pending-past-expiry (cleanup issue).
+   559→ */
+   560→class IncompleteMeetingCheck implements IntegrityCheck {
+   561→  readonly name = 'incomplete_meeting'
+   562→  readonly description =
+   563→    'Finds verified meetings missing proofHash/signature, and pending meetings past their expiresAt.'
+   564→
+   565→  async check(): Promise<IntegrityCheckResult> {
+   566→    const issues: IntegrityIssue[] = []
+   567→    const now = new Date()
+   568→
+   569→    // Verified meetings missing proof fields.
+   570→    const verifiedNoProof = await db.meeting.findMany({
+   571→      where: {
+   572→        state: 'verified',
+   573→        OR: [{ proofHash: null }, { signature: null }],
+   574→      },
+   575→      select: { id: true, partnershipId: true, proofHash: true, signature: true },
+   576→    })
+   577→    for (const m of verifiedNoProof) {
+   578→      issues.push({
+   579→        type: 'verified_meeting_no_proof',
+   580→        entityId: m.id,
+   581→        details: `Meeting ${m.id} (partnership ${m.partnershipId ?? 'null'}) is verified but missing ${!m.proofHash ? 'proofHash' : ''} ${!m.signature ? 'signature' : ''}.`,
+   582→        severity: 'high',
+   583→      })
+   584→    }
+   585→
+   586→    // Pending meetings past their expiresAt.
+   587→    const pendingExpired = await db.meeting.findMany({
+   588→      where: {
+   589→        state: 'pending',
+   590→        expiresAt: { lt: now },
+   591→      },
+   592→      select: { id: true, partnershipId: true, expiresAt: true },
+   593→    })
+   594→    for (const m of pendingExpired) {
+   595→      issues.push({
+   596→        type: 'pending_meeting_past_expiry',
+   597→        entityId: m.id,
+   598→        details: `Meeting ${m.id} (partnership ${m.partnershipId ?? 'null'}) is still pending but expiresAt=${m.expiresAt?.toISOString()} is in the past.`,
+   599→        severity: 'low',
+   600→      })
+   601→    }
+   602→
+   603→    return {
+   604→      name: this.name,
+   605→      passed: issues.length === 0,
+   606→      issues,
+   607→      checkedAt: new Date(),
+   608→      summary: `${verifiedNoProof.length} verified-but-incomplete + ${pendingExpired.length} pending-past-expiry meeting(s) found.`,
+   609→    }
+   610→  }
+   611→}
+   612→
+   613→// ─────────────────────────────────────────────────────────────────────────────
+   614→// Check 9 — OutboxStuckCheck
+   615→// ─────────────────────────────────────────────────────────────────────────────
+   616→
+   617→/**
+   618→ * Finds `OutboxEvent` rows in state `pending` for more than 1 hour. The
+   619→ * outbox dispatcher polls every few seconds and marks events `dispatched` or
+   620→ * `failed`. An event stuck in `pending` for > 1 hour means:
+   621→ *  - The dispatcher is not running (worker crash).
+   622→ *  - The event's handler is throwing synchronously on every attempt (the
+   623→ *    dispatcher should move it to `failed` after `MAX_ATTEMPTS=5`, but if
+   624→ *    the dispatcher itself is down, attempts never increment).
+   625→ *
+   626→ * Severity: **medium** — downstream subscribers haven't reacted to committed
+   627→ * state changes (e.g. a `DepositCompleted` event stuck means the user's
+   628→ * notification wasn't sent).
+   629→ */
+   630→class OutboxStuckCheck implements IntegrityCheck {
+   631→  readonly name = 'outbox_stuck'
+   632→  readonly description =
+   633→    'Finds OutboxEvents in state=pending for more than 1 hour (dispatcher may be down).'
+   634→
+   635→  async check(): Promise<IntegrityCheckResult> {
+   636→    const issues: IntegrityIssue[] = []
+   637→    const cutoff = new Date(Date.now() - OUTBOX_STUCK_THRESHOLD_MS)
+   638→
+   639→    const stuck = await db.outboxEvent.findMany({
+   640→      where: {
+   641→        state: 'pending',
+   642→        createdAt: { lt: cutoff },
+   643→      },
+   644→      select: { id: true, eventType: true, aggregateType: true, aggregateId: true, createdAt: true, attempts: true },
+   645→    })
+   646→
+   647→    for (const e of stuck) {
+   648→      issues.push({
+   649→        type: 'outbox_event_stuck',
+   650→        entityId: e.id,
+   651→        details: `OutboxEvent ${e.id} (type=${e.eventType}, aggregate=${e.aggregateType}:${e.aggregateId}) has been pending since ${e.createdAt.toISOString()} (${e.attempts} attempts). The dispatcher may be down or the handler is stuck.`,
+   652→        severity: 'medium',
+   653→      })
+   654→    }
+   655→
+   656→    return {
+   657→      name: this.name,
+   658→      passed: issues.length === 0,
+   659→      issues,
+   660→      checkedAt: new Date(),
+   661→      summary: `${stuck.length} stuck outbox event(s) found.`,
+   662→    }
+   663→  }
+   664→}
+   665→
+   666→// ─────────────────────────────────────────────────────────────────────────────
+   667→// Check 10 — SessionGhostCheck
+   668→// ─────────────────────────────────────────────────────────────────────────────
+   669→
+   670→/**
+   671→ * Finds `Session` rows where `revokedAt` is null but `expires` is in the past.
+   672→ * These are "ghost" sessions — the user's session token is no longer valid
+   673→ * (NextAuth checks `expires`) but the row hasn't been cleaned up. The cleanup
+   674→ * worker only deletes sessions with `revokedAt` set, so ghost sessions
+   675→ * accumulate.
+   676→ *
+   677→ * Severity: **low** — these sessions can't be used (NextAuth rejects expired
+   678→ * tokens) but they waste DB rows and clutter the admin session list.
+   679→ */
+   680→class SessionGhostCheck implements IntegrityCheck {
+   681→  readonly name = 'session_ghost'
+   682→  readonly description =
+   683→    'Finds Sessions where revokedAt is null but expires is in the past (ghost sessions awaiting cleanup).'
+   684→
+   685→  async check(): Promise<IntegrityCheckResult> {
+   686→    const issues: IntegrityIssue[] = []
+   687→    const now = new Date()
+   688→
+   689→    const ghosts = await db.session.findMany({
+   690→      where: {
+   691→        revokedAt: null,
+   692→        expires: { lt: now },
+   693→      },
+   694→      select: { id: true, userId: true, expires: true },
+   695→    })
+   696→
+   697→    for (const s of ghosts) {
+   698→      issues.push({
+   699→        type: 'ghost_session',
+   700→        entityId: s.id,
+   701→        details: `Session ${s.id} (user ${s.userId}) expired at ${s.expires.toISOString()} but revokedAt is null — should be cleaned up.`,
+   702→        severity: 'low',
+   703→      })
+   704→    }
+   705→
+   706→    return {
+   707→      name: this.name,
+   708→      passed: issues.length === 0,
+   709→      issues,
+   710→      checkedAt: new Date(),
+   711→      summary: `${ghosts.length} ghost session(s) found.`,
+   712→    }
+   713→  }
+   714→}
+   715→
+   716→// ─────────────────────────────────────────────────────────────────────────────
+   717→// Registry
+   718→// ─────────────────────────────────────────────────────────────────────────────
+   719→
+   720→const checks: IntegrityCheck[] = [
+   721→  new WalletBalanceCheck(),
+   722→  new OrphanPartnershipCheck(),
+   723→  new InvalidSubscriptionCheck(),
+   724→  new MissingLedgerEntryCheck(),
+   725→  new DuplicatePaymentCheck(),
+   726→  new InvalidRatingCheck(),
+   727→  new ExpiredVerificationCheck(),
+   728→  new IncompleteMeetingCheck(),
+   729→  new OutboxStuckCheck(),
+   730→  new SessionGhostCheck(),
+   731→]
+   732→
+   733→/** Map of check name → check instance (for `runCheck`). */
+   734→const checkMap = new Map<string, IntegrityCheck>(checks.map((c) => [c.name, c]))
+   735→
+   736→/** List all registered check names. */
+   737→export function listChecks(): string[] {
+   738→  return checks.map((c) => c.name)
+   739→}
+   740→
+   741→/** Get the description for a check. */
+   742→export function getCheckDescription(name: string): string | undefined {
+   743→  return checkMap.get(name)?.description
+   744→}
+   745→
+   746→/**
+   747→ * Run a single integrity check by name. Returns its result.
+   748→ * Throws if the check name is not registered.
+   749→ */
+   750→export async function runCheck(name: string): Promise<IntegrityCheckResult> {
+   751→  const check = checkMap.get(name)
+   752→  if (!check) {
+   753→    throw new Error(
+   754→      `Unknown integrity check: '${name}'. Available: ${checks.map((c) => c.name).join(', ')}`,
+   755→    )
+   756→  }
+   757→  return check.check()
+   758→}
+   759→
+   760→/**
+   761→ * Run every registered integrity check and return all results.
+   762→ * Checks are run sequentially to avoid overloading the database.
+   763→ */
+   764→export async function runAllChecks(): Promise<IntegrityCheckResult[]> {
+   765→  const results: IntegrityCheckResult[] = []
+   766→  for (const check of checks) {
+   767→    try {
+   768→      const result = await check.check()
+   769→      results.push(result)
+   770→    } catch (err) {
+   771→      // A check that throws is itself an integrity issue — record it as a
+   772→      // failed result with the error message.
+   773→      results.push({
+   774→        name: check.name,
+   775→        passed: false,
+   776→        issues: [
+   777→          {
+   778→            type: 'check_error',
+   779→            entityId: check.name,
+   780→            details: `Check threw an error: ${err instanceof Error ? err.message : String(err)}`,
+   781→            severity: 'high',
+   782→          },
+   783→        ],
+   784→        checkedAt: new Date(),
+   785→        summary: 'Check failed to execute.',
+   786→      })
+   787→    }
+   788→  }
+   789→  return results
+   790→}
+   791→

@@ -1,0 +1,61 @@
+{
+  "generatedAt": "2026-07-20T00:04:44.821Z",
+  "scenario": "read-heavy",
+  "config": {
+    "baseUrl": "http://localhost:3000",
+    "concurrency": 10,
+    "durationSec": 32.275
+  },
+  "summary": {
+    "totalRequests": 40,
+    "successes": 20,
+    "failures": 20,
+    "errorRatePct": 50,
+    "throughputPerSec": 1.24,
+    "durationMs": 32275,
+    "completedCycles": 0
+  },
+  "latency": {
+    "p50": 1349,
+    "p95": 15001,
+    "p99": 15003,
+    "mean": 7838.65,
+    "min": 11,
+    "max": 15003
+  },
+  "perEndpoint": [
+    {
+      "endpoint": "csrf",
+      "requests": 20,
+      "successes": 20,
+      "failures": 0,
+      "statusBreakdown": {
+        "200": 20
+      },
+      "p50": 482,
+      "p95": 1306,
+      "p99": 1349,
+      "mean": 676.65,
+      "throughputPerSec": 0.6196746707978311,
+      "errorRatePct": 0
+    },
+    {
+      "endpoint": "login",
+      "requests": 20,
+      "successes": 0,
+      "failures": 20,
+      "statusBreakdown": {
+        "timeout": 20
+      },
+      "p50": 15001,
+      "p95": 15001,
+      "p99": 15003,
+      "mean": 15000.65,
+      "throughputPerSec": 0.6196746707978311,
+      "errorRatePct": 100
+    }
+  ],
+  "errors": {
+    "login:timeout": 20
+  }
+}

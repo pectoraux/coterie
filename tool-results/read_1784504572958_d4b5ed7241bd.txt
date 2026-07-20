@@ -1,0 +1,992 @@
+     1→/**
+     2→ * PaySwap webhook handling — verify, parse and dispatch webhook events.
+     3→ *
+     4→ * Signing scheme (documented for support / finance teams):
+     5→ *   PaySwap signs `timestamp + rawBody` (the exact UTF-8 bytes received
+     6→ *   over the wire — NOT a re-serialised JSON form) with HMAC-SHA256 using
+     7→ *   the shared secret `PAYSWAP_WEBHOOK_SECRET`. The hex digest is sent in
+     8→ *   the `X-PaySwap-Signature` header; the unix-seconds timestamp is sent in
+     9→ *   `X-PaySwap-Timestamp`. Verification recomputes the HMAC and compares it
+    10→ *   with `timingSafeEqual` to prevent timing oracles. Events whose
+    11→ *   timestamp is more than 5 minutes old are rejected as probable replays.
+    12→ *
+    13→ * Event envelope:
+    14→ *   {
+    15→ *     id: "evt_…",                  // PaySwap's event id (== externalId)
+    16→ *     type: "payment.created" | "payment.processing" | "payment.completed" |
+    17→ *           "payment.failed" | "withdrawal.completed" |
+    18→ *           "withdrawal.failed" | "transfer.completed" |
+    19→ *           "wallet.balance_updated" | "payout.completed" | "payout.failed",
+    20→ *     createdAt: "2025-01-01T00:00:00Z",
+    21→ *     data: {
+    22→ *       walletId?, intentId?, transferId?, withdrawalId?, txHash?,
+    23→ *       amount?, currency?, status?, failureReason?
+    24→ *     }
+    25→ *   }
+    26→ *
+    27→ * Dispatch is IDEMPOTENT at TWO levels:
+    28→ *   1. `WebhookEvent` table — the route handler de-dupes on `externalId`
+    29→ *      before calling `handleEvent`. `handleEvent` re-checks as a fast path.
+    30→ *   2. Handler-level — every handler re-checks the target intent's status
+    31→ *      before mutating state, so a redelivered event is a no-op even if the
+    32→ *      `WebhookEvent` row was somehow lost.
+    33→ *
+    34→ * Server-only. Uses Prisma + the event bus.
+    35→ */
+    36→
+    37→import { createHmac, timingSafeEqual } from 'crypto'
+    38→import { db } from '@/lib/db'
+    39→import { eventBus } from '@/lib/events/bus'
+    40→
+    41→// ─────────────────────────────────────────────────────────────────────────────
+    42→// Types
+    43→// ─────────────────────────────────────────────────────────────────────────────
+    44→
+    45→/** Subset of webhook `data` fields actually used by Coterie. */
+    46→export interface PaySwapWebhookData {
+    47→  walletId?: string
+    48→  intentId?: string
+    49→  transferId?: string
+    50→  /** PaySwap's withdrawal id (alternate key for withdrawal events). */
+    51→  withdrawalId?: string
+    52→  txHash?: string
+    53→  amount?: number
+    54→  currency?: string
+    55→  status?: string
+    56→  /** Human-readable failure reason. */
+    57→  failureReason?: string
+    58→  [k: string]: unknown
+    59→}
+    60→
+    61→/** Canonical PaySwap webhook event envelope. */
+    62→export interface PaySwapWebhookEvent {
+    63→  id: string
+    64→  type: string
+    65→  createdAt: string
+    66→  data: PaySwapWebhookData
+    67→}
+    68→
+    69→export interface ParseWebhookResult {
+    70→  verified: boolean
+    71→  event?: PaySwapWebhookEvent
+    72→  error?: string
+    73→}
+    74→
+    75→// ─────────────────────────────────────────────────────────────────────────────
+    76→// Constants
+    77→// ─────────────────────────────────────────────────────────────────────────────
+    78→
+    79→/** Reject events whose timestamp is more than this many ms old (replay protection). */
+    80→const WEBHOOK_FRESHNESS_MS = 5 * 60 * 1000
+    81→
+    82→// ─────────────────────────────────────────────────────────────────────────────
+    83→// Signature verification
+    84→// ─────────────────────────────────────────────────────────────────────────────
+    85→
+    86→/**
+    87→ * Verify a PaySwap webhook signature.
+    88→ *
+    89→ * Signing scheme: `HMAC-SHA256(timestamp + rawBody, PAYSWAP_WEBHOOK_SECRET)`
+    90→ * as a lowercase hex digest. Compared in constant time. Returns `false` if
+    91→ * the secret is unset, the signature is missing, or the digests differ.
+    92→ *
+    93→ * NOTE: this is the WEBHOOK signing scheme (PaySwap → app). Request signing
+    94→ * (app → PaySwap) uses a different scheme — see `authentication.signRequest`.
+    95→ */
+    96→export function verifySignature(
+    97→  rawBody: string,
+    98→  signature: string,
+    99→  timestamp: string,
+   100→  secret: string,
+   101→): boolean {
+   102→  if (!secret || !signature || !timestamp) return false
+   103→  // Optional freshness check is done by `parseWebhook`, not here — callers
+   104→  // that want a pure signature check (e.g. for tests with old timestamps)
+   105→  // can call this directly.
+   106→  const expected = createHmac('sha256', secret)
+   107→    .update(`${timestamp}${rawBody}`)
+   108→    .digest('hex')
+   109→  const a = Buffer.from(expected)
+   110→  const b = Buffer.from(signature)
+   111→  if (a.length !== b.length) return false
+   112→  return timingSafeEqual(a, b)
+   113→}
+   114→
+   115→// ─────────────────────────────────────────────────────────────────────────────
+   116→// parseWebhook
+   117→// ─────────────────────────────────────────────────────────────────────────────
+   118→
+   119→/**
+   120→ * Verify + parse a webhook payload. Returns `{ verified: false, error }` on
+   121→ * signature failure, freshness failure, or JSON parse error; `{ verified:
+   122→ * true, event }` on success.
+   123→ *
+   124→ * Steps:
+   125→ *   1. Extract `X-PaySwap-Signature` + `X-PaySwap-Timestamp` headers.
+   126→ *   2. Reject if either is missing.
+   127→ *   3. Reject if the timestamp is more than {@link WEBHOOK_FRESHNESS_MS} old.
+   128→ *   4. Recompute the HMAC and compare with `timingSafeEqual`.
+   129→ *   5. Parse the JSON body into the canonical {@link PaySwapWebhookEvent}
+   130→ *      envelope.
+   131→ *
+   132→ * The `secret` parameter is optional — when omitted, the secret is read
+   133→ * from `PAYSWAP_WEBHOOK_SECRET` env var. This matches the old `parseWebhook`
+   134→ * signature for back-compat.
+   135→ */
+   136→export function parseWebhook(
+   137→  rawBody: string,
+   138→  headers: Record<string, string>,
+   139→  secret?: string,
+   140→): ParseWebhookResult {
+   141→  const sig =
+   142→    headers['x-payswap-signature'] ??
+   143→    headers['X-PaySwap-Signature'] ??
+   144→    ''
+   145→  const timestamp =
+   146→    headers['x-payswap-timestamp'] ??
+   147→    headers['X-PaySwap-Timestamp'] ??
+   148→    ''
+   149→  const resolvedSecret =
+   150→    secret ?? (process.env.PAYSWAP_WEBHOOK_SECRET ?? '').trim()
+   151→
+   152→  if (!sig || !timestamp) {
+   153→    return {
+   154→      verified: false,
+   155→      error:
+   156→        'Missing X-PaySwap-Signature or X-PaySwap-Timestamp header.',
+   157→    }
+   158→  }
+   159→
+   160→  // Freshness check — reject events older than 5 minutes (replay protection).
+   161→  const tsNum = Number.parseInt(timestamp, 10)
+   162→  if (!Number.isFinite(tsNum)) {
+   163→    return {
+   164→      verified: false,
+   165→      error: 'Invalid X-PaySwap-Timestamp header (not a unix timestamp).',
+   166→    }
+   167→  }
+   168→  const ageMs = Date.now() - tsNum * 1000
+   169→  if (ageMs > WEBHOOK_FRESHNESS_MS) {
+   170→    return {
+   171→      verified: false,
+   172→      error: `Webhook timestamp is ${Math.round(
+   173→        ageMs / 1000,
+   174→      )}s old (exceeds the ${Math.round(
+   175→        WEBHOOK_FRESHNESS_MS / 1000,
+   176→      )}s freshness window).`,
+   177→    }
+   178→  }
+   179→  // Also reject events far in the future (clock skew > 5 min) — defends
+   180→  // against a misconfigured PaySwap server or a MITM injecting future-dated
+   181→  // events to extend the validity window.
+   182→  if (ageMs < -WEBHOOK_FRESHNESS_MS) {
+   183→    return {
+   184→      verified: false,
+   185→      error: `Webhook timestamp is ${Math.round(
+   186→        -ageMs / 1000,
+   187→      )}s in the future (possible clock skew).`,
+   188→    }
+   189→  }
+   190→
+   191→  if (!verifySignature(rawBody, sig, timestamp, resolvedSecret)) {
+   192→    return {
+   193→      verified: false,
+   194→      error:
+   195→        'Signature verification failed (missing secret, missing header, or digest mismatch).',
+   196→    }
+   197→  }
+   198→
+   199→  let parsed: unknown
+   200→  try {
+   201→    parsed = JSON.parse(rawBody)
+   202→  } catch (err) {
+   203→    return {
+   204→      verified: false,
+   205→      error: `Invalid JSON body: ${
+   206→        err instanceof Error ? err.message : String(err)
+   207→      }`,
+   208→    }
+   209→  }
+   210→  if (!parsed || typeof parsed !== 'object') {
+   211→    return { verified: false, error: 'Webhook body is not a JSON object.' }
+   212→  }
+   213→  const obj = parsed as Record<string, unknown>
+   214→  const id = typeof obj.id === 'string' ? obj.id : ''
+   215→  const type = typeof obj.type === 'string' ? obj.type : 'unknown'
+   216→  const createdAt =
+   217→    typeof obj.createdAt === 'string'
+   218→      ? obj.createdAt
+   219→      : new Date(tsNum * 1000).toISOString()
+   220→  const data =
+   221→    obj.data && typeof obj.data === 'object'
+   222→      ? (obj.data as PaySwapWebhookData)
+   223→      : ({} as PaySwapWebhookData)
+   224→  if (!id) {
+   225→    return { verified: false, error: 'Webhook envelope missing `id`.' }
+   226→  }
+   227→  return {
+   228→    verified: true,
+   229→    event: { id, type, createdAt, data },
+   230→  }
+   231→}
+   232→
+   233→// ─────────────────────────────────────────────────────────────────────────────
+   234→// Helpers (shared by handlers)
+   235→// ─────────────────────────────────────────────────────────────────────────────
+   236→
+   237→async function sendNotification(
+   238→  userId: string,
+   239→  type: string,
+   240→  title: string,
+   241→  body: string,
+   242→  data?: Record<string, unknown>,
+   243→): Promise<void> {
+   244→  try {
+   245→    await db.notification.create({
+   246→      data: {
+   247→        userId,
+   248→        channel: 'in_app',
+   249→        type,
+   250→        title,
+   251→        body,
+   252→        data: data ? JSON.stringify(data) : null,
+   253→        state: 'pending',
+   254→      },
+   255→    })
+   256→  } catch (err) {
+   257→    console.warn(
+   258→      '[PaySwap webhook] notification write failed (non-fatal):',
+   259→      err instanceof Error ? err.message : err,
+   260→    )
+   261→  }
+   262→}
+   263→
+   264→/**
+   265→ * Fast-path idempotency check: if a `WebhookEvent` row already exists for
+   266→ * this `externalId` AND was successfully processed, return `true` so the
+   267→ * dispatcher can skip the handler entirely. This is a SECONDARY check — the
+   268→ * route handler already dedupes; this just guards against a race where the
+   269→ * route stored the row but the handler hasn't run yet (in which case we
+   270→ * proceed and let the handler-level idempotency catch it).
+   271→ */
+   272→async function isAlreadyProcessed(externalId: string): Promise<boolean> {
+   273→  try {
+   274→    const row = await db.webhookEvent.findUnique({
+   275→      where: { externalId },
+   276→      select: { processed: true },
+   277→    })
+   278→    return row?.processed === true
+   279→  } catch {
+   280→    // DB not ready / table missing — fall through to the handler.
+   281→    return false
+   282→  }
+   283→}
+   284→
+   285→// ─────────────────────────────────────────────────────────────────────────────
+   286→// Event handlers
+   287→// ─────────────────────────────────────────────────────────────────────────────
+   288→
+   289→/**
+   290→ * `payment.created` — PaySwap acknowledges the intent was created. No state
+   291→ * change in our ledger (we already created the PaymentIntent row when we
+   292→ * called `createPaymentIntent`). Log + no-op.
+   293→ *
+   294→ * (Also handles the legacy `deposit.created` event name for back-compat.)
+   295→ */
+   296→export async function handlePaymentCreated(
+   297→  event: PaySwapWebhookEvent,
+   298→): Promise<void> {
+   299→  console.log(
+   300→    `[PaySwap webhook] payment.created event=${event.id} intentId=${event.data.intentId ?? 'n/a'}`,
+   301→  )
+   302→}
+   303→
+   304→/**
+   305→ * `payment.processing` — PaySwap started processing the fiat charge. Update
+   306→ * the PaymentIntent status to `transferring` (if it isn't already past that
+   307→ * state) so the UI shows "processing". Idempotent — no-op if the intent is
+   308→ * already `transferring` / `confirmed` / `finalized`.
+   309→ *
+   310→ * (Also handles the legacy `deposit.processing` event name.)
+   311→ */
+   312→export async function handlePaymentProcessing(
+   313→  event: PaySwapWebhookEvent,
+   314→): Promise<void> {
+   315→  const payswapIntentId = event.data.intentId
+   316→  if (!payswapIntentId) return
+   317→  try {
+   318→    // Match by providerTransactionId (set in the deposit flow) OR by the
+   319→    // DepositIntent.providerChargeId (alternate key).
+   320→    const existing = await db.paymentIntent.findFirst({
+   321→      where: { providerTransactionId: payswapIntentId },
+   322→      select: { id: true, status: true },
+   323→    })
+   324→    if (existing) {
+   325→      if (
+   326→        existing.status === 'transferring' ||
+   327→        existing.status === 'confirmed' ||
+   328→        existing.status === 'finalized' ||
+   329→        existing.status === 'failed' ||
+   330→        existing.status === 'rolled_back'
+   331→      ) {
+   332→        return // idempotent — already past `transferring`
+   333→      }
+   334→      await db.paymentIntent.update({
+   335→        where: { id: existing.id },
+   336→        data: { status: 'transferring' },
+   337→      })
+   338→      return
+   339→    }
+   340→    // Fallback: look up via DepositIntent.providerChargeId.
+   341→    const deposit = await db.depositIntent.findFirst({
+   342→      where: { providerChargeId: payswapIntentId },
+   343→      select: { paymentIntentId: true },
+   344→    })
+   345→    if (!deposit) return
+   346→    const intent = await db.paymentIntent.findUnique({
+   347→      where: { id: deposit.paymentIntentId },
+   348→      select: { id: true, status: true },
+   349→    })
+   350→    if (!intent) return
+   351→    if (
+   352→      intent.status === 'transferring' ||
+   353→      intent.status === 'confirmed' ||
+   354→      intent.status === 'finalized' ||
+   355→      intent.status === 'failed' ||
+   356→      intent.status === 'rolled_back'
+   357→    ) {
+   358→      return
+   359→    }
+   360→    await db.paymentIntent.update({
+   361→      where: { id: intent.id },
+   362→      data: { status: 'transferring' },
+   363→    })
+   364→  } catch (err) {
+   365→    console.warn(
+   366→      '[PaySwap webhook] payment.processing handler error (non-fatal):',
+   367→      err instanceof Error ? err.message : err,
+   368→    )
+   369→  }
+   370→}
+   371→
+   372→/**
+   373→ * `payment.completed` — credit the wallet for a previously-created payment
+   374→ * intent. Idempotent: if the DepositIntent is already `confirmed`/`finalized`
+   375→ * we return early.
+   376→ *
+   377→ * Side effects (all inside one `db.$transaction`):
+   378→ *  - Wallet.balance += amount; `lastSyncedAt = now`.
+   379→ *  - LedgerEntry (credit, refType=deposit).
+   380→ *  - WalletTransaction (type=deposit, status=completed).
+   381→ *  - DepositIntent.status = confirmed; tokensMinted = amount.
+   382→ *  - PaymentIntent: confirmed → finalized.
+   383→ *  - Outbox: `DepositCompleted`.
+   384→ *  - User.twinBalance sync (denormalised column).
+   385→ *
+   386→ * Plus a best-effort in-app notification outside the tx.
+   387→ *
+   388→ * (Also handles the legacy `deposit.completed` event name.)
+   389→ */
+   390→export async function handleDepositCompleted(
+   391→  event: PaySwapWebhookEvent,
+   392→): Promise<void> {
+   393→  const payswapIntentId = event.data.intentId
+   394→  const txHash = event.data.txHash
+   395→  if (!payswapIntentId) {
+   396→    console.warn(
+   397→      '[PaySwap webhook] payment.completed missing intentId; event=',
+   398→      event.id,
+   399→    )
+   400→    return
+   401→  }
+   402→  const deposit = await db.depositIntent.findFirst({
+   403→    where: { providerChargeId: payswapIntentId },
+   404→  })
+   405→  if (!deposit) {
+   406→    console.warn(
+   407→      `[PaySwap webhook] payment.completed: no DepositIntent for payswapIntentId=${payswapIntentId}`,
+   408→    )
+   409→    return
+   410→  }
+   411→  if (deposit.status === 'confirmed' || deposit.status === 'finalized') {
+   412→    // Idempotent — already processed.
+   413→    return
+   414→  }
+   415→
+   416→  const amount = deposit.fiatAmount
+   417→  const currency = deposit.fiatCurrency
+   418→  let userId = ''
+   419→
+   420→  await db.$transaction(async (tx) => {
+   421→    const intent = await tx.paymentIntent.findUniqueOrThrow({
+   422→      where: { id: deposit.paymentIntentId },
+   423→    })
+   424→    userId = intent.userId
+   425→    if (intent.status === 'confirmed' || intent.status === 'finalized') {
+   426→      return // idempotent
+   427→    }
+   428→
+   429→    const wallet = await tx.wallet.findUniqueOrThrow({
+   430→      where: { id: deposit.walletId },
+   431→    })
+   432→    const newBalance = wallet.balance + amount
+   433→    await tx.wallet.update({
+   434→      where: { id: wallet.id },
+   435→      data: { balance: newBalance, lastSyncedAt: new Date() },
+   436→    })
+   437→
+   438→    const ledgerEntry = await tx.ledgerEntry.create({
+   439→      data: {
+   440→        walletId: wallet.id,
+   441→        entryType: 'credit',
+   442→        amount,
+   443→        currency: wallet.currency,
+   444→        refType: 'deposit',
+   445→        refId: intent.id,
+   446→        intentId: intent.id,
+   447→        balanceAfter: newBalance,
+   448→        memo: `Deposit via ${deposit.fiatMethod} (PaySwap)`,
+   449→      },
+   450→    })
+   451→    await tx.walletTransaction.create({
+   452→      data: {
+   453→        userId: intent.userId,
+   454→        walletId: wallet.id,
+   455→        type: 'deposit',
+   456→        amount,
+   457→        currency: wallet.currency,
+   458→        status: 'completed',
+   459→        description: `Deposited ${amount} ${currency} via ${deposit.fiatMethod}`,
+   460→        intentId: intent.id,
+   461→        blockchainHash: txHash ?? null,
+   462→        ledgerEntryId: ledgerEntry.id,
+   463→      },
+   464→    })
+   465→    await tx.depositIntent.update({
+   466→      where: { id: deposit.id },
+   467→      data: { status: 'confirmed', tokensMinted: amount },
+   468→    })
+   469→    await tx.paymentIntent.update({
+   470→      where: { id: intent.id },
+   471→      data: { status: 'confirmed', blockchainHash: txHash ?? null },
+   472→    })
+   473→
+   474→    await eventBus.append(tx, {
+   475→      eventType: 'DepositCompleted',
+   476→      aggregateType: 'Wallet',
+   477→      aggregateId: wallet.id,
+   478→      actorId: intent.userId,
+   479→      payload: {
+   480→        userId: intent.userId,
+   481→        walletId: wallet.id,
+   482→        amount,
+   483→        currency: wallet.currency,
+   484→        paymentIntentId: intent.id,
+   485→        providerRef: txHash ?? payswapIntentId,
+   486→        fiatMethod: deposit.fiatMethod,
+   487→        balanceAfter: newBalance,
+   488→        source: 'payswap_webhook',
+   489→      },
+   490→      metadata: {
+   491→        webhookEventId: event.id,
+   492→        payswapIntentId,
+   493→        txHash: txHash ?? null,
+   494→        operation: 'deposit',
+   495→      },
+   496→    })
+   497→
+   498→    await tx.paymentIntent.update({
+   499→      where: { id: intent.id },
+   500→      data: { status: 'finalized' },
+   501→    })
+   502→
+   503→    // Keep denormalised twinBalance in sync.
+   504→    await tx.user.update({
+   505→      where: { id: intent.userId },
+   506→      data: { twinBalance: newBalance },
+   507→    })
+   508→  })
+   509→
+   510→  if (userId) {
+   511→    await sendNotification(
+   512→      userId,
+   513→      'deposit_completed',
+   514→      'Deposit confirmed',
+   515→      `Your deposit of ${amount} ${currency} has been confirmed.`,
+   516→      { intentId: deposit.paymentIntentId, amount, currency, txHash },
+   517→    )
+   518→  }
+   519→}
+   520→
+   521→/**
+   522→ * `payment.failed` — mark the deposit + payment intent as failed. No balance
+   523→ * change (we never credited). Emits `DepositFailed` outbox event + notification.
+   524→ *
+   525→ * (Also handles the legacy `deposit.failed` event name.)
+   526→ */
+   527→export async function handleDepositFailed(
+   528→  event: PaySwapWebhookEvent,
+   529→): Promise<void> {
+   530→  const payswapIntentId = event.data.intentId
+   531→  if (!payswapIntentId) return
+   532→  const deposit = await db.depositIntent.findFirst({
+   533→    where: { providerChargeId: payswapIntentId },
+   534→  })
+   535→  if (!deposit) return
+   536→  if (deposit.status === 'failed') return // idempotent
+   537→
+   538→  const reason =
+   539→    event.data.failureReason ??
+   540→    (typeof event.data.status === 'string'
+   541→      ? `PaySwap: ${event.data.status}`
+   542→      : 'PaySwap deposit failed')
+   543→
+   544→  let userId = ''
+   545→  await db.$transaction(async (tx) => {
+   546→    const intent = await tx.paymentIntent.findUniqueOrThrow({
+   547→      where: { id: deposit.paymentIntentId },
+   548→    })
+   549→    userId = intent.userId
+   550→    if (intent.status === 'failed') return // idempotent
+   551→    await tx.depositIntent.update({
+   552→      where: { id: deposit.id },
+   553→      data: { status: 'failed' },
+   554→    })
+   555→    await tx.paymentIntent.update({
+   556→      where: { id: intent.id },
+   557→      data: { status: 'failed', failureReason: reason.slice(0, 2000) },
+   558→    })
+   559→    await eventBus.append(tx, {
+   560→      eventType: 'DepositFailed',
+   561→      aggregateType: 'Wallet',
+   562→      aggregateId: deposit.walletId,
+   563→      actorId: intent.userId,
+   564→      payload: {
+   565→        userId: intent.userId,
+   566→        walletId: deposit.walletId,
+   567→        amount: deposit.fiatAmount,
+   568→        currency: deposit.fiatCurrency,
+   569→        paymentIntentId: intent.id,
+   570→        payswapIntentId,
+   571→        reason,
+   572→        source: 'payswap_webhook',
+   573→      },
+   574→      metadata: { webhookEventId: event.id, payswapIntentId, operation: 'deposit' },
+   575→    })
+   576→  })
+   577→
+   578→  if (userId) {
+   579→    await sendNotification(
+   580→      userId,
+   581→      'deposit_failed',
+   582→      'Deposit failed',
+   583→      `Your deposit of ${deposit.fiatAmount} ${deposit.fiatCurrency} could not be processed: ${reason}`,
+   584→      { intentId: deposit.paymentIntentId, payswapIntentId },
+   585→    )
+   586→  }
+   587→}
+   588→
+   589→/**
+   590→ * `withdrawal.completed` — finalize the withdrawal. The funds were already
+   591→ * reserved (lockedBalance) when the request was created; we now debit the
+   592→ * locked balance, write the debit LedgerEntry, and emit `WithdrawalCompleted`.
+   593→ * Idempotent on the WithdrawalIntent's status.
+   594→ */
+   595→export async function handleWithdrawalCompleted(
+   596→  event: PaySwapWebhookEvent,
+   597→): Promise<void> {
+   598→  // PaySwap sends either `withdrawalId` (== our providerPayoutId) or `intentId`.
+   599→  const payswapWithdrawalId =
+   600→    event.data.withdrawalId ?? event.data.intentId
+   601→  const txHash = event.data.txHash
+   602→  if (!payswapWithdrawalId) return
+   603→  const withdrawal = await db.withdrawalIntent.findFirst({
+   604→    where: { providerPayoutId: payswapWithdrawalId },
+   605→  })
+   606→  if (!withdrawal) return
+   607→  if (withdrawal.status === 'confirmed' || withdrawal.status === 'finalized') {
+   608→    return // idempotent
+   609→  }
+   610→
+   611→  const amount = withdrawal.tokenAmount
+   612→  const currency = withdrawal.fiatCurrency
+   613→  let userId = ''
+   614→
+   615→  await db.$transaction(async (tx) => {
+   616→    const intent = await tx.paymentIntent.findUniqueOrThrow({
+   617→      where: { id: withdrawal.paymentIntentId },
+   618→    })
+   619→    userId = intent.userId
+   620→    if (intent.status === 'confirmed' || intent.status === 'finalized') return
+   621→
+   622→    const wallet = await tx.wallet.findUniqueOrThrow({
+   623→      where: { id: withdrawal.walletId },
+   624→    })
+   625→    const newLocked = Math.max(0, wallet.lockedBalance - amount)
+   626→    await tx.wallet.update({
+   627→      where: { id: wallet.id },
+   628→      data: { lockedBalance: newLocked, lastSyncedAt: new Date() },
+   629→    })
+   630→    const ledgerEntry = await tx.ledgerEntry.create({
+   631→      data: {
+   632→        walletId: wallet.id,
+   633→        entryType: 'debit',
+   634→        amount,
+   635→        currency: wallet.currency,
+   636→        refType: 'withdrawal',
+   637→        refId: intent.id,
+   638→        intentId: intent.id,
+   639→        balanceAfter: wallet.balance,
+   640→        memo: `Withdrawal via ${withdrawal.fiatMethod} (PaySwap)`,
+   641→      },
+   642→    })
+   643→    await tx.walletTransaction.create({
+   644→      data: {
+   645→        userId: intent.userId,
+   646→        walletId: wallet.id,
+   647→        type: 'withdraw',
+   648→        amount,
+   649→        currency: wallet.currency,
+   650→        status: 'completed',
+   651→        description: `Withdrew ${amount} ${currency} via ${withdrawal.fiatMethod}`,
+   652→        intentId: intent.id,
+   653→        blockchainHash: txHash ?? null,
+   654→        ledgerEntryId: ledgerEntry.id,
+   655→      },
+   656→    })
+   657→    await tx.withdrawalIntent.update({
+   658→      where: { id: withdrawal.id },
+   659→      data: { status: 'confirmed', tokensBurned: amount },
+   660→    })
+   661→    await tx.paymentIntent.update({
+   662→      where: { id: intent.id },
+   663→      data: { status: 'confirmed', blockchainHash: txHash ?? null },
+   664→    })
+   665→    await eventBus.append(tx, {
+   666→      eventType: 'WithdrawalCompleted',
+   667→      aggregateType: 'Wallet',
+   668→      aggregateId: wallet.id,
+   669→      actorId: intent.userId,
+   670→      payload: {
+   671→        userId: intent.userId,
+   672→        walletId: wallet.id,
+   673→        amount,
+   674→        currency: wallet.currency,
+   675→        paymentIntentId: intent.id,
+   676→        providerRef: txHash ?? payswapWithdrawalId,
+   677→        payoutId: payswapWithdrawalId,
+   678→        payoutStatus: 'succeeded',
+   679→        fiatMethod: withdrawal.fiatMethod,
+   680→        balanceAfter: wallet.balance,
+   681→        source: 'payswap_webhook',
+   682→      },
+   683→      metadata: {
+   684→        webhookEventId: event.id,
+   685→        payswapWithdrawalId,
+   686→        txHash: txHash ?? null,
+   687→        operation: 'withdraw',
+   688→      },
+   689→    })
+   690→    await tx.paymentIntent.update({
+   691→      where: { id: intent.id },
+   692→      data: { status: 'finalized' },
+   693→    })
+   694→  })
+   695→
+   696→  if (userId) {
+   697→    await sendNotification(
+   698→      userId,
+   699→      'withdrawal_completed',
+   700→      'Withdrawal completed',
+   701→      `Your withdrawal of ${amount} ${currency} has been paid out.`,
+   702→      { intentId: withdrawal.paymentIntentId, amount, currency, txHash },
+   703→    )
+   704→  }
+   705→}
+   706→
+   707→/**
+   708→ * `withdrawal.failed` — rollback. Release the reserved funds (locked → free),
+   709→ * mark the intent failed, emit `WithdrawalFailed`.
+   710→ */
+   711→export async function handleWithdrawalFailed(
+   712→  event: PaySwapWebhookEvent,
+   713→): Promise<void> {
+   714→  const payswapWithdrawalId =
+   715→    event.data.withdrawalId ?? event.data.intentId
+   716→  if (!payswapWithdrawalId) return
+   717→  const withdrawal = await db.withdrawalIntent.findFirst({
+   718→    where: { providerPayoutId: payswapWithdrawalId },
+   719→  })
+   720→  if (!withdrawal) return
+   721→  if (withdrawal.status === 'failed' || withdrawal.status === 'rolled_back') {
+   722→    return // idempotent
+   723→  }
+   724→
+   725→  const reason =
+   726→    event.data.failureReason ??
+   727→    (typeof event.data.status === 'string'
+   728→      ? `PaySwap: ${event.data.status}`
+   729→      : 'PaySwap withdrawal failed')
+   730→  const amount = withdrawal.tokenAmount
+   731→  let userId = ''
+   732→
+   733→  await db.$transaction(async (tx) => {
+   734→    const intent = await tx.paymentIntent.findUniqueOrThrow({
+   735→      where: { id: withdrawal.paymentIntentId },
+   736→    })
+   737→    userId = intent.userId
+   738→    if (intent.status === 'failed' || intent.status === 'rolled_back') return
+   739→
+   740→    const wallet = await tx.wallet.findUniqueOrThrow({
+   741→      where: { id: withdrawal.walletId },
+   742→    })
+   743→    // Release the reserved funds back to the free balance.
+   744→    const newBalance = wallet.balance + amount
+   745→    const newLocked = Math.max(0, wallet.lockedBalance - amount)
+   746→    await tx.wallet.update({
+   747→      where: { id: wallet.id },
+   748→      data: { balance: newBalance, lockedBalance: newLocked, lastSyncedAt: new Date() },
+   749→    })
+   750→    const ledgerEntry = await tx.ledgerEntry.create({
+   751→      data: {
+   752→        walletId: wallet.id,
+   753→        entryType: 'credit',
+   754→        amount,
+   755→        currency: wallet.currency,
+   756→        refType: 'refund',
+   757→        refId: intent.id,
+   758→        intentId: intent.id,
+   759→        balanceAfter: newBalance,
+   760→        memo: `Withdrawal rollback (PaySwap failure)`,
+   761→      },
+   762→    })
+   763→    await tx.walletTransaction.create({
+   764→      data: {
+   765→        userId: intent.userId,
+   766→        walletId: wallet.id,
+   767→        type: 'refund',
+   768→        amount,
+   769→        currency: wallet.currency,
+   770→        status: 'completed',
+   771→        description: `Refunded ${amount} ${wallet.currency} (failed withdrawal)`,
+   772→        intentId: intent.id,
+   773→        ledgerEntryId: ledgerEntry.id,
+   774→      },
+   775→    })
+   776→    await tx.withdrawalIntent.update({
+   777→      where: { id: withdrawal.id },
+   778→      data: { status: 'failed' },
+   779→    })
+   780→    await tx.paymentIntent.update({
+   781→      where: { id: intent.id },
+   782→      data: { status: 'rolled_back', failureReason: reason.slice(0, 2000) },
+   783→    })
+   784→    await eventBus.append(tx, {
+   785→      eventType: 'WithdrawalFailed',
+   786→      aggregateType: 'Wallet',
+   787→      aggregateId: wallet.id,
+   788→      actorId: intent.userId,
+   789→      payload: {
+   790→        userId: intent.userId,
+   791→        walletId: wallet.id,
+   792→        amount,
+   793→        currency: wallet.currency,
+   794→        paymentIntentId: intent.id,
+   795→        payswapWithdrawalId,
+   796→        reason,
+   797→        source: 'payswap_webhook',
+   798→      },
+   799→      metadata: {
+   800→        webhookEventId: event.id,
+   801→        payswapWithdrawalId,
+   802→        operation: 'withdraw',
+   803→      },
+   804→    })
+   805→  })
+   806→
+   807→  if (userId) {
+   808→    await sendNotification(
+   809→      userId,
+   810→      'withdrawal_failed',
+   811→      'Withdrawal failed',
+   812→      `Your withdrawal of ${amount} ${withdrawal.fiatCurrency} failed. Funds have been returned to your wallet.`,
+   813→      { intentId: withdrawal.paymentIntentId, payswapWithdrawalId },
+   814→    )
+   815→  }
+   816→}
+   817→
+   818→/**
+   819→ * `transfer.completed` — mark a TransferIntent as confirmed. The actual
+   820→ * ledger movements (sender debit / recipient credit) were written when the
+   821→ * transfer was initiated (transfer is synchronous from the app's POV); this
+   822→ * is just the final confirmation from PaySwap.
+   823→ */
+   824→export async function handleTransferCompleted(
+   825→  event: PaySwapWebhookEvent,
+   826→): Promise<void> {
+   827→  const payswapTransferId = event.data.transferId
+   828→  const txHash = event.data.txHash
+   829→  if (!payswapTransferId) return
+   830→  const transfer = await db.transferIntent.findFirst({
+   831→    where: { providerTransferId: payswapTransferId },
+   832→  })
+   833→  if (!transfer) return
+   834→  if (transfer.status === 'confirmed' || transfer.status === 'finalized') {
+   835→    return // idempotent
+   836→  }
+   837→  await db.$transaction(async (tx) => {
+   838→    await tx.transferIntent.update({
+   839→      where: { id: transfer.id },
+   840→      data: { status: 'confirmed' },
+   841→    })
+   842→    if (txHash) {
+   843→      await tx.paymentIntent.updateMany({
+   844→        where: { transferId: transfer.id },
+   845→        data: { status: 'confirmed', blockchainHash: txHash },
+   846→      })
+   847→    }
+   848→    await eventBus.append(tx, {
+   849→      eventType: 'TransferCompleted',
+   850→      aggregateType: 'Wallet',
+   851→      aggregateId: transfer.fromWalletId,
+   852→      actorId: null,
+   853→      payload: {
+   854→        transferIntentId: transfer.id,
+   855→        fromWalletId: transfer.fromWalletId,
+   856→        toWalletId: transfer.toWalletId,
+   857→        amount: transfer.amount,
+   858→        currency: transfer.currency,
+   859→        purpose: transfer.purpose,
+   860→        payswapTransferId,
+   861→        txHash: txHash ?? null,
+   862→        source: 'payswap_webhook',
+   863→      },
+   864→      metadata: { webhookEventId: event.id, payswapTransferId },
+   865→    })
+   866→  })
+   867→}
+   868→
+   869→/**
+   870→ * `wallet.balance_updated` — PaySwap reports the canonical balance changed.
+   871→ * Trigger a reconciliation check (creates a BalanceSnapshot). The app's
+   872→ * local ledger remains authoritative; the snapshot surfaces drift.
+   873→ */
+   874→export async function handleWalletBalanceUpdated(
+   875→  event: PaySwapWebhookEvent,
+   876→): Promise<void> {
+   877→  const walletId = event.data.walletId
+   878→  if (!walletId) return
+   879→  // Look up the local Wallet row by providerWalletId.
+   880→  const wallet = await db.wallet.findFirst({
+   881→    where: { providerWalletId: walletId },
+   882→  })
+   883→  if (!wallet) return
+   884→  // Lazy import to avoid a cycle at module-load time.
+   885→  const { reconcileWallet } = await import('@/lib/payment/reconciliation')
+   886→  try {
+   887→    await reconcileWallet(wallet.id, { trigger: 'webhook' })
+   888→  } catch (err) {
+   889→    console.warn(
+   890→      '[PaySwap webhook] wallet.balance_updated reconciliation failed (non-fatal):',
+   891→      err instanceof Error ? err.message : err,
+   892→    )
+   893→  }
+   894→}
+   895→
+   896→/** `payout.completed` / `payout.failed` — for direct fiat payouts (rare). */
+   897→export async function handlePayoutEvent(
+   898→  event: PaySwapWebhookEvent,
+   899→): Promise<void> {
+   900→  // Payouts are tracked via WithdrawalIntent; the withdrawal.* events cover
+   901→  // the common path. This handler is a thin audit hook.
+   902→  console.log(
+   903→    `[PaySwap webhook] payout event ${event.type} for payoutId=${
+   904→      event.data.transferId ?? event.data.intentId
+   905→    }`,
+   906→  )
+   907→}
+   908→
+   909→// ─────────────────────────────────────────────────────────────────────────────
+   910→// Dispatcher
+   911→// ─────────────────────────────────────────────────────────────────────────────
+   912→
+   913→/**
+   914→ * Dispatch a verified webhook event to the appropriate handler. Idempotent
+   915→ * at TWO levels: (1) fast-path `WebhookEvent` table check by `externalId`,
+   916→ * (2) handler-level re-check of the target intent's status before mutating.
+   917→ *
+   918→ * Unknown event types are logged but not failed — PaySwap may add new event
+   919→ * types and we don't want to block their delivery.
+   920→ *
+   921→ * Event-name aliases: the new canonical names (`payment.created`,
+   922→ * `payment.processing`, `payment.completed`, `payment.failed`) are accepted
+   923→ * ALONGSIDE the legacy names (`deposit.created`, `deposit.processing`,
+   924→ * `deposit.completed`, `deposit.failed`) so the transition is non-breaking.
+   925→ */
+   926→export async function handleEvent(
+   927→  event: PaySwapWebhookEvent,
+   928→): Promise<void> {
+   929→  // Fast-path idempotency — skip if already processed.
+   930→  if (await isAlreadyProcessed(event.id)) {
+   931→    return
+   932→  }
+   933→  switch (event.type) {
+   934→    case 'payment.created':
+   935→    case 'deposit.created':
+   936→      return handlePaymentCreated(event)
+   937→    case 'payment.processing':
+   938→    case 'deposit.processing':
+   939→      return handlePaymentProcessing(event)
+   940→    case 'payment.completed':
+   941→    case 'deposit.completed':
+   942→      return handleDepositCompleted(event)
+   943→    case 'payment.failed':
+   944→    case 'deposit.failed':
+   945→      return handleDepositFailed(event)
+   946→    case 'withdrawal.completed':
+   947→      return handleWithdrawalCompleted(event)
+   948→    case 'withdrawal.failed':
+   949→      return handleWithdrawalFailed(event)
+   950→    case 'transfer.completed':
+   951→      return handleTransferCompleted(event)
+   952→    case 'wallet.balance_updated':
+   953→      return handleWalletBalanceUpdated(event)
+   954→    case 'payout.completed':
+   955→    case 'payout.failed':
+   956→      return handlePayoutEvent(event)
+   957→    default:
+   958→      console.warn(
+   959→        `[PaySwap webhook] unhandled event type '${event.type}' (event=${event.id}); ignoring.`,
+   960→      )
+   961→      return
+   962→  }
+   963→}
+   964→
+   965→/**
+   966→ * @deprecated alias for {@link handleEvent}. Kept for back-compat with the
+   967→ * old `PaySwapWebhookHandler.handleWebhookEvent` callers.
+   968→ */
+   969→export const handleWebhookEvent = handleEvent
+   970→
+   971→// ─────────────────────────────────────────────────────────────────────────────
+   972→// Namespace export (for callers that prefer `PaySwapWebhookHandler.foo`)
+   973→// ─────────────────────────────────────────────────────────────────────────────
+   974→
+   975→export const PaySwapWebhookHandler = {
+   976→  verifySignature,
+   977→  parseWebhook,
+   978→  handleEvent,
+   979→  /** @deprecated use `handleEvent`. */
+   980→  handleWebhookEvent,
+   981→  // Expose individual handlers too (for unit testing / admin reprocess).
+   982→  handlePaymentCreated,
+   983→  handlePaymentProcessing,
+   984→  handleDepositCompleted,
+   985→  handleDepositFailed,
+   986→  handleWithdrawalCompleted,
+   987→  handleWithdrawalFailed,
+   988→  handleTransferCompleted,
+   989→  handleWalletBalanceUpdated,
+   990→  handlePayoutEvent,
+   991→}
+   992→

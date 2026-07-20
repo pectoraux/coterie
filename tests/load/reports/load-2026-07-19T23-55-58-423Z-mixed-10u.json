@@ -1,0 +1,195 @@
+{
+  "generatedAt": "2026-07-19T23:55:58.422Z",
+  "scenario": "mixed",
+  "config": {
+    "baseUrl": "http://localhost:3000",
+    "concurrency": 10,
+    "durationSec": 59.771
+  },
+  "summary": {
+    "totalRequests": 81,
+    "successes": 33,
+    "failures": 48,
+    "errorRatePct": 59.26,
+    "throughputPerSec": 1.36,
+    "durationMs": 59771,
+    "completedCycles": 12
+  },
+  "latency": {
+    "p50": 133,
+    "p95": 35825,
+    "p99": 55919,
+    "mean": 6043.38,
+    "min": 11,
+    "max": 55919
+  },
+  "perEndpoint": [
+    {
+      "endpoint": "csrf",
+      "requests": 12,
+      "successes": 12,
+      "failures": 0,
+      "statusBreakdown": {
+        "200": 12
+      },
+      "p50": 2223,
+      "p95": 2248,
+      "p99": 2248,
+      "mean": 1860.25,
+      "throughputPerSec": 0.20076625788425825,
+      "errorRatePct": 0
+    },
+    {
+      "endpoint": "login",
+      "requests": 12,
+      "successes": 0,
+      "failures": 12,
+      "statusBreakdown": {
+        "302": 12
+      },
+      "p50": 35816,
+      "p95": 55919,
+      "p99": 55919,
+      "mean": 35927.333333333336,
+      "throughputPerSec": 0.20076625788425825,
+      "errorRatePct": 100
+    },
+    {
+      "endpoint": "logout",
+      "requests": 12,
+      "successes": 12,
+      "failures": 0,
+      "statusBreakdown": {
+        "200": 12
+      },
+      "p50": 92,
+      "p95": 182,
+      "p99": 182,
+      "mean": 109.5,
+      "throughputPerSec": 0.20076625788425825,
+      "errorRatePct": 0
+    },
+    {
+      "endpoint": "discovery",
+      "requests": 7,
+      "successes": 1,
+      "failures": 6,
+      "statusBreakdown": {
+        "200": 1,
+        "401": 6
+      },
+      "p50": 53,
+      "p95": 556,
+      "p99": 556,
+      "mean": 224.57142857142858,
+      "throughputPerSec": 0.11711365043248398,
+      "errorRatePct": 85.71428571428571
+    },
+    {
+      "endpoint": "profile",
+      "requests": 7,
+      "successes": 0,
+      "failures": 7,
+      "statusBreakdown": {
+        "401": 6,
+        "404": 1
+      },
+      "p50": 80,
+      "p95": 1236,
+      "p99": 1236,
+      "mean": 407,
+      "throughputPerSec": 0.11711365043248398,
+      "errorRatePct": 100
+    },
+    {
+      "endpoint": "wallet",
+      "requests": 7,
+      "successes": 1,
+      "failures": 6,
+      "statusBreakdown": {
+        "200": 1,
+        "401": 6
+      },
+      "p50": 38,
+      "p95": 731,
+      "p99": 731,
+      "mean": 320.85714285714283,
+      "throughputPerSec": 0.11711365043248398,
+      "errorRatePct": 85.71428571428571
+    },
+    {
+      "endpoint": "partnerships",
+      "requests": 7,
+      "successes": 1,
+      "failures": 6,
+      "statusBreakdown": {
+        "200": 1,
+        "401": 6
+      },
+      "p50": 54,
+      "p95": 435,
+      "p99": 435,
+      "mean": 157.28571428571428,
+      "throughputPerSec": 0.11711365043248398,
+      "errorRatePct": 85.71428571428571
+    },
+    {
+      "endpoint": "transactions",
+      "requests": 7,
+      "successes": 1,
+      "failures": 6,
+      "statusBreakdown": {
+        "200": 1,
+        "401": 6
+      },
+      "p50": 29,
+      "p95": 309,
+      "p99": 309,
+      "mean": 105.71428571428571,
+      "throughputPerSec": 0.11711365043248398,
+      "errorRatePct": 85.71428571428571
+    },
+    {
+      "endpoint": "wallet-deposit",
+      "requests": 5,
+      "successes": 0,
+      "failures": 5,
+      "statusBreakdown": {
+        "401": 4,
+        "500": 1
+      },
+      "p50": 52,
+      "p95": 869,
+      "p99": 869,
+      "mean": 207.4,
+      "throughputPerSec": 0.08365260745177427,
+      "errorRatePct": 100
+    },
+    {
+      "endpoint": "plans",
+      "requests": 5,
+      "successes": 5,
+      "failures": 0,
+      "statusBreakdown": {
+        "200": 5
+      },
+      "p50": 5090,
+      "p95": 9995,
+      "p99": 9995,
+      "mean": 5040.8,
+      "throughputPerSec": 0.08365260745177427,
+      "errorRatePct": 0
+    }
+  ],
+  "errors": {
+    "login:302": 12,
+    "discovery:401": 6,
+    "profile:401": 6,
+    "wallet:401": 6,
+    "partnerships:401": 6,
+    "transactions:401": 6,
+    "wallet-deposit:401": 4,
+    "profile:404": 1,
+    "wallet-deposit:500": 1
+  }
+}

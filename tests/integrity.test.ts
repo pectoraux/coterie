@@ -133,7 +133,7 @@ describe('integrity: runAllChecks returns every registered check', () => {
     const names = results.map((r) => r.name)
     const expected = listChecks()
     expect(names.sort()).toEqual(expected.sort())
-    expect(results.length).toBe(10)
+    expect(results.length).toBe(12)
 
     // On a clean DB with no financial history, all checks should pass.
     for (const r of results) {

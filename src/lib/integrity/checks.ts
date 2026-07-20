@@ -62,6 +62,9 @@ const BALANCE_TOLERANCE = 0.01
 /** Outbox events older than this (while still 'pending') are considered stuck. */
 const OUTBOX_STUCK_THRESHOLD_MS = 60 * 60 * 1000 // 1 hour
 
+/** PaymentIntents in `reserved`/`transferring` state older than this are stuck. */
+const STUCK_TX_THRESHOLD_MS = 60 * 60 * 1000 // 1 hour
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Check 1 — WalletBalanceCheck
 // ─────────────────────────────────────────────────────────────────────────────
@@ -80,18 +83,29 @@ const OUTBOX_STUCK_THRESHOLD_MS = 60 * 60 * 1000 // 1 hour
  * balance; this check also verifies that the most recent entry's `balanceAfter`
  * equals `wallet.balance`.
  *
+ * ALSO verifies SYSTEM-WIDE balance conservation (C9):
+ *   sum(Wallet.balance + Wallet.lockedBalance) across all wallets
+ *   == sum(LedgerEntry.credit.amount - LedgerEntry.debit.amount where refType != 'reserve')
+ * This catches a class of bugs where individual wallets reconcile but the
+ * total money supply is wrong (e.g. a transfer that debited the sender but
+ * never credited the recipient).
+ *
  * Severity of a mismatch: **high** — money is unaccounted for.
  */
 class WalletBalanceCheck implements IntegrityCheck {
   readonly name = 'wallet_balance'
   readonly description =
-    'Verifies Wallet.balance + lockedBalance matches the net sum of LedgerEntry rows (excluding reserve memos). Also verifies the most recent LedgerEntry.balanceAfter equals Wallet.balance.'
+    'Verifies Wallet.balance + lockedBalance matches the net sum of LedgerEntry rows (excluding reserve memos). Also verifies the most recent LedgerEntry.balanceAfter equals Wallet.balance, and system-wide balance conservation (sum of all wallet totals == sum of all ledger nets).'
 
   async check(): Promise<IntegrityCheckResult> {
     const issues: IntegrityIssue[] = []
     const wallets = await db.wallet.findMany({
       select: { id: true, userId: true, currency: true, balance: true, lockedBalance: true },
     })
+
+    let systemWalletTotal = 0
+    let systemCreditTotal = 0
+    let systemDebitTotal = 0
 
     for (const wallet of wallets) {
       // Aggregate credits and debits. Reserve debits are memo entries
@@ -109,10 +123,16 @@ class WalletBalanceCheck implements IntegrityCheck {
         _sum: { amount: true },
       })
 
-      const ledgerNet =
-        (credits._sum.amount ?? 0) - (realDebits._sum.amount ?? 0)
+      const creditSum = credits._sum.amount ?? 0
+      const debitSum = realDebits._sum.amount ?? 0
+      const ledgerNet = creditSum - debitSum
       const walletTotal = wallet.balance + wallet.lockedBalance
       const diff = Math.round((ledgerNet - walletTotal) * 1e8) / 1e8
+
+      // Accumulate system-wide totals.
+      systemWalletTotal += walletTotal
+      systemCreditTotal += creditSum
+      systemDebitTotal += debitSum
 
       if (Math.abs(diff) > BALANCE_TOLERANCE) {
         issues.push({
@@ -150,12 +170,34 @@ class WalletBalanceCheck implements IntegrityCheck {
       }
     }
 
+    // System-wide balance conservation (C9):
+    //   sum(wallet.balance + wallet.lockedBalance) == sum(credits) - sum(realDebits)
+    const systemLedgerNet = systemCreditTotal - systemDebitTotal
+    const systemDiff = Math.round((systemLedgerNet - systemWalletTotal) * 1e8) / 1e8
+    if (wallets.length > 0 && Math.abs(systemDiff) > BALANCE_TOLERANCE) {
+      issues.push({
+        type: 'system_balance_mismatch',
+        entityId: 'system',
+        details:
+          `System-wide balance conservation violated: ` +
+          `sum(wallet.balance + wallet.lockedBalance)=${systemWalletTotal} ` +
+          `but sum(ledger credits - real debits)=${systemLedgerNet} ` +
+          `(credits=${systemCreditTotal}, realDebits=${systemDebitTotal}), ` +
+          `difference=${systemDiff}. This indicates money was created or destroyed ` +
+          `without a corresponding ledger entry (e.g. a transfer that debited the ` +
+          `sender but never credited the recipient).`,
+        severity: 'high',
+      })
+    }
+
     return {
       name: this.name,
       passed: issues.length === 0,
       issues,
       checkedAt: new Date(),
-      summary: `${wallets.length} wallet(s) checked, ${issues.length} issue(s) found.`,
+      summary:
+        `${wallets.length} wallet(s) checked, ${issues.length} issue(s) found. ` +
+        `System total: wallets=${systemWalletTotal}, ledger net=${systemLedgerNet}.`,
     }
   }
 }
@@ -714,6 +756,145 @@ class SessionGhostCheck implements IntegrityCheck {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Check 11 — NegativeBalanceCheck (C9)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Finds any `Wallet` whose `balance` or `lockedBalance` is negative.
+ *
+ * A negative balance is IMPOSSIBLE under normal operation — the
+ * wallet-service throws `InsufficientFundsError` before every debit,
+ * and the database constraint `balance >= 0` is enforced at the
+ * application layer. A negative balance indicates either:
+ *   - A race condition in the wallet-service (concurrent debits).
+ *   - A direct DB intervention (manual SQL UPDATE).
+ *   - A bug in a webhook handler that debited twice.
+ *
+ * Severity: **high** — money is being created out of thin air (the user
+ * can spend money they don't have).
+ */
+class NegativeBalanceCheck implements IntegrityCheck {
+  readonly name = 'negative_balance'
+  readonly description =
+    'Finds Wallets with balance < 0 or lockedBalance < 0 (impossible under normal operation — indicates a race, manual DB intervention, or double-debit bug).'
+
+  async check(): Promise<IntegrityCheckResult> {
+    const issues: IntegrityIssue[] = []
+
+    const negative = await db.wallet.findMany({
+      where: {
+        OR: [{ balance: { lt: 0 } }, { lockedBalance: { lt: 0 } }],
+      },
+      select: {
+        id: true,
+        userId: true,
+        currency: true,
+        balance: true,
+        lockedBalance: true,
+      },
+    })
+
+    for (const w of negative) {
+      const negatives: string[] = []
+      if (w.balance < 0) negatives.push(`balance=${w.balance}`)
+      if (w.lockedBalance < 0) negatives.push(`lockedBalance=${w.lockedBalance}`)
+      issues.push({
+        type: 'negative_balance',
+        entityId: w.id,
+        details:
+          `Wallet ${w.id} (user ${w.userId}, ${w.currency}) has a negative ` +
+          `${negatives.join(', ')}. This is impossible under normal operation — ` +
+          `the wallet-service throws InsufficientFundsError before every debit. ` +
+          `Likely causes: a race condition, a manual DB intervention, or a ` +
+          `double-debit bug in a webhook handler.`,
+        severity: 'high',
+      })
+    }
+
+    return {
+      name: this.name,
+      passed: issues.length === 0,
+      issues,
+      checkedAt: new Date(),
+      summary: `${negative.length} wallet(s) with negative balance found.`,
+    }
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Check 12 — StuckTransactionCheck (C9)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Finds `PaymentIntent` rows in `reserved` or `transferring` state for
+ * more than 1 hour.
+ *
+ * A stuck intent means the payment flow stalled mid-execution:
+ *   - `reserved` — funds were reserved but the provider call never
+ *     completed (or its webhook never arrived).
+ *   - `transferring` — the provider acknowledged the intent but the
+ *     confirmation webhook never arrived.
+ *
+ * Both states hold user funds (either in `lockedBalance` or in-flight
+ * at the provider). The `recoverStuckTransactions()` function in
+ * `src/lib/payments/recovery.ts` polls the provider + resolves them.
+ *
+ * Severity: **medium** — funds are tied up but not lost (recovery is
+ * always possible via reconciliation).
+ */
+class StuckTransactionCheck implements IntegrityCheck {
+  readonly name = 'stuck_transaction'
+  readonly description =
+    'Finds PaymentIntents in reserved/transferring state for more than 1 hour (stuck mid-flow — funds are tied up).'
+
+  async check(): Promise<IntegrityCheckResult> {
+    const issues: IntegrityIssue[] = []
+    const cutoff = new Date(Date.now() - STUCK_TX_THRESHOLD_MS)
+
+    const stuck = await db.paymentIntent.findMany({
+      where: {
+        status: { in: ['reserved', 'transferring'] },
+        updatedAt: { lt: cutoff },
+      },
+      select: {
+        id: true,
+        userId: true,
+        intentType: true,
+        status: true,
+        amount: true,
+        currency: true,
+        updatedAt: true,
+        providerTransactionId: true,
+      },
+    })
+
+    for (const i of stuck) {
+      const ageMs = Date.now() - i.updatedAt.getTime()
+      const ageMin = Math.round(ageMs / 1000 / 60)
+      issues.push({
+        type: 'stuck_payment_intent',
+        entityId: i.id,
+        details:
+          `PaymentIntent ${i.id} (user ${i.userId}, type=${i.intentType}, ` +
+          `amount=${i.amount} ${i.currency}) has been in status='${i.status}' ` +
+          `for ${ageMin} min (updated at ${i.updatedAt.toISOString()}). ` +
+          `Funds are tied up — run recoverStuckTransactions() to poll the ` +
+          `provider and resolve.`,
+        severity: 'medium',
+      })
+    }
+
+    return {
+      name: this.name,
+      passed: issues.length === 0,
+      issues,
+      checkedAt: new Date(),
+      summary: `${stuck.length} stuck payment intent(s) found.`,
+    }
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Registry
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -728,6 +909,8 @@ const checks: IntegrityCheck[] = [
   new IncompleteMeetingCheck(),
   new OutboxStuckCheck(),
   new SessionGhostCheck(),
+  new NegativeBalanceCheck(),
+  new StuckTransactionCheck(),
 ]
 
 /** Map of check name → check instance (for `runCheck`). */
