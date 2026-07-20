@@ -90,7 +90,7 @@ export async function setupOpenTelemetry(): Promise<boolean> {
     // peer dependencies. The OTel SDK packages are only needed when tracing is
     // actually configured (OTEL_EXPORTER_* env vars set). If they're not
     // installed, the catch block logs a warning and tracing is disabled.
-    const dynImport = (name: string) => import(/* @vite-ignore */ name as string)
+    const dynImport = (name: string) => (new Function('m', 'return import(m)'))(name)
     const [{ NodeSDK }, { OTLPTraceExporter }, sdkTraceBase, autoInstr, semConv, resourcesMod] =
       await Promise.all([
         dynImport('@opentelemetry/sdk-node'),
@@ -140,7 +140,8 @@ export async function setupOpenTelemetry(): Promise<boolean> {
       // it's only installed when the deployment actually targets a Jaeger
       // collector that speaks the legacy Thrift-over-HTTP protocol).
       const jaegerModule = '@opentelemetry' + '/exporter-jaeger'
-      const mod = await import(/* @vite-ignore */ jaegerModule)
+      // Use eval to truly prevent Turbopack from resolving this optional dep
+      const mod = await (new Function('m', 'return import(m)'))(jaegerModule)
       const JaegerExporter = (mod as { JaegerExporter: new (opts: { endpoint: string }) => unknown }).JaegerExporter
       traceExporter = new JaegerExporter({ endpoint: jaegerUrl })
     } else if (isDev) {

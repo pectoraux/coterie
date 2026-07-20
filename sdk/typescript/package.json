@@ -1,0 +1,12 @@
+{
+  "name": "@coterie/sdk",
+  "version": "1.0.0",
+  "description": "Official Coterie Platform SDK for TypeScript/JavaScript",
+  "main": "index.ts",
+  "types": "index.ts",
+  "scripts": {
+    "build": "tsc index.ts --outDir dist --declaration"
+  },
+  "keywords": ["coterie", "payments", "wallet", "payswap", "ghana"],
+  "license": "MIT"
+}

@@ -1410,6 +1410,104 @@ model TenantBilling {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// GHANA PAYMENT PROVIDERS — saved payment methods for Ghanaian users.
+//
+// Coterie's Ghana launch supports four payment rails:
+//   • CARD          — Visa / Mastercard / Verve (tokenised via PaySwap).
+//   • BANK_TRANSFER — Ecobank, GCB, Absa, Stanbic, etc.
+//   • MOBILE_MONEY  — MTN MoMo, Vodafone/Telecel Cash, AirtelTigo Money, Hubtel.
+//   • PAYSWAP_WALLET — the user's in-app twin-token wallet (default).
+//
+// Each user has ONE `UserPaymentProfile` (1:1 with User) that groups their
+// saved payment methods. The profile holds the `defaultMethod` preference;
+// individual accounts (mobile money, bank, card) carry their own
+// `isDefault` flag for per-rail defaults.
+//
+// `PaymentMethodPreference` is a denormalised preference row for fast reads
+// by the deposit / withdrawal flow (preferred deposit method, preferred
+// withdrawal method, preferred mobile money provider). It's the source of
+// truth for the UI's "default" chip; the per-account `isDefault` flags are
+// the source of truth for which specific account to charge.
+//
+// Phone numbers are stored in E.164 (+233…) format. Ghana phone validation
+// + provider auto-detection lives in `src/lib/payments/ghana.ts`. NEVER
+// store raw card numbers — only PaySwap-issued tokens (`SavedCard.token`).
+// ─────────────────────────────────────────────────────────────────────────────
+
+model UserPaymentProfile {
+  id              String   @id @default(cuid())
+  userId          String
+  defaultMethod   String   @default("PAYSWAP_WALLET")  // CARD | BANK_TRANSFER | MOBILE_MONEY | PAYSWAP_WALLET
+  mobileMoneyAccounts MobileMoneyAccount[]
+  bankAccounts    BankAccount[]
+  cards           SavedCard[]
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@unique([userId])
+}
+
+model MobileMoneyAccount {
+  id              String   @id @default(cuid())
+  profileId       String
+  profile         UserPaymentProfile @relation(fields: [profileId], references: [id], onDelete: Cascade)
+  userId          String
+  provider        String   // MTN | VODAFONE | AIRTELTIGO | HUBTEL
+  phoneNumber     String   // +233...
+  accountName     String?
+  verified        Boolean  @default(false)
+  verifiedAt      DateTime?
+  isDefault       Boolean  @default(false)
+  createdAt       DateTime @default(now())
+
+  @@unique([userId, provider, phoneNumber])
+  @@index([userId])
+}
+
+model BankAccount {
+  id              String   @id @default(cuid())
+  profileId       String
+  profile         UserPaymentProfile @relation(fields: [profileId], references: [id], onDelete: Cascade)
+  userId          String
+  bankName        String   // ECOBANK | GCB | ABSA | etc.
+  accountNumber   String
+  accountName     String
+  branchCode      String?
+  verified        Boolean  @default(false)
+  isDefault       Boolean  @default(false)
+  createdAt       DateTime @default(now())
+
+  @@unique([userId, accountNumber])
+  @@index([userId])
+}
+
+model SavedCard {
+  id              String   @id @default(cuid())
+  profileId       String
+  profile         UserPaymentProfile @relation(fields: [profileId], references: [id], onDelete: Cascade)
+  userId          String
+  cardType        String   // VISA | MASTERCARD | VERVE
+  last4           String
+  expiryMonth     String
+  expiryYear      String
+  token           String   // PaySwap card token (never store raw card number)
+  isDefault       Boolean  @default(false)
+  createdAt       DateTime @default(now())
+
+  @@index([userId])
+}
+
+model PaymentMethodPreference {
+  id              String   @id @default(cuid())
+  userId          String   @unique
+  preferredDepositMethod   String  @default("MOBILE_MONEY")
+  preferredWithdrawalMethod String @default("MOBILE_MONEY")
+  preferredMobileMoneyProvider String @default("MTN")
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // IDENTITY & TRUST LAYER (L4)
 //
 // NOTE: A separate `VerificationProvider` model already exists for the
@@ -1675,8 +1773,13 @@ model RevenueEvent {
 
 // ─────────────────────────────────────────────────────────────────────────────────────
 // API MARKETPLACE (L7) — developer registration, API keys, webhook endpoints, usage
-// metrics. The pre-existing `ApiKey` model has been EXTENDED with a `developerId`
-// relation so it can serve the developer portal.
+// metrics.
+//
+// NOTE: The pre-existing top-level `ApiKey` model (defined further up in this
+// file, originally used for ad-hoc admin/operator keys) has been EXTENDED with
+// a `developerId` relation + `developer` back-relation so it can serve the
+// developer portal. The `Developer` model owns the relation; the relation
+// field on `ApiKey` is named `developer`.
 // ─────────────────────────────────────────────────────────────────────────────────────
 
 model Developer {
@@ -1724,4 +1827,424 @@ model UsageMetric {
 
   @@index([developerId, createdAt])
   @@index([apiKeyId, createdAt])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────
+// BILLING & SUBSCRIPTION (E1) — usage records, invoices, coupons, trials, dunning.
+//
+// `UsageRecord` tracks metered feature usage per user per month
+// (api_calls, ai_agents, storage, partners, verifications) — used for
+// overage billing + plan-limit enforcement. `Invoice` + `InvoiceLine`
+// capture the formal billing statement for each billing period. `Coupon`
+// is the discount redemption entity (percentage or fixed amount).
+// `TrialPeriod` records a free-trial window for a user → plan pair.
+// `DunningAttempt` records each retry attempt for a past-due invoice.
+// ─────────────────────────────────────────────────────────────────────────────────────
+
+model UsageRecord {
+  id          String   @id @default(cuid())
+  userId      String
+  feature     String   // api_calls | ai_agents | storage | partners | verifications
+  quantity    Int
+  period      String   // YYYY-MM
+  createdAt   DateTime @default(now())
+
+  @@unique([userId, feature, period])
+  @@index([userId, period])
+}
+
+model Invoice {
+  id              String   @id @default(cuid())
+  userId          String
+  subscriptionId  String?
+  number          String   @unique
+  status          String   @default("draft") // draft | sent | paid | void | uncollectible
+  periodStart     DateTime
+  periodEnd       DateTime
+  subtotal        Float
+  tax             Float    @default(0)
+  total           Float
+  currency        String   @default("tUSD")
+  dueDate         DateTime
+  paidAt          DateTime?
+  lines           InvoiceLine[]
+  createdAt       DateTime @default(now())
+
+  @@index([userId, status])
+}
+
+model InvoiceLine {
+  id          String   @id @default(cuid())
+  invoiceId   String
+  invoice     Invoice  @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  description String
+  quantity    Int
+  unitPrice   Float
+  amount      Float
+  createdAt   DateTime @default(now())
+
+  @@index([invoiceId])
+}
+
+model Coupon {
+  id          String   @id @default(cuid())
+  code        String   @unique
+  type        String   // percentage | fixed
+  value       Float
+  currency    String   @default("tUSD")
+  maxRedemptions Int?
+  redeemedCount Int    @default(0)
+  validFrom   DateTime
+  validUntil  DateTime?
+  active      Boolean  @default(true)
+  createdAt   DateTime @default(now())
+
+  @@index([code])
+}
+
+model TrialPeriod {
+  id          String   @id @default(cuid())
+  userId      String   @unique
+  planId      String
+  startedAt   DateTime @default(now())
+  endsAt      DateTime
+  convertedAt DateTime?
+  createdAt   DateTime @default(now())
+}
+
+model DunningAttempt {
+  id          String   @id @default(cuid())
+  invoiceId   String
+  attempt     Int
+  scheduledAt DateTime
+  sentAt      DateTime?
+  status      String   @default("pending") // pending | sent | failed | recovered
+  createdAt   DateTime @default(now())
+
+  @@index([invoiceId])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────
+// WHITE-LABEL PLATFORM (E2) — per-tenant branding, custom domains,
+// feature toggles.
+//
+// `WhiteLabelConfig` holds the branding + domain + email customization
+// for a tenant (one row per tenant, identified by `tenantId`). When a
+// request arrives via a custom domain, the middleware resolves the
+// tenant and overlays the config onto the response (logo, colors,
+// font, etc.). `FeatureToggle` is a per-tenant boolean flag with an
+// optional JSON `config` blob — independent from the global
+// `FeatureFlag` rollout system (which is platform-wide).
+// ─────────────────────────────────────────────────────────────────────────────────────
+
+model WhiteLabelConfig {
+  id              String   @id @default(cuid())
+  tenantId        String   @unique
+  brandName       String
+  logoUrl         String?
+  faviconUrl      String?
+  primaryColor    String   @default("#0f6f5c")
+  accentColor     String   @default("#d4af37")
+  fontFamily      String?  // e.g. "Inter"
+  customDomain    String?  @unique
+  sslCertArn      String?  // for ACM/Cloudflare
+  emailFromName   String?
+  emailFromAddress String?
+  emailTemplate   String?  // custom email template HTML
+  legalTermsUrl   String?
+  legalPrivacyUrl String?
+  customCss       String?
+  active          Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@index([tenantId])
+}
+
+model FeatureToggle {
+  id          String   @id @default(cuid())
+  tenantId    String
+  featureKey  String   // e.g. "marketplace", "ai_agents", "white_label"
+  enabled     Boolean  @default(false)
+  config      String?  // JSON
+  createdAt   DateTime @default(now())
+
+  @@unique([tenantId, featureKey])
+  @@index([tenantId])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────
+// WORKFLOW DESIGNER (E3) — multi-step approval / automation flows.
+//
+// `Workflow` is the blueprint: a named, versioned, JSON definition
+// (`{ steps: [...] }`) attached to a trigger (e.g. `merchant_onboarding`,
+// `kyc`, `refund_approval`). `WorkflowInstance` is one running
+// execution of a workflow for a specific entity (user / merchant /
+// payment / application). `WorkflowStepLog` records every step
+// decision (auto / human / ai approve, branch, timer, notify) with
+// the actor + metadata.
+// ─────────────────────────────────────────────────────────────────────────────────────
+
+model Workflow {
+  id          String   @id @default(cuid())
+  tenantId    String?
+  name        String
+  description String?
+  trigger     String   // merchant_onboarding | kyc | refund_approval | settlement_approval | user_verification | risk_escalation | support_escalation | identity_review
+  definition  String   // JSON: { steps: [...] }
+  version     Int      @default(1)
+  active      Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  instances   WorkflowInstance[]
+
+  @@index([trigger, active])
+}
+
+model WorkflowInstance {
+  id          String   @id @default(cuid())
+  workflowId  String
+  workflow    Workflow @relation(fields: [workflowId], references: [id])
+  entityType  String   // user | merchant | payment | application
+  entityId    String
+  status      String   @default("pending") // pending | in_progress | approved | rejected | cancelled | escalated
+  currentStep Int      @default(0)
+  context     String?  // JSON
+  slaDeadline DateTime?
+  completedAt DateTime?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  steps       WorkflowStepLog[]
+
+  @@index([entityType, entityId, status])
+  @@index([status, slaDeadline])
+}
+
+model WorkflowStepLog {
+  id              String   @id @default(cuid())
+  instanceId      String
+  instance        WorkflowInstance @relation(fields: [instanceId], references: [id], onDelete: Cascade)
+  stepIndex       Int
+  stepName        String
+  action          String   // auto_approve | human_approve | ai_approve | branch | timer | notify
+  actorType       String?  // human | ai | system
+  actorId         String?
+  decision        String?  // approved | rejected | escalated | skipped
+  comment         String?
+  metadata        String?  // JSON
+  executedAt      DateTime @default(now())
+
+  @@index([instanceId])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────
+// AUTOMATION ENGINE (E4) — rules, executions, per-action results.
+//
+// `AutomationRule` is the user-defined blueprint: a trigger (matching a
+// domain event), an optional conditions JSON filter, and a list of
+// actions to perform. `AutomationExecution` is one firing of a rule
+// (queued by `triggerEvent`), and `AutomationAction` records the
+// outcome of each individual action with retry counters.
+//
+// `AdminTask` is the recipient of the `create_task` action — a simple
+// follow-up task assigned to an admin / support user.
+// ─────────────────────────────────────────────────────────────────────────────────────
+
+model AutomationRule {
+  id          String   @id @default(cuid())
+  tenantId    String?
+  name        String
+  description String?
+  trigger     String   // payment.succeeded | payment.failed | user.registered | kyc.completed | withdrawal.requested | meeting.verified | rating.submitted | lottery.completed
+  conditions  String?  // JSON array of {field, operator, value}
+  actions     String   // JSON array of {type, config}
+  enabled     Boolean  @default(true)
+  version     Int      @default(1)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  executions  AutomationExecution[]
+
+  @@index([trigger, enabled])
+}
+
+model AutomationExecution {
+  id           String   @id @default(cuid())
+  ruleId       String
+  rule         AutomationRule @relation(fields: [ruleId], references: [id], onDelete: Cascade)
+  triggerEvent String?  // event type that triggered
+  entityType   String?
+  entityId     String?
+  status       String   @default("pending") // pending | running | completed | failed | skipped
+  result       String?  // JSON
+  error        String?
+  startedAt    DateTime?
+  completedAt  DateTime?
+  createdAt    DateTime @default(now())
+  actions      AutomationAction[]
+
+  @@index([ruleId, createdAt])
+  @@index([status, createdAt])
+}
+
+model AutomationAction {
+  id          String   @id @default(cuid())
+  executionId String
+  execution   AutomationExecution @relation(fields: [executionId], references: [id], onDelete: Cascade)
+  type        String   // send_email | send_sms | call_webhook | update_crm | notify_slack | create_accounting_record | update_analytics | create_task
+  config      String   // JSON
+  status      String   @default("pending") // pending | success | failed | retried
+  result      String?
+  attempts    Int      @default(0)
+  executedAt  DateTime?
+  createdAt   DateTime @default(now())
+
+  @@index([executionId])
+}
+
+model AdminTask {
+  id          String   @id @default(cuid())
+  assigneeId  String?
+  title       String
+  description String?
+  status      String   @default("open") // open | in_progress | done | cancelled
+  priority    String   @default("normal") // low | normal | high | urgent
+  source      String   @default("manual") // manual | automation | workflow
+  dueDate     DateTime?
+  completedAt DateTime?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([assigneeId, status])
+  @@index([status, createdAt])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────
+// INTEGRATION HUB (E5) — third-party connector configuration per tenant.
+//
+// `Integration` stores the connector name, category, and JSON-encoded
+// config (encrypted credentials). Connectors themselves live in
+// `src/lib/integrations/connectors/` and implement `IntegrationConnector`.
+// ─────────────────────────────────────────────────────────────────────────────────────
+
+model Integration {
+  id            String   @id @default(cuid())
+  tenantId      String?
+  connectorName String
+  category      String
+  config        String   // JSON (encrypted credentials)
+  status        String   @default("pending") // pending | connected | error | disconnected
+  lastSyncedAt  DateTime?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([tenantId, category])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────
+// ENTERPRISE IDENTITY (E6) — SSO, SCIM provisioning, device compliance.
+//
+// `SSOConnection` holds a per-tenant SAML or OIDC configuration. The
+// `/api/auth/saml/[tenant]` and `/api/auth/oidc/[tenant]` routes look
+// up the row, build the redirect URL (or SAML AuthnRequest), and on
+// callback map attributes onto a Coterie user (JIT-provisioned via
+// `provisionUser`).
+//
+// `SCIMProvisioning` enables the SCIM 2.0 endpoints under
+// `/api/scim/v2/Users/*` so enterprises can push/pull users from their
+// IdP. `DeviceCompliance` records the per-user-per-device posture
+// (OS version, encryption, jailbreak, screen lock) checked on each
+// sign-in.
+// ─────────────────────────────────────────────────────────────────────────────────────
+
+model SSOConnection {
+  id              String   @id @default(cuid())
+  tenantId        String
+  provider        String   // saml | oidc
+  name            String
+  entityId        String?  // SAML entity ID
+  ssoUrl          String   // SAML SSO URL or OIDC issuer
+  certificate     String?  // SAML x509 cert
+  clientId        String?  // OIDC client ID
+  clientSecret    String?  // OIDC client secret (encrypted)
+  metadataUrl     String?  // SAML metadata URL
+  attributeMapping String? // JSON: { email: "...", name: "...", role: "..." }
+  active          Boolean  @default(true)
+  createdAt       DateTime @default(now())
+
+  @@index([tenantId])
+}
+
+model SCIMProvisioning {
+  id           String   @id @default(cuid())
+  tenantId     String
+  scimEndpoint String
+  bearerToken  String   // hashed
+  active       Boolean  @default(true)
+  createdAt    DateTime @default(now())
+
+  @@index([tenantId])
+}
+
+model DeviceCompliance {
+  id          String   @id @default(cuid())
+  userId      String
+  deviceId    String
+  compliant   Boolean  @default(false)
+  checks      String   // JSON: { os_version: true, encryption: true, ... }
+  lastChecked DateTime @default(now())
+  createdAt   DateTime @default(now())
+
+  @@unique([userId, deviceId])
+  @@index([userId])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// DATA WAREHOUSE & BI (E7)
+// ─────────────────────────────────────────────────────────────────────────────
+model DailySnapshot {
+  id          String   @id @default(cuid())
+  date        DateTime @unique
+  metrics     String   // JSON: { users, registrations, revenue, deposits, withdrawals, partnerships, meetings }
+  createdAt   DateTime @default(now())
+}
+
+model MaterializedAggregate {
+  id          String   @id @default(cuid())
+  name        String   @unique
+  data        String   // JSON array
+  computedAt  DateTime @default(now())
+  @@index([name])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// MARKETPLACE (E9)
+// ─────────────────────────────────────────────────────────────────────────────
+model Plugin {
+  id          String   @id @default(cuid())
+  developerId String
+  name        String   @unique
+  displayName String
+  description String?
+  category    String   // plugin | theme | widget | ai_agent | workflow_template | report | integration
+  version     String
+  manifest    String   // JSON: { permissions, entry, config_schema }
+  status      String   @default("pending") // pending | approved | rejected | suspended
+  downloads   Int      @default(0)
+  rating      Float    @default(0)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  @@index([category, status])
+  @@index([developerId])
+}
+
+model PluginInstallation {
+  id          String   @id @default(cuid())
+  pluginId    String
+  tenantId    String?
+  userId      String?
+  config      String?  // JSON
+  active      Boolean  @default(true)
+  installedAt DateTime @default(now())
+  @@index([pluginId])
+  @@index([tenantId])
 }
