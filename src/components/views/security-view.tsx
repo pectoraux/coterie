@@ -89,7 +89,7 @@ const EVENT_LABELS: Record<string, string> = {
 
 export function SecurityView() {
   const { refreshKey, bumpRefresh } = useApp()
-  const { signOutEverywhere } = useSignout()
+  const { signOutCurrent, signOutEverywhere } = useSignout()
   const [sessions, setSessions] = useState<SessionRow[] | null>(null)
   const [devices, setDevices] = useState<DeviceRow[] | null>(null)
   const [history, setHistory] = useState<LoginHistoryRow[] | null>(null)
@@ -166,6 +166,25 @@ export function SecurityView() {
         subtitle="Active sessions, trusted devices, login history & security events"
       />
       <div className="max-w-3xl mx-auto px-4 md:px-6 lg:px-8 py-5 space-y-5">
+        {/* Sign out current device */}
+        <Card className="p-5">
+          <div className="flex items-start gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-muted">
+              <LogOut className="h-5 w-5 text-muted-foreground" />
+            </div>
+            <div className="flex-1 min-w-0">
+              <h3 className="font-semibold text-sm">Sign out</h3>
+              <p className="text-[11px] text-muted-foreground mt-0.5 leading-relaxed">
+                Signs you out of this device only. Your other sessions remain active.
+              </p>
+            </div>
+            <Button variant="outline" size="sm" onClick={() => signOutCurrent()}>
+              <LogOut className="h-4 w-4" />
+              Sign out
+            </Button>
+          </div>
+        </Card>
+
         {/* Danger zone: sign out everywhere */}
         <Card className="p-5 border-rose-500/30 bg-rose-500/5">
           <div className="flex items-start gap-3">

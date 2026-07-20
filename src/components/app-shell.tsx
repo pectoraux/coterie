@@ -3,6 +3,7 @@
 import {
   Compass, Handshake, Wallet, Radar, BadgeCheck, Star,
   RefreshCw, Ticket, MessageCircle, Settings, Sparkles, ShieldCheck, ShieldAlert,
+  LogOut, ChevronUp, User,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useApp, type ViewId } from '@/lib/store'
@@ -11,6 +12,15 @@ import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
 import { useTheme } from 'next-themes'
 import { Moon, Sun } from 'lucide-react'
 import type { Role } from '@prisma/client'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
+import { useSignout } from '@/components/auth/use-signout'
 
 interface NavItem {
   id: ViewId
@@ -76,6 +86,7 @@ export interface AppShellUser {
 
 export function AppShell({ children, me }: { children: React.ReactNode; me: AppShellUser | null }) {
   const { view, setView } = useApp()
+  const { signOutCurrent } = useSignout()
 
   // Filter NAV: admin items only render if the current user has a matching role.
   const visibleNav = NAV.filter((n) => {
@@ -135,22 +146,48 @@ export function AppShell({ children, me }: { children: React.ReactNode; me: AppS
         </nav>
 
         <div className="border-t border-sidebar-border p-3">
-          <button
-            onClick={() => setView('settings')}
-            aria-label={`Open account settings for ${me?.name || 'current user'}`}
-            className="w-full flex items-center gap-3 rounded-lg px-2 py-2 hover:bg-sidebar-accent transition-colors min-h-[44px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          >
-            <Avatar className="h-9 w-9 border border-sidebar-border">
-              <AvatarImage src={me?.avatarUrl || undefined} alt={me?.name ? `${me.name} profile photo` : 'User avatar'} />
-              <AvatarFallback className="bg-sidebar-accent text-sidebar-foreground text-xs">
-                {me?.name?.split(' ').map((n) => n[0]).join('')}
-              </AvatarFallback>
-            </Avatar>
-            <div className="min-w-0 flex-1 text-left leading-tight">
-              <div className="truncate text-sm font-medium text-sidebar-foreground">{me?.name || '—'}</div>
-              <div className="truncate text-xs text-sidebar-foreground/50">@{me?.handle}</div>
-            </div>
-          </button>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <button
+                aria-label={`Open account menu for ${me?.name || 'current user'}`}
+                className="w-full flex items-center gap-3 rounded-lg px-2 py-2 hover:bg-sidebar-accent transition-colors min-h-[44px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <Avatar className="h-9 w-9 border border-sidebar-border">
+                  <AvatarImage src={me?.avatarUrl || undefined} alt={me?.name ? `${me.name} profile photo` : 'User avatar'} />
+                  <AvatarFallback className="bg-sidebar-accent text-sidebar-foreground text-xs">
+                    {me?.name?.split(' ').map((n) => n[0]).join('')}
+                  </AvatarFallback>
+                </Avatar>
+                <div className="min-w-0 flex-1 text-left leading-tight">
+                  <div className="truncate text-sm font-medium text-sidebar-foreground">{me?.name || '—'}</div>
+                  <div className="truncate text-xs text-sidebar-foreground/50">@{me?.handle}</div>
+                </div>
+                <ChevronUp className="h-4 w-4 text-sidebar-foreground/50 shrink-0" />
+              </button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent side="top" align="start" className="w-56 mb-2">
+              <DropdownMenuLabel className="font-normal">
+                <div className="flex flex-col space-y-1">
+                  <p className="text-sm font-medium leading-none">{me?.name || 'User'}</p>
+                  <p className="text-xs leading-none text-muted-foreground">@{me?.handle}</p>
+                </div>
+              </DropdownMenuLabel>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem onClick={() => setView('settings')} className="cursor-pointer">
+                <Settings className="mr-2 h-4 w-4" />
+                <span>Settings</span>
+              </DropdownMenuItem>
+              <DropdownMenuItem onClick={() => setView('security')} className="cursor-pointer">
+                <ShieldAlert className="mr-2 h-4 w-4" />
+                <span>Security</span>
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem onClick={() => signOutCurrent()} className="cursor-pointer text-rose-600 dark:text-rose-400 focus:text-rose-600 dark:focus:text-rose-400">
+                <LogOut className="mr-2 h-4 w-4" />
+                <span>Sign out</span>
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
         </div>
       </aside>
 
@@ -174,7 +211,7 @@ export function AppShell({ children, me }: { children: React.ReactNode; me: AppS
           className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-sidebar/95 backdrop-blur border-t border-sidebar-border pb-[env(safe-area-inset-bottom)]"
           aria-label="Mobile navigation"
         >
-          <div className="grid grid-cols-5 gap-0.5 px-1 py-1">
+          <div className="grid grid-cols-6 gap-0.5 px-1 py-1">
             {visibleNav.filter((n) => ['discover', 'partnerships', 'wallet', 'meetings', 'chat'].includes(n.id)).map((item) => {
               const active = view === item.id
               return (
@@ -193,6 +230,45 @@ export function AppShell({ children, me }: { children: React.ReactNode; me: AppS
                 </button>
               )
             })}
+            {/* More menu (mobile) — access settings, security, sign out */}
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <button
+                  aria-label="More options"
+                  className="flex flex-col items-center justify-center gap-0.5 min-h-[48px] rounded-lg text-[10px] font-medium text-sidebar-foreground/60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-sidebar"
+                >
+                  <Avatar className="h-5 w-5">
+                    <AvatarImage src={me?.avatarUrl || undefined} alt={me?.name} />
+                    <AvatarFallback className="text-[8px] bg-sidebar-accent text-sidebar-foreground">
+                      {me?.name?.split(' ').map((n) => n[0]).join('')}
+                    </AvatarFallback>
+                  </Avatar>
+                  More
+                </button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="w-56">
+                <DropdownMenuLabel className="font-normal">
+                  <div className="flex flex-col space-y-1">
+                    <p className="text-sm font-medium leading-none">{me?.name || 'User'}</p>
+                    <p className="text-xs leading-none text-muted-foreground">@{me?.handle}</p>
+                  </div>
+                </DropdownMenuLabel>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem onClick={() => setView('settings')} className="cursor-pointer">
+                  <Settings className="mr-2 h-4 w-4" />
+                  <span>Settings</span>
+                </DropdownMenuItem>
+                <DropdownMenuItem onClick={() => setView('security')} className="cursor-pointer">
+                  <ShieldAlert className="mr-2 h-4 w-4" />
+                  <span>Security</span>
+                </DropdownMenuItem>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem onClick={() => signOutCurrent()} className="cursor-pointer text-rose-600 dark:text-rose-400 focus:text-rose-600 dark:focus:text-rose-400">
+                  <LogOut className="mr-2 h-4 w-4" />
+                  <span>Sign out</span>
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
           </div>
         </nav>
       </div>
