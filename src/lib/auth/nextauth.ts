@@ -411,7 +411,7 @@ export const authOptions: NextAuthOptions = {
   session: { strategy: 'jwt', maxAge: DEFAULT_MAX_AGE },
   jwt: { secret: JWT_SECRET },
   providers,
-  pages: { signIn: '/auth/signin' },
+  pages: { signIn: '/auth/signin', error: '/auth/signin' },
   // Explicit cookie config so sessions work in both dev (http) and prod (https):
   //   - In production we set the `__Secure-` prefix, `secure: true`, `sameSite: 'lax'`.
   //   - In dev we use the plain name, `secure: false`, so the cookie is sent over http.

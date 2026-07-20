@@ -186,7 +186,7 @@ export function SignInForm({ devMode }: Props) {
   )
 
   const submit = useCallback(
-    async (e: React.FormEvent) => {
+    (e: React.FormEvent) => {
       e.preventDefault()
       if (!csrfToken) {
         setError('Security token not loaded yet. Please try again.')
@@ -195,64 +195,24 @@ export function SignInForm({ devMode }: Props) {
       setError(null)
       setBusy(true)
 
-      // ── MFA pre-flight: detect whether this account requires MFA. ──────
-      // We do this BEFORE the native form POST so we can intercept and
-      // show the TOTP input. If MFA is not required, we fall through to
-      // the normal form POST (which is what the demo accounts rely on).
-      if (mfaToken) {
-        // Already solved the challenge — submit with the token.
-        if (formRef.current) {
-          formRef.current.action = '/api/auth/callback/credentials'
-          formRef.current.method = 'POST'
-          formRef.current.submit()
+      // If we have an MFA token (user already solved the challenge),
+      // include it in the form POST.
+      // Otherwise, just submit the form directly — the NextAuth authorize
+      // function handles MFA detection internally. If MFA is required,
+      // the authorize function throws MFA_REQUIRED and we show the prompt.
+      if (formRef.current) {
+        // Add mfaToken as a hidden field if present
+        let mfaInput = formRef.current.querySelector('input[name="mfaToken"]') as HTMLInputElement | null
+        if (!mfaInput) {
+          mfaInput = document.createElement('input')
+          mfaInput.type = 'hidden'
+          mfaInput.name = 'mfaToken'
+          formRef.current.appendChild(mfaInput)
         }
-        return
-      }
-      try {
-        const pf = await fetch('/api/auth/mfa/challenge', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email, password }),
-        })
-        if (pf.status === 401) {
-          setError('Invalid email or password.')
-          setBusy(false)
-          return
-        }
-        if (pf.status === 403) {
-          setError('This account is locked or suspended.')
-          setBusy(false)
-          return
-        }
-        if (pf.status === 429) {
-          setError('Too many attempts. Please slow down.')
-          setBusy(false)
-          return
-        }
-        if (pf.ok) {
-          const data: { mfaRequired?: boolean; challengeId?: string; userId?: string } =
-            await pf.json().catch(() => ({}))
-          if (data.mfaRequired && data.challengeId && data.userId) {
-            setMfa({ kind: 'prompt', challengeId: data.challengeId, userId: data.userId })
-            setBusy(false)
-            return
-          }
-        }
-        // MFA not required — proceed with the normal native form POST.
-        if (formRef.current) {
-          formRef.current.action = '/api/auth/callback/credentials'
-          formRef.current.method = 'POST'
-          formRef.current.submit()
-        }
-      } catch (err) {
-        // Network / parsing error — fall back to the native form POST so
-        // login still works (no MFA gate).
-        console.warn('[signin] MFA preflight failed:', err)
-        if (formRef.current) {
-          formRef.current.action = '/api/auth/callback/credentials'
-          formRef.current.method = 'POST'
-          formRef.current.submit()
-        }
+        mfaInput.value = mfaToken || ''
+        formRef.current.action = '/api/auth/callback/credentials'
+        formRef.current.method = 'POST'
+        formRef.current.submit()
       }
     },
     [csrfToken, email, password, mfaToken],
