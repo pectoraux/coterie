@@ -70,3 +70,4 @@ test-results/
 db/
 *.db
 .next/
+.env*
