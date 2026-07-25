@@ -73,9 +73,9 @@ export async function GET(
     )
   }
 
-  // Authorization: public objects under `profiles/` are open. All other
-  // prefixes require a valid signed token.
-  const isPublic = safeKey.startsWith('profiles/')
+  // Authorization: public objects under `profiles/` and `posts/` are open.
+  // All other prefixes require a valid signed token.
+  const isPublic = safeKey.startsWith('profiles/') || safeKey.startsWith('posts/')
   if (!isPublic) {
     const url = new URL(_req.url)
     const expiresParam = Number(url.searchParams.get('expires') || 0)

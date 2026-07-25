@@ -1,8 +1,5 @@
 // Coterie — Exclusive Paid Partnerships (production schema)
-// Prisma schema (SQLite, default for local development).
-// For PostgreSQL (production) see `schema.postgres.prisma`. The two files
-// MUST be kept in sync — application code is provider-agnostic. Prisma
-// emulates `enum` and `Json` on SQLite, so all features work on both.
+// Prisma schema (PostgreSQL — Neon).
 // Every financial operation is auditable & event-driven.
 
 generator client {
@@ -10,7 +7,7 @@ generator client {
 }
 
 datasource db {
-  provider = "sqlite"
+  provider = "postgresql"
   url      = env("DATABASE_URL")
 }
 
@@ -43,6 +40,9 @@ model User {
   lat           Float?
   lng           Float?
   interests     String   @default("[]") // JSON array
+  posts          Post[]
+  postLikes      PostLike[]       @relation("UserPostLikes")
+  postComments   PostComment[]    @relation("UserPostComments")
   passwordHash  String? // null for magic-link / OAuth-only accounts
   role          Role     @default(USER)
   status        String   @default("active") // active | suspended | locked | deleted
@@ -95,6 +95,34 @@ model User {
   auditLogs          AuditLog[]
   outboxEvents       OutboxEvent[]   @relation("OutboxActor")
   auditRelations     AuditLogRelation[]
+  // waitlist admin relations
+  waitlistReviewed   Waitlist[]      @relation("WaitlistReviewer")
+  waitlistCreated    Waitlist[]      @relation("WaitlistCreatedUser")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// WAITLIST — new signups go here until an admin creates their account.
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Waitlist {
+  id            String    @id @default(cuid())
+  email         String    @unique
+  name          String
+  passwordHash  String    // stored at signup so admin can activate instantly
+  handle        String    @unique // pre-generated handle
+  walletAddress String?
+  status        String    @default("pending") // pending | approved | rejected
+  notes         String?
+  invitedAt     DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  reviewedBy    String?   // admin userId who approved/rejected
+  reviewer      User?     @relation("WaitlistReviewer", fields: [reviewedBy], references: [id], onDelete: SetNull)
+  createdUserId String?   // the User.id created when approved
+  createdUser   User?     @relation("WaitlistCreatedUser", fields: [createdUserId], references: [id], onDelete: SetNull)
+
+  @@index([status])
+  @@index([createdAt])
 }
 
 model Account {
@@ -2247,4 +2275,80 @@ model PluginInstallation {
   installedAt DateTime @default(now())
   @@index([pluginId])
   @@index([tenantId])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// CONTENT POSTS (TikTok-style vertical video + photo posts)
+// ─────────────────────────────────────────────────────────────────────────────
+model Post {
+  id          String   @id @default(cuid())
+  userId      String
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  profileId   String?
+  type        String   // video | photos
+  caption     String?
+  mediaUrls   String   // JSON array of URLs
+  thumbnailUrl String?
+  likes       Int      @default(0)
+  comments    Int      @default(0)
+  shares      Int      @default(0)
+  views       Int      @default(0)
+  active      Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  likes_rel     PostLike[]
+  comments_rel  PostComment[]
+
+  @@index([userId, createdAt])
+  @@index([profileId, createdAt])
+  @@index([type, active])
+}
+
+model PostLike {
+  id        String   @id @default(cuid())
+  postId    String
+  post      Post     @relation(fields: [postId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User     @relation("UserPostLikes", fields: [userId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  @@unique([postId, userId])
+  @@index([userId])
+}
+
+model PostComment {
+  id        String   @id @default(cuid())
+  postId    String
+  post      Post     @relation(fields: [postId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User     @relation("UserPostComments", fields: [userId], references: [id], onDelete: Cascade)
+  body      String
+  createdAt DateTime @default(now())
+
+  @@index([postId, createdAt])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// WEEKLY UPKEEP — profile owners can choose weekly or monthly payout frequency
+// ─────────────────────────────────────────────────────────────────────────────
+model UpkeepPreference {
+  id              String   @id @default(cuid())
+  userId          String   @unique
+  frequency       String   @default("monthly") // weekly | monthly
+  weeklyPercentage Float   @default(25.0) // % of monthly fee per week (25% = 4 weeks)
+  updatedAt       DateTime @updatedAt
+}
+
+model WeeklyMeetingRecord {
+  id              String   @id @default(cuid())
+  partnershipId   String
+  weekNumber      Int      // 1-5 within the cycle
+  meetingId       String?
+  verified        Boolean  @default(false)
+  upkeepReleased  Float    @default(0)
+  ratingAverage   Float?
+  createdAt       DateTime @default(now())
+
+  @@unique([partnershipId, weekNumber])
+  @@index([partnershipId])
 }

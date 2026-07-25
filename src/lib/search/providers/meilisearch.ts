@@ -29,7 +29,6 @@
  * Server-only.
  */
 
-import { Meilisearch, type Index as MeiliIndex, type Config } from 'meilisearch'
 import type {
   SearchDocument,
   SearchHit,
@@ -39,9 +38,20 @@ import type {
   IndexConfig,
 } from '../provider'
 
-let cachedClient: Meilisearch | null = null
+// Lazy-load meilisearch — it's an optional dependency.
+// Using eval to prevent Turbopack from statically resolving the import.
+let cachedClient: any = null
 
-function getClient(): Meilisearch {
+function loadMeilisearch(): any {
+  try {
+    const r = Function('m', 'return require(m)')
+    return r('meilisearch')
+  } catch {
+    throw new Error('meilisearch package not installed. Install with: npm install meilisearch')
+  }
+}
+
+async function getClient(): Promise<any> {
   if (cachedClient) return cachedClient
   const host = process.env.MEILISEARCH_URL
   if (!host) {
@@ -49,11 +59,12 @@ function getClient(): Meilisearch {
       'MeilisearchSearchProvider: MEILISEARCH_URL is not set — falling back to memory',
     )
   }
-  const config: Config = {
+  const config: any = {
     host,
     apiKey: process.env.MEILISEARCH_API_KEY || undefined,
   }
-  cachedClient = new Meilisearch(config)
+  const mod = loadMeilisearch()
+  cachedClient = new mod.Meilisearch(config)
   return cachedClient
 }
 
@@ -97,7 +108,7 @@ export class MeilisearchSearchProvider implements SearchProvider {
   readonly name = 'meilisearch'
 
   private async getIndex(indexName: string): Promise<MeiliIndex<SearchDocument>> {
-    const client = getClient()
+    const client = await getClient()
     return client.index<SearchDocument>(indexName)
   }
 
@@ -170,7 +181,7 @@ export class MeilisearchSearchProvider implements SearchProvider {
   }
 
   async createIndex(indexName: string, config?: IndexConfig): Promise<void> {
-    const client = getClient()
+    const client = await getClient()
     try {
       await client.createIndex(indexName)
     } catch (err: any) {
@@ -193,7 +204,7 @@ export class MeilisearchSearchProvider implements SearchProvider {
   }
 
   async deleteIndex(indexName: string): Promise<void> {
-    const client = getClient()
+    const client = await getClient()
     await client.deleteIndex(indexName)
   }
 
@@ -201,7 +212,7 @@ export class MeilisearchSearchProvider implements SearchProvider {
     documentCount: number
     sizeBytes?: number
   }> {
-    const client = getClient()
+    const client = await getClient()
     try {
       const idx = client.index<SearchDocument>(indexName)
       const stats = await idx.getStats()

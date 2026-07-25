@@ -1,79 +1,89 @@
 import { getServerSession } from 'next-auth'
 import { authOptions } from './nextauth'
+import { userHasPermission } from './permissions'
+import type { Role } from '@prisma/client'
+
+export interface SessionUser { id: string; email: string; name: string; role: string; status: string }
 
 export class AuthError extends Error {
   statusCode: number
-  constructor(statusCodeOrMessage: number | string, message?: string) {
-    if (typeof statusCodeOrMessage === 'number') {
-      super(message || `Error ${statusCodeOrMessage}`)
-      this.statusCode = statusCodeOrMessage
+  constructor(messageOrStatus: string | number, statusCode?: number) {
+    if (typeof messageOrStatus === 'number') {
+      super(statusCode ? statusCode : `Error ${messageOrStatus}`)
+      this.statusCode = messageOrStatus
     } else {
-      super(statusCodeOrMessage)
-      this.statusCode = 401
+      super(messageOrStatus)
+      this.statusCode = statusCode ?? 401
     }
+    this.name = 'AuthError'
   }
-}
-
-export interface SessionUser {
-  id: string
-  email: string
-  name: string
-  role: string
-  status: string
 }
 
 export async function getCurrentUser(): Promise<SessionUser | null> {
   const session = await getServerSession(authOptions)
   if (!session?.user) return null
-  return {
-    id: (session.user as any).id,
-    email: (session.user as any).email || '',
-    name: (session.user as any).name || '',
-    role: (session.user as any).role || 'USER',
-    status: (session.user as any).status || 'active',
-  }
+  return { id: (session.user as any).id, email: (session.user as any).email || '', name: (session.user as any).name || '', role: (session.user as any).role || 'USER', status: (session.user as any).status || 'active' }
 }
 
 export async function getCurrentUserId(): Promise<string> {
-  const user = await getCurrentUser()
-  if (!user) throw new Error('Authentication required')
-  return user.id
+  const u = await getCurrentUser()
+  if (!u) throw new AuthError('Authentication required')
+  return u.id
 }
 
 export async function requireUser(): Promise<SessionUser> {
-  const user = await getCurrentUser()
-  if (!user) {
-    const err = new Error('Authentication required')
-    ;(err as any).statusCode = 401
-    throw err
-  }
-  return user
+  const u = await getCurrentUser()
+  if (!u) throw new AuthError('Authentication required', 401)
+  if (u.status !== 'active') throw new AuthError('Account is not active', 403)
+  return u
 }
 
+/**
+ * Strict admin-only check.
+ *
+ * Only `ADMIN` and `SUPER_ADMIN` roles pass. Use this for operations that
+ * affect platform configuration, security posture, or other admins — i.e.
+ * things FINANCE / SUPPORT / MODERATOR must NOT be able to touch.
+ *
+ * For looser "elevated staff" checks, use `requirePermission('<perm.key>')`
+ * with the appropriate permission key from the catalog — that respects the
+ * per-role grants (FINANCE gets `admin.finance.manage`, SUPPORT gets
+ * `admin.audit.view`, etc.).
+ */
 export async function requireAdmin(): Promise<SessionUser> {
-  const user = await requireUser()
-  if (!['ADMIN', 'SUPER_ADMIN', 'FINANCE', 'MODERATOR', 'SUPPORT'].includes(user.role)) {
-    const err = new Error('Admin access required')
-    ;(err as any).statusCode = 403
-    throw err
+  const u = await requireUser()
+  if (u.role !== 'ADMIN' && u.role !== 'SUPER_ADMIN') {
+    throw new AuthError('Admin access required', 403)
   }
-  return user
+  return u
 }
 
+/**
+ * Require the current user to hold a specific permission key.
+ *
+ * Permission grants are role-based (see `DEFAULT_ROLE_GRANTS` in
+ * `permissions.ts`). Regular users (`USER`, `VERIFIED_USER`, `GUEST`)
+ * only have user-scoped permissions; every `admin.*` and `*.approve` /
+ * `*.moderate` permission is reserved for elevated staff roles.
+ *
+ * Throws `AuthError(403)` if the user lacks the permission.
+ */
 export async function requirePermission(key: string): Promise<SessionUser> {
-  const user = await requireUser()
-  // Simplified permission check — admin roles have all permissions
-  if (['ADMIN', 'SUPER_ADMIN'].includes(user.role)) return user
-  // For non-admins, allow based on role (the detailed permission check is in permissions.ts)
-  return user
+  const u = await requireUser()
+  const ok = await userHasPermission(u.id, key)
+  if (!ok) throw new AuthError('Forbidden: missing permission ' + key, 403)
+  return u
 }
 
-export async function requireRole(...roles: string[]): Promise<SessionUser> {
-  const user = await requireUser()
-  if (!roles.includes(user.role)) {
-    const err = new Error('Insufficient role')
-    ;(err as any).statusCode = 403
-    throw err
+/**
+ * Require the current user to have one of the listed roles.
+ *
+ * Throws `AuthError(403)` if the user's role is not in the allow-list.
+ */
+export async function requireRole(...roles: Role[]): Promise<SessionUser> {
+  const u = await requireUser()
+  if (!roles.includes(u.role as Role)) {
+    throw new AuthError('Forbidden: role ' + u.role + ' not permitted', 403)
   }
-  return user
+  return u
 }

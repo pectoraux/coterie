@@ -23,7 +23,7 @@ import { cn } from '@/lib/utils'
 import {
   ShieldCheck, Users, FileText, Handshake, Wallet, BadgeCheck, Radar,
   Ticket, SlidersHorizontal, ScrollText, ShieldX, Search, Ban, RotateCcw,
-  Check, X, Trophy, Loader2, Flag, AlertCircle, ArrowUp,
+  Check, X, Trophy, Loader2, Flag, AlertCircle, ArrowUp, UserPlus,
 } from 'lucide-react'
 import type { AppConfig } from '@/lib/types'
 import type { Role } from '@prisma/client'
@@ -337,6 +337,7 @@ export function AdminView() {
           <TabsList className="mb-4 flex h-auto flex-wrap gap-1 bg-muted/40 p-1">
             <TabsTrigger value="overview" className="text-xs"><ShieldCheck className="h-3.5 w-3.5 mr-1.5" />Overview</TabsTrigger>
             <TabsTrigger value="users" className="text-xs"><Users className="h-3.5 w-3.5 mr-1.5" />Users</TabsTrigger>
+            <TabsTrigger value="waitlist" className="text-xs"><UserPlus className="h-3.5 w-3.5 mr-1.5" />Waitlist</TabsTrigger>
             <TabsTrigger value="applications" className="text-xs"><FileText className="h-3.5 w-3.5 mr-1.5" />Applications</TabsTrigger>
             <TabsTrigger value="partnerships" className="text-xs"><Handshake className="h-3.5 w-3.5 mr-1.5" />Partnerships</TabsTrigger>
             <TabsTrigger value="wallets" className="text-xs"><Wallet className="h-3.5 w-3.5 mr-1.5" />Wallets</TabsTrigger>
@@ -352,6 +353,9 @@ export function AdminView() {
           </TabsContent>
           <TabsContent value="users">
             <UsersTab />
+          </TabsContent>
+          <TabsContent value="waitlist">
+            <WaitlistTab />
           </TabsContent>
           <TabsContent value="applications">
             <ApplicationsTab />
@@ -1510,6 +1514,157 @@ function AuditTab() {
           </TableBody>
         </Table>
       </div>
+    </Card>
+  )
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// WaitlistTab — admin can view, approve, and reject waitlist entries.
+// ─────────────────────────────────────────────────────────────────────────────
+
+interface WaitlistEntry {
+  id: string
+  email: string
+  name: string
+  handle: string
+  status: string
+  notes: string | null
+  createdAt: string
+  invitedAt: string | null
+  reviewedBy: string | null
+  createdUserId: string | null
+}
+
+function WaitlistTab() {
+  const { bumpRefresh } = useApp()
+  const [entries, setEntries] = useState<WaitlistEntry[]>([])
+  const [loading, setLoading] = useState(true)
+  const [filter, setFilter] = useState<string>('all')
+  const [acting, setActing] = useState<string | null>(null)
+
+  const load = useCallback(async () => {
+    setLoading(true)
+    try {
+      const params = filter !== 'all' ? `?status=${filter}` : ''
+      const res = await fetch(`/api/admin/waitlist${params}`)
+      if (!res.ok) throw new Error('Failed to load')
+      const data = await res.json()
+      setEntries(data.entries || [])
+    } catch {
+      toast.error('Failed to load waitlist')
+    } finally {
+      setLoading(false)
+    }
+  }, [filter])
+
+  useEffect(() => { load() }, [load])
+
+  const approve = async (id: string) => {
+    setActing(id)
+    try {
+      const res = await fetch('/api/admin/waitlist', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ waitlistId: id }),
+      })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.error || 'Failed to approve')
+      toast.success(data.message || 'Account created')
+      bumpRefresh()
+      load()
+    } catch (e) {
+      toast.error((e as Error).message)
+    } finally {
+      setActing(null)
+    }
+  }
+
+  const reject = async (id: string) => {
+    setActing(id)
+    try {
+      const res = await fetch('/api/admin/waitlist', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ waitlistId: id }),
+      })
+      if (!res.ok) throw new Error('Failed to reject')
+      toast.success('Entry rejected')
+      load()
+    } catch (e) {
+      toast.error((e as Error).message)
+    } finally {
+      setActing(null)
+    }
+  }
+
+  const pendingCount = entries.filter(e => e.status === 'pending').length
+  const approvedCount = entries.filter(e => e.status === 'approved').length
+
+  return (
+    <Card className="p-5">
+      <div className="flex items-center justify-between mb-4">
+        <div className="flex items-center gap-2">
+          <UserPlus className="h-4 w-4 text-primary" />
+          <h3 className="font-semibold text-sm">Waitlist</h3>
+          <Badge variant="secondary" className="text-[10px]">{pendingCount} pending</Badge>
+          <Badge variant="outline" className="text-[10px]">{approvedCount} approved</Badge>
+        </div>
+        <Select value={filter} onValueChange={setFilter}>
+          <SelectTrigger className="h-8 w-32 text-[11px]"><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">All</SelectItem>
+            <SelectItem value="pending">Pending</SelectItem>
+            <SelectItem value="approved">Approved</SelectItem>
+            <SelectItem value="rejected">Rejected</SelectItem>
+          </SelectContent>
+        </Select>
+      </div>
+      {loading ? (
+        <div className="text-center py-8 text-muted-foreground text-sm">Loading…</div>
+      ) : entries.length === 0 ? (
+        <div className="text-center py-8 text-muted-foreground text-sm">
+          <UserPlus className="h-8 w-8 opacity-40 mx-auto mb-2" />
+          No waitlist entries yet.
+        </div>
+      ) : (
+        <div className="overflow-x-auto">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead className="text-[11px]">Name</TableHead>
+                <TableHead className="text-[11px]">Email</TableHead>
+                <TableHead className="text-[11px]">Handle</TableHead>
+                <TableHead className="text-[11px]">Status</TableHead>
+                <TableHead className="text-[11px]">Joined</TableHead>
+                <TableHead className="text-[11px] text-right">Actions</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {entries.map((e) => (
+                <TableRow key={e.id}>
+                  <TableCell className="text-xs font-medium">{e.name}</TableCell>
+                  <TableCell className="text-xs">{e.email}</TableCell>
+                  <TableCell className="text-xs text-muted-foreground">@{e.handle}</TableCell>
+                  <TableCell>
+                    <Badge className={cn('text-[10px]', e.status === 'pending' && 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30', e.status === 'approved' && 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30', e.status === 'rejected' && 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30')}>{e.status}</Badge>
+                  </TableCell>
+                  <TableCell className="text-xs text-muted-foreground">{timeAgo(e.createdAt)}</TableCell>
+                  <TableCell className="text-right">
+                    {e.status === 'pending' && (
+                      <div className="flex justify-end gap-1">
+                        <Button size="sm" variant="default" className="h-7 text-[11px] bg-emerald-600 hover:bg-emerald-700" disabled={acting === e.id} onClick={() => approve(e.id)}>{acting === e.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <Check className="h-3 w-3" />}Approve</Button>
+                        <Button size="sm" variant="outline" className="h-7 text-[11px]" disabled={acting === e.id} onClick={() => reject(e.id)}><X className="h-3 w-3" /></Button>
+                      </div>
+                    )}
+                    {e.status === 'approved' && e.createdUserId && (<Badge variant="outline" className="text-[10px] text-emerald-600">Account active</Badge>)}
+                    {e.status === 'rejected' && (<Badge variant="outline" className="text-[10px] text-rose-600">Rejected</Badge>)}
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </div>
+      )}
     </Card>
   )
 }

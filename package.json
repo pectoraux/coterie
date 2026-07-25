@@ -11,7 +11,7 @@
     "start": "NODE_ENV=production node .next/standalone/server.js",
     "lint": "eslint .",
     "db:push": "prisma db push",
-    "db:push:prod": "prisma db push --schema prisma/schema.postgres.prisma",
+    "db:push:prod": "prisma db push",
     "db:generate": "prisma generate",
     "db:migrate": "prisma migrate dev",
     "db:migrate:deploy": "prisma migrate deploy --schema prisma/schema.postgres.prisma",
@@ -119,6 +119,7 @@
     "eslint": "^9",
     "eslint-config-next": "^16.1.1",
     "tailwindcss": "^4",
+    "tough-cookie": "^6.0.2",
     "tw-animate-css": "^1.3.5",
     "typescript": "^5",
     "vitest": "^4.1.10"

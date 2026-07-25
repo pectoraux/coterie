@@ -67,3 +67,6 @@ server.log
 /storage/
 playwright-report/
 test-results/
+db/
+*.db
+.next/

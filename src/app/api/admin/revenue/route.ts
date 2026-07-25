@@ -4,13 +4,13 @@
  * Returns total revenue, MRR, fees collected (by type), active subscription
  * count, recent revenue events, and a by-plan breakdown.
  *
- * Auth: requires ADMIN or SUPER_ADMIN role.
+ * Auth: requires `admin.finance.manage` permission (ADMIN, SUPER_ADMIN, FINANCE).
  *
  * Server-only.
  */
 
 import { NextResponse } from 'next/server'
-import { requireAdmin, AuthError } from '@/lib/auth/session'
+import { requirePermission, AuthError } from '@/lib/auth/session'
 import { getRevenueDashboard } from '@/lib/revenue'
 import { newRequestId } from '@/lib/crypto'
 
@@ -19,7 +19,7 @@ export const dynamic = 'force-dynamic'
 export async function GET() {
   const requestId = newRequestId()
   try {
-    await requireAdmin()
+    await requirePermission('admin.finance.manage')
     const dashboard = await getRevenueDashboard()
     return NextResponse.json({ requestId, dashboard })
   } catch (e) {

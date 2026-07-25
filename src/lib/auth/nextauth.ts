@@ -2,13 +2,13 @@ import type { NextAuthOptions } from 'next-auth'
 import CredentialsProvider from 'next-auth/providers/credentials'
 import { db } from '@/lib/db'
 import { verifyPassword } from '@/lib/crypto'
-import type { Role } from '@prisma/client'
 
 const JWT_SECRET = process.env.NEXTAUTH_SECRET || 'coterie-dev-secret-change-me'
 
 export const authOptions: NextAuthOptions = {
   session: { strategy: 'jwt', maxAge: 30 * 24 * 60 * 60 },
   jwt: { secret: JWT_SECRET },
+  pages: { signIn: '/auth/signin', error: '/auth/signin' },
   providers: [
     CredentialsProvider({
       name: 'credentials',
@@ -21,20 +21,13 @@ export const authOptions: NextAuthOptions = {
         const email = credentials.email.trim().toLowerCase()
         const user = await db.user.findUnique({ where: { email } })
         if (!user || !user.passwordHash) return null
-        if (user.status === 'locked' || user.status === 'suspended') return null
+        if (user.status === 'suspended' || user.status === 'locked') return null
         const ok = await verifyPassword(credentials.password, user.passwordHash)
         if (!ok) return null
-        return {
-          id: user.id,
-          email: user.email,
-          name: user.name,
-          role: user.role as string,
-          status: user.status,
-        }
+        return { id: user.id, email: user.email, name: user.name, role: user.role as string, status: user.status }
       },
     }),
   ],
-  pages: { signIn: '/auth/signin', error: '/auth/signin' },
   callbacks: {
     async jwt({ token, user }) {
       if (user) {
@@ -55,12 +48,22 @@ export const authOptions: NextAuthOptions = {
   },
   events: {
     async signIn({ user }) {
-      try {
-        await db.user.update({
-          where: { id: (user as any).id },
-          data: { lastLoginAt: new Date() },
-        })
-      } catch {}
+      try { await db.user.update({ where: { id: (user as any).id }, data: { lastLoginAt: new Date() } }) } catch {}
     },
   },
+}
+
+export function getEnabledAuthProviders() {
+  return [
+    { id: 'credentials', label: 'Email & Password', enabled: true },
+    { id: 'email', label: 'Magic Link', enabled: !!process.env.SMTP_HOST },
+    { id: 'google', label: 'Google', enabled: !!process.env.GOOGLE_CLIENT_ID },
+    { id: 'apple', label: 'Apple', enabled: !!process.env.APPLE_CLIENT_ID },
+    { id: 'github', label: 'GitHub', enabled: !!process.env.GITHUB_CLIENT_ID },
+  ]
+}
+
+export async function getSession() {
+  const { getServerSession } = await import('next-auth')
+  return getServerSession(authOptions)
 }

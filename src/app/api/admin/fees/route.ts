@@ -8,7 +8,7 @@
  */
 
 import { NextResponse } from 'next/server'
-import { requireAdmin, AuthError } from '@/lib/auth/session'
+import { requirePermission, AuthError } from '@/lib/auth/session'
 import { listFeeConfigs, setFeeConfig, type FeeType } from '@/lib/revenue'
 import { newRequestId } from '@/lib/crypto'
 
@@ -24,7 +24,7 @@ const VALID_FEE_TYPES = new Set<FeeType>([
 export async function GET() {
   const requestId = newRequestId()
   try {
-    await requireAdmin()
+    await requirePermission('admin.finance.manage')
     const fees = await listFeeConfigs()
     return NextResponse.json({ requestId, fees })
   } catch (e) {
@@ -49,7 +49,7 @@ interface PatchBody {
 export async function PATCH(req: Request) {
   const requestId = newRequestId()
   try {
-    const me = await requireAdmin()
+    const me = await requirePermission('admin.finance.manage')
     const body = (await req.json().catch(() => ({}))) as PatchBody
     if (!body.feeType || !VALID_FEE_TYPES.has(body.feeType)) {
       return NextResponse.json(

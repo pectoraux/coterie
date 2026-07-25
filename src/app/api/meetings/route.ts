@@ -200,6 +200,29 @@ export async function POST(req: Request) {
           where: { id: partnershipId },
           data: { meetingsThisMonth: { increment: 1 } },
         })
+
+        // Record weekly meeting for upkeep tracking
+        const partnership = await db.partnership.findUnique({
+          where: { id: partnershipId },
+          select: { startDate: true, ownerId: true },
+        })
+        if (partnership) {
+          const daysSinceStart = Math.floor((Date.now() - partnership.startDate.getTime()) / 86400000)
+          const weekNumber = Math.min(5, Math.floor(daysSinceStart / 7) + 1)
+
+          // Check if this partner has weekly upkeep enabled
+          const upkeepPref = await db.upkeepPreference.findUnique({
+            where: { userId: partnership.ownerId },
+          })
+
+          if (upkeepPref?.frequency === 'weekly') {
+            await db.weeklyMeetingRecord.upsert({
+              where: { partnershipId_weekNumber: { partnershipId, weekNumber } },
+              create: { partnershipId, weekNumber, meetingId, verified: true },
+              update: { verified: true, meetingId },
+            })
+          }
+        }
       } catch {
         // best-effort
       }

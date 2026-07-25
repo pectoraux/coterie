@@ -53,6 +53,8 @@ interface Me {
   walletAddress: string
   verifications: VerificationBadge[]
   profile: MeProfile | null
+  role: string
+  status: string
 }
 
 interface ConfigForm {
@@ -67,6 +69,8 @@ interface ConfigForm {
 
 const BLOCKCHAINS = ['Stellar', 'Ethereum', 'Polygon', 'BNB', 'Base', 'Solana']
 
+const ADMIN_ROLES = ['ADMIN', 'SUPER_ADMIN']
+
 export function SettingsView() {
   const { refreshKey, bumpRefresh } = useApp()
   const [me, setMe] = useState<Me | null>(null)
@@ -74,6 +78,8 @@ export function SettingsView() {
   const [form, setForm] = useState<ConfigForm | null>(null)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
+
+  const isAdmin = !!me && ADMIN_ROLES.includes(me.role)
 
   useEffect(() => {
     Promise.all([
@@ -183,15 +189,18 @@ export function SettingsView() {
           <OwnerProfileCard profile={me.profile} />
         ) : null}
 
-        {/* Platform configuration (admin) */}
-        {loading || !form ? (
+        {/* Upkeep frequency settings */}
+        {me?.profile ? <UpkeepFrequencyCard /> : null}
+
+        {/* Platform configuration (admin only) */}
+        {isAdmin && (loading || !form ? (
           <Card className="p-5 space-y-3">
             <Skeleton className="h-4 w-48" />
             <Skeleton className="h-10 w-full" />
             <Skeleton className="h-10 w-full" />
             <Skeleton className="h-10 w-full" />
           </Card>
-        ) : (
+        ) : form ? (
           <PlatformConfigCard
             form={form}
             setField={setField}
@@ -200,7 +209,7 @@ export function SettingsView() {
             dirty={dirty}
             onSave={save}
           />
-        )}
+        ) : null)}
 
         {/* Rating → Payout mapping */}
         {loading || !config ? (
@@ -583,6 +592,132 @@ function RatingPayoutCard({ config }: { config: AppConfig }) {
           percentage of that month&apos;s payout unlocked.
         </span>
       </div>
+    </Card>
+  )
+}
+
+import { Calendar, Clock } from 'lucide-react'
+
+function UpkeepFrequencyCard() {
+  const [frequency, setFrequency] = useState<'weekly' | 'monthly'>('monthly')
+  const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
+
+  useEffect(() => {
+    api<{ preference: { frequency: string } }>('/api/upkeep')
+      .then(d => setFrequency(d.preference.frequency as 'weekly' | 'monthly'))
+      .catch(() => {})
+      .finally(() => setLoading(false))
+  }, [])
+
+  const handleSave = async (freq: 'weekly' | 'monthly') => {
+    setSaving(true)
+    setFrequency(freq)
+    try {
+      await api('/api/upkeep', { method: 'PATCH', body: JSON.stringify({ frequency: freq }) })
+      toast.success(`Upkeep frequency set to ${freq}`)
+    } catch {
+      toast.error('Failed to update')
+      setFrequency(freq === 'weekly' ? 'monthly' : 'weekly')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  if (loading) {
+    return <Card className="p-5 space-y-3"><Skeleton className="h-4 w-40" /><Skeleton className="h-20 w-full" /></Card>
+  }
+
+  return (
+    <Card className="p-5 space-y-4">
+      <div className="flex items-center gap-2">
+        <Calendar className="h-4 w-4 text-primary" />
+        <h3 className="font-semibold text-sm">Upkeep Payout Frequency</h3>
+      </div>
+
+      <p className="text-xs text-muted-foreground leading-relaxed">
+        Choose how often you receive your partner upkeep fees. Subscribers always pay monthly or yearly —
+        this only affects how fast you receive the payout.
+      </p>
+
+      <div className="grid grid-cols-2 gap-3">
+        {/* Monthly option */}
+        <button
+          onClick={() => handleSave('monthly')}
+          disabled={saving}
+          className={cn(
+            'rounded-lg border p-4 text-left transition-colors',
+            frequency === 'monthly' ? 'border-primary bg-primary/5 ring-1 ring-primary' : 'border-border hover:border-primary/40',
+            saving && 'opacity-50'
+          )}
+        >
+          <div className="flex items-center gap-2 mb-1">
+            <Calendar className="h-4 w-4 text-muted-foreground" />
+            <span className="text-sm font-semibold">Monthly</span>
+          </div>
+          <p className="text-[11px] text-muted-foreground">
+            One verified meeting per month releases the full upkeep. Simpler, fewer meetings required.
+          </p>
+          <div className="mt-2 text-xs font-medium text-emerald-600 dark:text-emerald-400">
+            100% of upkeep after 1 meeting
+          </div>
+        </button>
+
+        {/* Weekly option */}
+        <button
+          onClick={() => handleSave('weekly')}
+          disabled={saving}
+          className={cn(
+            'rounded-lg border p-4 text-left transition-colors',
+            frequency === 'weekly' ? 'border-primary bg-primary/5 ring-1 ring-primary' : 'border-border hover:border-primary/40',
+            saving && 'opacity-50'
+          )}
+        >
+          <div className="flex items-center gap-2 mb-1">
+            <Clock className="h-4 w-4 text-muted-foreground" />
+            <span className="text-sm font-semibold">Weekly</span>
+          </div>
+          <p className="text-[11px] text-muted-foreground">
+            Upkeep split into 4 weekly portions (25% each). Must meet every week to release that week's portion.
+            Missed weeks = locked funds.
+          </p>
+          <div className="mt-2 text-xs font-medium text-gold">
+            25% per week × 4 meetings
+          </div>
+        </button>
+      </div>
+
+      {/* Example breakdown */}
+      <div className="rounded-lg bg-muted/50 p-3 space-y-2">
+        <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+          <Info className="h-3 w-3" /> Example: 100 GHS monthly subscription
+        </div>
+        {frequency === 'monthly' ? (
+          <div className="text-xs space-y-1 text-muted-foreground">
+            <div className="flex justify-between"><span>Monthly upkeep (before rating)</span><span className="font-medium">25 GHS</span></div>
+            <div className="flex justify-between"><span>Meetings required</span><span className="font-medium">1 per month</span></div>
+            <div className="flex justify-between"><span>Rating 4★ (70% payout)</span><span className="font-medium text-emerald-600">17.5 GHS released</span></div>
+            <div className="flex justify-between"><span>Locked (no meeting)</span><span className="font-medium text-rose-500">7.5 GHS</span></div>
+          </div>
+        ) : (
+          <div className="text-xs space-y-1 text-muted-foreground">
+            <div className="flex justify-between"><span>Weekly portion (25% of 100 GHS)</span><span className="font-medium">25 GHS/week</span></div>
+            <div className="flex justify-between"><span>Meetings required</span><span className="font-medium">4 per month</span></div>
+            <div className="flex justify-between"><span>Week 1: verified, 4★ (70%)</span><span className="font-medium text-emerald-600">17.5 GHS</span></div>
+            <div className="flex justify-between"><span>Week 2: no meeting</span><span className="font-medium text-rose-500">0 GHS (locked)</span></div>
+            <div className="flex justify-between"><span>Week 3: verified, 5★ (80%)</span><span className="font-medium text-emerald-600">20 GHS</span></div>
+            <div className="flex justify-between"><span>Week 4: no meeting</span><span className="font-medium text-rose-500">0 GHS (locked)</span></div>
+            <div className="flex justify-between pt-1 border-t border-border"><span className="font-medium">Total released</span><span className="font-bold text-emerald-600">37.5 / 100 GHS</span></div>
+          </div>
+        )}
+      </div>
+
+      {frequency === 'weekly' && (
+        <div className="flex items-start gap-2 rounded-lg border border-amber-500/20 bg-amber-500/5 p-3 text-xs text-amber-700 dark:text-amber-300">
+          <Info className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+          <span>With weekly payouts, you must meet and verify with <strong>each partner every week</strong>. If you skip a week, that week's upkeep stays locked in escrow. This rewards active, engaged partnerships.</span>
+        </div>
+      )}
     </Card>
   )
 }
